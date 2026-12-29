@@ -45,6 +45,27 @@ docker --host "$host" run --rm --platform linux/amd64 --user node node:22.23.3-b
 
 The [runtime](guest/cache-runtime) checks Docker's local metadata at container creation. Every AMD64 container using a selected ID with crun gets the socket, including commands with different arguments or input. Trust all code you run in those containers. A new image under the same tag needs its own ID. Restart without the setting to clear the selection. The per-container device remains available independently.
 
+## Try the compact kernel
+
+`make` and `make guest` use Alpine's stock kernel. `make compact` builds a smaller kernel from pinned upstream Linux source in a separate build directory. This example keeps the data disk separate. The smoke test creates its own temporary VM.
+
+```sh
+make compact
+(
+    export SUPALIGHT_HOME="$HOME/.supalight-compact"
+    .build/compact/supalight start
+    docker --host "$(.build/compact/supalight socket)" run --rm alpine:3.23 uname -r
+    .build/compact/supalight stop
+)
+SUPALIGHT_BIN="$PWD/.build/compact/supalight" ./test/smoke
+```
+
+The kernel release should end in `-supalight`. To reuse a disk, stop the instance before switching between `.build/supalight` and `.build/compact/supalight` with the same `SUPALIGHT_HOME`.
+
+The [compact configuration](guest/kernel.config) supports up to 64 CPUs and omits 32-bit ARM, KVM, BTF tracing metadata and some drivers. The build leaves kernel modules unsigned and the kernel accepts them. External modules need a matching build.
+
+Alpine updates do not update this kernel. For security fixes, update the Linux version and checksum in the [guest build](guest/Dockerfile), review the configuration and rerun the compact smoke test.
+
 ## Run a one-shot command
 
 Use `supalight run` for short, non-interactive commands in an existing Linux ARM64 image. Pull or build the image in the same instance first.
