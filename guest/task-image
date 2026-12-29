@@ -46,7 +46,7 @@ touch "$state/$id"
 ctr images mount --platform linux/arm64 "$ref" "$dir/root" >"$dir/mount"
 trap 'ctr images unmount --rm "$dir/root" >/dev/null' EXIT
 [ -n "$chain" ] && [ "$(head -n1 "$dir/mount")" = "$chain" ] || exit 1
-jq -ce '.Config | {env:(.Env // []), cwd:(.WorkingDir // "/")}' "$dir/image" >"$dir/new"
+jq -ce '.Config | {env:(.Env // []), cwd:(.WorkingDir // "/"), Entrypoint, Cmd, Healthcheck, StopSignal}' "$dir/image" >"$dir/new"
 ctr snapshots label "$dir/root" "containerd.io/gc.root=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >/dev/null
 mv "$dir/new" "$dir/config"
 trap - EXIT

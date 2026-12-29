@@ -11,6 +11,9 @@ ALPINE = "alpine:3.23"
 NODE = "node:22.23.3-bookworm-slim"
 CASES = {
     "arm64-true": ("arm64", ALPINE, ["/bin/true"]),
+    "arm64-write-read": ("arm64", ALPINE, [
+        "sh", "-ec", 'test ! -e /proof; echo "$$" >/proof; read back </proof; test "$back" = "$$"; exit 37',
+    ]),
     "arm64-node": ("arm64", NODE, ["node", "-e", 'process.exit(process.arch==="arm64"?0:2)']),
     "amd64-true": ("amd64", NODE, ["/bin/true"]),
     "amd64-node": ("amd64", NODE, ["node", "-e", 'process.exit(process.arch==="x64"?0:2)']),
@@ -71,7 +74,8 @@ class Engine(http.client.HTTPConnection):
             t2 = time.perf_counter_ns()
             status = self.api("POST", container + "/wait?condition=not-running")
             t3 = time.perf_counter_ns()
-            if status.get("StatusCode") != 0 or status.get("Error"):
+            expected = 37 if case == "arm64-write-read" else 0
+            if status.get("StatusCode") != expected or status.get("Error"):
                 raise RuntimeError(f"{self.label} {case}: {status}")
         finally:
             self.remove(container)
@@ -94,6 +98,8 @@ def main():
     parser.add_argument("engine", nargs="+", metavar="NAME=unix:///path/to/docker.sock")
     parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--native-only", action="store_true")
+    parser.add_argument("--write-read", action="store_true",
+                        help="also verify a fresh writable root and exit 37 on ARM64")
     parser.add_argument("--cache-for", action="append", default=[], metavar="NAME",
                         help="request the Rosetta cache device on AMD64 runs for this engine")
     parser.add_argument("--arm64-node", action="store_true",
@@ -108,6 +114,8 @@ def main():
     if set(args.cache_for) - labels:
         parser.error("--cache-for requires an engine name from this run")
     cases = ["arm64-true"]
+    if args.write_read:
+        cases.append("arm64-write-read")
     if not args.native_only:
         cases.extend(["amd64-true", "amd64-node"])
     if args.arm64_node:

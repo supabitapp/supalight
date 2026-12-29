@@ -13,6 +13,8 @@
 @property(nonatomic) uint64_t idle;
 @property(nonatomic) int api;
 @property(nonatomic) int tasks;
+@property(nonatomic) int jobs;
+@property(nonatomic) dispatch_source_t manager;
 @property(nonatomic) dispatch_source_t runner;
 @property(nonatomic) SLNetwork *network;
 @property(nonatomic) id swap;
@@ -58,6 +60,7 @@
 - (void)listen {
     __weak Machine *weak = self;
     self.listener = sl_listen(self.api, ^(int client) { [weak accept:client port:2375]; });
+    self.manager = sl_listen(self.jobs, ^(int client) { [weak accept:client port:2380]; });
     self.runner = sl_listen(self.tasks, ^(int client) { [weak accept:client port:2379]; });
     [self armTimer];
 }
@@ -67,6 +70,8 @@
     if (self.listener) {
         dispatch_source_cancel(self.listener);
         dispatch_source_cancel(self.runner);
+        dispatch_source_cancel(self.manager);
+        self.manager = nil;
         self.runner = nil;
         self.listener = nil;
     }
@@ -128,6 +133,7 @@
     if (self.listener) dispatch_source_cancel(self.listener);
     if (self.control) dispatch_source_cancel(self.control);
     if (self.runner) dispatch_source_cancel(self.runner);
+    if (self.manager) dispatch_source_cancel(self.manager);
     self.device = nil;
 }
 @end
@@ -213,7 +219,7 @@ static bool isUnixSocket(int fd) {
 }
 
 int main(int argc, const char *__unused argv[]) {
-    if (argc != 14) return 2;
+    if (argc != 15) return 2;
     signal(SIGPIPE, SIG_IGN);
     @autoreleasepool {
         NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
@@ -224,12 +230,17 @@ int main(int argc, const char *__unused argv[]) {
         NSString *images = args[6], *policy = args[7], *path = args[8];
         BOOL writable = [args[9] isEqualToString:@"rw"];
         uint64_t swap = args[10].longLongValue;
-        int api = args[11].intValue, stop = args[12].intValue, tasks = args[13].intValue;
-        if (api < 3 || stop < 3 || tasks < 3 || api == stop || api == tasks || stop == tasks ||
-            !isUnixSocket(api) || !isUnixSocket(stop) || !isUnixSocket(tasks)) {
-            fprintf(stderr, "Expected the server's Docker, control and task sockets\n");
-            return 1;
+        int sockets[4];
+        for (int i = 0; i < 4; i++) {
+            int fd = args[i + 11].intValue;
+            if (fd < 3 || !isUnixSocket(fd)) {
+                fprintf(stderr, "Expected four listening Unix sockets\n");
+                return 2;
+            }
+            for (int j = 0; j < i; j++) if (sockets[j] == fd) return 2;
+            sockets[i] = fd;
         }
+        int api = sockets[0], stop = sockets[1], tasks = sockets[2], jobs = sockets[3];
         NSError *error = nil;
         VZSharedDirectory *directory = nil;
         if (path.length) {
@@ -262,6 +273,7 @@ int main(int argc, const char *__unused argv[]) {
         vm.delegate = delegate;
         delegate.api = api;
         delegate.tasks = tasks;
+        delegate.jobs = jobs;
         delegate.idle = idle;
         [vm startWithCompletionHandler:^(NSError *failure) {
             if (failure) {

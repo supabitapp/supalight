@@ -16,6 +16,7 @@ stop() {
     exit 1
 }
 
+stop jobs
 stop tasks
 if [ -d /sys/fs/cgroup/supalight ]; then
     echo 1 >/sys/fs/cgroup/supalight/cgroup.kill

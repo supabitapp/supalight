@@ -111,5 +111,8 @@ mkdir -p /sys/fs/cgroup/supalight /run/tasks
 echo +pids >/sys/fs/cgroup/supalight/cgroup.subtree_control
 /sbin/tasks </dev/null &
 echo $! >/run/tasks.pid
+mkdir -m700 /run/jobs
+/sbin/tasks jobs </dev/null &
+echo $! >/run/jobs.pid
 /sbin/network relay &
 trap - EXIT

@@ -55,13 +55,14 @@ priv fn locked(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError }
     }
 }
 
-priv fn wait_for_client(api: std.os.BorrowedFd, stop: std.os.BorrowedFd, tasks: std.os.BorrowedFd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+priv fn wait_for_client(api: std.os.BorrowedFd, stop: std.os.BorrowedFd, tasks: std.os.BorrowedFd, jobs: std.os.BorrowedFd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     let read = std.sys.Interest.of(.Readable)
     std.sys.Poll.register_fd(mut poller, api, std.sys.Token { raw: 1 }, read)?
     std.sys.Poll.register_fd(mut poller, stop, std.sys.Token { raw: 2 }, read)?
     std.sys.Poll.register_fd(mut poller, tasks, std.sys.Token { raw: 3 }, read)?
+    std.sys.Poll.register_fd(mut poller, jobs, std.sys.Token { raw: 4 }, read)?
     let events: Vec<std.sys.PollEvent> = Vec.new()
     while std.sys.Poll.wait(mut poller, mut events, .None)? == 0 {}
     for event in events {
@@ -85,9 +86,11 @@ priv fn serve(home: str, move worker: std.sys.Command) -> u8 needs { std.os.Libc
     let api_path = "$home/docker.sock"
     let stop_path = "$home/stop.sock"
     let task_path = "$home/run.sock"
+    let job_path = "$home/jobs.sock"
     remove_socket(api_path)?
     remove_socket(stop_path)?
     remove_socket(task_path)?
+    remove_socket(job_path)?
     let api = std.sys.Unix.listen_with_mode(api_path, 128, 0o600)?
     defer { std.sys.Net.close(move api) ?? () }
     defer { std.sys.Fs.remove(api_path) ?? () }
@@ -97,14 +100,19 @@ priv fn serve(home: str, move worker: std.sys.Command) -> u8 needs { std.os.Libc
     let tasks = std.sys.Unix.listen_with_mode(task_path, 128, 0o600)?
     defer { std.sys.Net.close(move tasks) ?? () }
     defer { std.sys.Fs.remove(task_path) ?? () }
+    let jobs = std.sys.Unix.listen_with_mode(job_path, 128, 0o600)?
+    defer { std.sys.Net.close(move jobs) ?? () }
+    defer { std.sys.Fs.remove(job_path) ?? () }
     disk(home)?
     let _ = inherit(lock.borrow())?
     let api_fd = inherit(api.borrow())?
     let stop_fd = inherit(stop.borrow())?
     let task_fd = inherit(tasks.borrow())?
+    let job_fd = inherit(jobs.borrow())?
     worker.args.push("$api_fd")
     worker.args.push("$stop_fd")
     worker.args.push("$task_fd")
+    worker.args.push("$job_fd")
     worker.stdout = .Inherit
     worker.stderr = .Inherit
     loop {
@@ -114,7 +122,7 @@ priv fn serve(home: str, move worker: std.sys.Command) -> u8 needs { std.os.Libc
             _ => { return 1 },
         }
         let wake = std.sys.Fs.with_lock("$home/sleep.lock", .Exclusive, || {
-            wait_for_client(api.borrow(), stop.borrow(), tasks.borrow())?
+            wait_for_client(api.borrow(), stop.borrow(), tasks.borrow(), jobs.borrow())?
         })?
         if !wake { return 0 }
     }
@@ -194,6 +202,7 @@ priv fn stop(home: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, s
         remove_socket("$home/docker.sock")?
         remove_socket("$home/stop.sock")?
         remove_socket("$home/run.sock")?
+        remove_socket("$home/jobs.sock")?
         return true
     }
     let fd = std.sys.Unix.connect("$home/stop.sock")?
@@ -213,6 +222,10 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         return 2
     }
     if command == "run" { return run_image(home)? }
+    if command == "jobs" {
+        std.sys.Stdio.write_out("unix://$home/jobs.sock\n")?
+        return 0
+    }
     if command == "socket" {
         std.sys.Stdio.write_out("$host\n")?
         return 0
@@ -230,7 +243,7 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         return 1
     }
     if command != "serve" && command != "start" && command != "stop" {
-        std.sys.Stdio.write_out("Usage: supalight start | status | socket | stop | run [--network=MODE] IMAGE COMMAND [ARG...]\n")?
+        std.sys.Stdio.write_out("Usage: supalight start | status | socket | jobs | stop | run [--network=MODE] IMAGE COMMAND [ARG...]\n")?
         return if command == "help" { 0 } else { 2 }
     }
     if !std.sys.Fs.exists(home)? {

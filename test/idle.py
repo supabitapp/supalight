@@ -78,9 +78,20 @@ def main(cli):
     task_boot = output(cli, "run", image, "sh", "-ec", "cat /proc/sys/kernel/random/boot_id; sleep 3")
     check(task_boot != boots[0] and task_boot == boot_id(), "Task failed to wake or keep the VM awake")
     wait_for_sleep(cli)
+    jobs = ["docker", "--host", output(cli, "jobs")]
+    job = output(*jobs, "run", "-d", "alpine:3.23", "cat", "/proc/sys/kernel/random/boot_id")
+    try:
+        check(output(*jobs, "wait", job) == "0", "Job failed to wake the VM")
+        time.sleep(2)
+        job_boot = output(*jobs, "logs", job)
+        check(task_boot != job_boot and job_boot == boot_id(), "VM slept with a retained job")
+    finally:
+        output(*jobs, "rm", "-f", job)
+    wait_for_sleep(cli)
     output(cli, "stop")
     check(not os.path.exists(os.environ["DOCKER_HOST"].removeprefix("unix://")),
           "Socket survived an explicit stop while asleep")
+    check(not os.path.exists(jobs[-1].removeprefix("unix://")), "Job socket survived stop")
 
 
 if __name__ == "__main__":

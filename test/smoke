@@ -48,6 +48,7 @@ printf 'FROM alpine:3.23\nUSER nobody\n' | docker buildx build --load -t local/n
 if "$cli" run local/nonroot true; then exit 1; fi
 printf 'FROM alpine:3.23\nVOLUME /declared\n' | docker buildx build --load -t local/volume -
 if "$cli" run local/volume true; then exit 1; fi
+python3 test/jobs.py "$cli"
 docker run -d --name slow-stop -v proof:/data alpine:3.23 sh -ec '
     trap "sleep 1; echo saved > /data/result; exit 0" TERM
     while true; do sleep .1; done'
@@ -55,6 +56,7 @@ docker run -d --name slow-stop -v proof:/data alpine:3.23 sh -ec '
 "$cli" stop
 test ! -S "$SUPALIGHT_HOME/docker.sock"
 test ! -S "$SUPALIGHT_HOME/run.sock"
+test ! -S "$SUPALIGHT_HOME/jobs.sock"
 "$cli" start
 test "$(docker run --rm --pull=never -v proof:/data alpine:3.23 cat /data/result)" = saved
 docker rm slow-stop >/dev/null

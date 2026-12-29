@@ -6,6 +6,8 @@ get() {
 }
 
 idle() {
+    set -- /run/jobs/*
+    [ ! -d "$1" ] || return 1
     grep -qx 'populated 0' /sys/fs/cgroup/supalight/cgroup.events || return 1
     get info | jq -e '.ContainersRunning == 0 and .ContainersPaused == 0 and .Swarm.LocalNodeState == "inactive"' >/dev/null || return 1
     get plugins | jq -e 'all(.[]; .Enabled == false)' >/dev/null || return 1

@@ -64,13 +64,35 @@ Each task gets a fresh writable overlay, PID, user, mount, IPC, UTS and cgroup n
 
 The first run mounts a read-only image view from containerd. Supalight pins it until the VM sleeps or stops. A full image ID can keep working during that interval even after Docker removes the tag. Tags are resolved through Docker on every invocation.
 
-Tasks use a separate private `run.sock` and never appear in `docker ps`. Use Docker for managed containers, image-defined non-root users or volumes, mounts, stdin, TTYs, port publishing, and translated images. Both sockets grant control of the instance. Keep them private.
+One-shot tasks use a private `run.sock` and never appear in `docker ps`. Use the [jobs socket](#manage-short-lived-jobs) if a command needs to outlive its client. Keep every instance socket private.
+
+## Manage short-lived jobs
+
+Use `.build/supalight jobs` for detached Linux ARM64 containers that can disappear when the VM stops. The Docker CLI can create, start, inspect, list, wait for, stop, kill and remove jobs. The jobs socket has its own container list. Pull or build the image on the regular Docker socket first.
+
+```sh
+.build/supalight start
+docker --host "$(.build/supalight socket)" pull --platform linux/arm64 alpine:3.23
+jobs_host=$(.build/supalight jobs)
+id=$(docker --host "$jobs_host" run -d alpine:3.23 sh -c 'echo finished; exit 37')
+docker --host "$jobs_host" wait "$id"
+docker --host "$jobs_host" logs "$id"
+docker --host "$jobs_host" rm "$id"
+```
+
+Expect `37` from `wait` and `finished` from `logs`. Starting an exited job again preserves its writable files. Jobs use the same sandbox as one-shot tasks, with a private writable layer in guest memory. Creation resolves the current image tag and pins that image for the job. The image's entrypoint and command apply unless overridden.
+
+The default network is a private bridge. Use `--network=none` to work offline or `--network=container:ID` to share a running job's network. A full Docker container ID works too, unless the container uses host networking.
+
+Remove jobs when finished. Even an exited job keeps the VM awake. Each job retains up to 1 MiB of recent combined output, and an instance can hold 256 jobs. Explicitly stopping Supalight discards all jobs, their files and their logs.
+
+Use `.build/supalight socket` for durable containers, Compose, builds, non-root images, volumes, ports, resource limits, custom environment variables, health checks, attached streams, TTYs and translated images. The jobs socket implements a subset of Docker API v1.48. It never routes a container operation to the full engine.
 
 ## When the VM sleeps
 
 After 60 seconds without a Docker client or task, Supalight checks the engine for work. It leaves the VM running for active or paused containers, containers with a restart policy, enabled plugins, or an active Swarm. A Docker event stream also keeps it awake. Stopped containers with no restart policy can stay on disk.
 
-When idle, the guest stops Docker and unmounts the disk. A small Blood process holds the Mac socket open. The next Docker request or task waits for the VM to boot, then reaches the engine. `supalight status` reports a sleeping VM without waking it. An explicit `supalight stop` closes the socket and disables wake until the next start.
+When idle, the guest stops Docker and unmounts the disk. A small Blood process holds the Mac sockets open. The next Docker request, job or task waits for the VM to boot. `supalight status` reports a sleeping VM without waking it. An explicit `supalight stop` closes the sockets and disables wake until the next start.
 
 ## What runs where
 
@@ -79,6 +101,8 @@ Blood manages the CLI, instance lock, data disk and sockets. It starts a separat
 The read-only Alpine system runs stock `dockerd` with [embedded containerd](https://docs.docker.com/engine/daemon/embedded-containerd/) and integrated BuildKit. This experimental Docker feature runs containerd in the daemon process. It keeps the containerd image store and omits the Kubernetes CRI service. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc.
 
 A sparse 24 GiB ext4 disk holds `/var/lib`. New disks enable fast commits and support file verity. Existing disks keep their format. The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
+
+The first jobs connection starts a [Go service](guest/jobs) inside Linux. It accepts only host connections over vsock, looks up images through containerd and uses the [task launcher](guest/tasks.c) for isolation. The guest build installs the Go toolchain in a build stage. The Mac needs no Go installation.
 
 ## Networking
 

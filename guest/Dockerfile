@@ -21,6 +21,13 @@ RUN cc -O2 -std=c17 -Wall -Wextra -Werror /task-filter.c -lseccomp -o /filter &&
 COPY tasks.c tasks.h task-network.c /
 RUN cc -O2 -std=c17 -Wall -Wextra -Werror -s /tasks.c /task-network.c -ljson-c -lmnl -o /tasks
 
+FROM base AS jobs
+RUN apk add --no-cache go
+COPY jobs/go.mod jobs/go.sum /src/
+RUN cd /src && go mod download
+COPY jobs/ /src/
+RUN --mount=type=cache,target=/root/.cache/go-build cd /src && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /jobs .
+
 FROM base AS system
 RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
@@ -31,6 +38,7 @@ COPY --from=kernel /src/flow.ko /src/swap.ko /lib/
 COPY --from=network /network /sbin/network
 COPY --from=tasks /task.bpf /etc/task.bpf
 COPY --from=tasks /tasks /sbin/tasks
+COPY --from=jobs /jobs /sbin/jobs
 COPY inittab rosetta.json /etc/
 COPY --chmod=755 boot shutdown lease idle cache-runtime task-image task-bridge /sbin/
 
