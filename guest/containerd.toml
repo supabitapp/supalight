@@ -1,0 +1,17 @@
+version = 3
+root = "/var/lib/docker/containerd/daemon"
+state = "/run/docker/containerd/daemon"
+disabled_plugins = [
+    "io.containerd.cri.v1.images",
+    "io.containerd.cri.v1.runtime",
+    "io.containerd.grpc.v1.cri",
+    "io.containerd.podsandbox.controller.v1.podsandbox",
+]
+
+[grpc]
+address = "/run/docker/containerd/containerd.sock"
+max_recv_message_size = 16777216
+max_send_message_size = 16777216
+
+[debug]
+level = "warn"

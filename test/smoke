@@ -21,9 +21,11 @@ first=$!
 wait "$first"
 "$cli" status
 python3 test/streams.py
-test "$(docker info --format '{{.Name}} {{.DefaultRuntime}}')" = 'supalight runc'
+test "$(docker info --format '{{.Name}} {{.DefaultRuntime}}')" = 'supalight crun'
 docker pull --platform linux/arm64 alpine:3.23
 test "$(docker run --rm alpine:3.23 uname -m)" = aarch64
+test "$(docker run --rm --pid=host alpine:3.23 cat /proc/1/comm)" = init
+test "$(docker run --rm --runtime=runc alpine:3.23 uname -m)" = aarch64
 test "$(printf 'sleep 1; echo late\n' | docker run --rm -i alpine:3.23 sh)" = late
 docker run --rm -v proof:/data alpine:3.23 sh -ec 'echo saved > /data/result'
 docker run --rm -d --name idle alpine:3.23 sleep 120

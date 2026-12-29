@@ -97,7 +97,7 @@ static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu
     config.memorySize = mib * 1024 * 1024;
     VZLinuxBootLoader *loader = [[VZLinuxBootLoader alloc] initWithKernelURL:[guest URLByAppendingPathComponent:@"Image"]];
     loader.initialRamdiskURL = [guest URLByAppendingPathComponent:@"initrd"];
-    NSMutableString *args = [@"console=hvc0 loglevel=4 panic=-1" mutableCopy];
+    NSMutableString *args = [@"console=hvc0 loglevel=4 panic=-1 swiotlb=4096 rcupdate.rcu_expedited=1" mutableCopy];
     if (VZLinuxRosettaDirectoryShare.availability == VZLinuxRosettaAvailabilityInstalled) {
         VZVirtioFileSystemDeviceConfiguration *share = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:@"rosetta"];
         share.share = [[VZLinuxRosettaDirectoryShare alloc] initWithError:error];
@@ -109,10 +109,12 @@ static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu
     config.bootLoader = loader;
     NSURL *root = [guest URLByAppendingPathComponent:@"system.ext4"];
     NSURL *data = [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"data.raw"]];
-    VZDiskImageStorageDeviceAttachment *systemDisk = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:root readOnly:YES error:error];
+    VZDiskImageStorageDeviceAttachment *systemDisk = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:root
+        readOnly:YES cachingMode:VZDiskImageCachingModeCached
+        synchronizationMode:VZDiskImageSynchronizationModeFsync error:error];
     if (!systemDisk) return nil;
     VZDiskImageStorageDeviceAttachment *dataDisk = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:data
-        readOnly:NO cachingMode:VZDiskImageCachingModeAutomatic
+        readOnly:NO cachingMode:VZDiskImageCachingModeCached
         synchronizationMode:full ? VZDiskImageSynchronizationModeFull : VZDiskImageSynchronizationModeFsync
         error:error];
     if (!dataDisk) return nil;
@@ -124,7 +126,6 @@ static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu
     net.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
     config.networkDevices = @[net];
     config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
-    config.memoryBalloonDevices = @[[[VZVirtioTraditionalMemoryBalloonDeviceConfiguration alloc] init]];
     config.entropyDevices = @[[[VZVirtioEntropyDeviceConfiguration alloc] init]];
     VZVirtioConsoleDeviceSerialPortConfiguration *serial = [[VZVirtioConsoleDeviceSerialPortConfiguration alloc] init];
     serial.attachment = [[VZFileHandleSerialPortAttachment alloc] initWithFileHandleForReading:nil fileHandleForWriting:NSFileHandle.fileHandleWithStandardOutput];

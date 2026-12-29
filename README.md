@@ -28,7 +28,7 @@ docker --host "$(.build/supalight socket)" run --rm --platform linux/amd64 \
 
 Blood manages the CLI, instance lock, data disk, sockets, readiness check, and shutdown. The Objective-C adapter starts one VM through Apple's Virtualization framework and forwards bytes between the Mac socket and a virtio socket. The VM boots directly from an ARM64 kernel and a small initramfs.
 
-The read-only Alpine system runs stock `dockerd`, containerd, runc, and the integrated BuildKit builder. A second, sparse 24 GiB ext4 disk holds `/var/lib`. The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
+The read-only Alpine system runs stock `dockerd`, containerd, and the integrated BuildKit builder. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc. A second, sparse 24 GiB ext4 disk holds `/var/lib`. New disks use ext4 fast commits. Existing disks keep their format and containerd image store. The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
 Mac directory sharing and published ports on Mac localhost are still pending. Docker bind paths and published ports refer to the guest. The VM can keep memory after a container exits. Stopping it releases that memory. Git build contexts and swap limits are unavailable in this guest. Use disposable development data for now.
 
