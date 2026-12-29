@@ -15,41 +15,54 @@ mount -t tmpfs tmpfs /dev/shm
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 hostname supalight
 ulimit -n 1048576
-echo 48 >/sys/block/vda/queue/read_ahead_kb
-modprobe virtio_rng
-modprobe virtio_net
+echo 96 >/sys/block/vda/queue/read_ahead_kb
+modprobe -a virtio_rng virtio_net
 ip link set lo up
 ip link set eth0 up
-udhcpc -i eth0 -s /sbin/lease -t 4 -T 1 -b &
+udhcpc -i eth0 -s /sbin/lease -t 4 -T 1 -b -R -p /run/udhcpc.pid &
 lease=$!
+modprobe -a vmw_vsock_virtio_transport overlay bridge br_netfilter veth &
+modules=$!
 marker=supalight-empty-v1
 if printf %s "$marker" | cmp -s -n "${#marker}" /dev/vdb -; then
-    mkfs.ext4 -q -F -O fast_commit -E nodiscard,lazy_journal_init=1 /dev/vdb
+    mkfs.ext4 -q -F -O fast_commit,verity -E nodiscard,lazy_journal_init=1 /dev/vdb
     dd if=/dev/zero of=/dev/vdb bs=512 count=1 2>/dev/null
 fi
 mount -o noatime -t ext4 /dev/vdb /var/lib
-containerd --config /etc/containerd.toml &
-echo $! >/run/containerd.pid
-modprobe vmw_vsock_virtio_transport
-modprobe overlay
-modprobe bridge
-modprobe br_netfilter
-modprobe veth
+trap 'echo "Guest boot failed on line $LINENO" >&2; exec /sbin/shutdown' EXIT
 if grep -qw supalight.rosetta /proc/cmdline; then
-    modprobe virtiofs
-    modprobe binfmt_misc
+    modprobe -a virtiofs binfmt_misc
     mount -t virtiofs -o ro rosetta /rosetta
     mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
-    registration=':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/rosetta/rosetta:F'
+    registration=':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/rosetta/rosetta:POCF'
     echo "$registration" >/proc/sys/fs/binfmt_misc/register
+    if [ -x /rosetta/rosettad ] && grep -qw supalight.cache /proc/cmdline; then
+        cache=/var/lib/rosettad
+        socket=$cache/uds/rosetta.sock
+        mkdir -p /run/cdi "$cache/uds"
+        chmod 0700 "$cache"
+        rm -f "$socket"
+        /rosetta/rosettad daemon "$cache" &
+        echo $! >/run/rosettad.pid
+        for _ in $(seq 100); do
+            if [ -S "$socket" ]; then
+                chmod 0666 "$socket"
+                cp /etc/rosetta.json /run/cdi/
+                break
+            fi
+            sleep .01
+        done
+    fi
 fi
-socat VSOCK-LISTEN:2376,fork EXEC:/sbin/shutdown &
+wait "$modules"
 dockerd --host=unix:///run/docker.sock --group=root --log-level=warn \
-    --containerd=/run/docker/containerd/containerd.sock \
+    --feature embedded-containerd \
     --add-runtime crun=/usr/bin/crun --default-runtime crun &
 daemon=$!
+socat VSOCK-LISTEN:2376,fork EXEC:/sbin/shutdown &
+socat VSOCK-LISTEN:2377,fork EXEC:/sbin/idle &
 wait "$lease"
-until [ -S /run/docker.sock ]; do
+until [ -S /run/docker.sock ] && curl -fs --unix-socket /run/docker.sock http://localhost/_ping >/dev/null; do
     kill -0 "$daemon"
     sleep .005
 done

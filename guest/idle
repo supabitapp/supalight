@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+get() {
+    curl --unix-socket /run/docker.sock --max-time 3 -fsS "http://localhost/$1"
+}
+
+idle() {
+    get info | jq -e '.ContainersRunning == 0 and .ContainersPaused == 0 and .Swarm.LocalNodeState == "inactive"' >/dev/null || return 1
+    get plugins | jq -e 'all(.[]; .Enabled == false)' >/dev/null || return 1
+    ids=$(get 'containers/json?all=true' | jq -er '
+        if all(.[]; .State == "exited" or .State == "created")
+        then map(.Id) | join(" ") else false end') || return 1
+    for id in $ids; do
+        get "containers/$id/json" | jq -e '
+            .HostConfig.RestartPolicy.Name | . == "no" or . == ""' >/dev/null || return 1
+    done
+}
+
+if idle; then printf 1; else printf 0; fi

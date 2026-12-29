@@ -17,7 +17,8 @@ stop() {
 }
 
 stop docker
-stop containerd
+stop rosettad
+stop udhcpc
 sync
 umount /var/lib
 poweroff -f

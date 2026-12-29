@@ -1,6 +1,6 @@
 # Supalight
 
-Run Docker Engine in a small Linux VM on Apple silicon. This first milestone boots a VM, serves a private Docker socket, and keeps images and volumes across restarts. It leaves your Docker context alone.
+Run Docker Engine in a small Linux VM on Apple silicon. Supalight serves a private Docker socket, keeps images and volumes on disk, and releases the VM's memory when idle. It leaves your Docker context alone.
 
 ## Try it
 
@@ -24,13 +24,30 @@ docker --host "$(.build/supalight socket)" run --rm --platform linux/amd64 \
   node:22.23.3-bookworm-slim node -p process.arch
 ```
 
+For a trusted AMD64 workload that runs repeatedly, opt into the persistent translation cache. On macOS 14 or later with the Rosetta cache daemon installed, add the device to each container that needs it.
+
+```sh
+docker --host "$(.build/supalight socket)" run --rm --platform linux/amd64 \
+  --device=supalight.dev/rosetta=cached node:22.23.3-bookworm-slim node -p process.arch
+```
+
+The first translation can take seconds. Later containers can reuse the compiled code, even after a VM restart. The device grants access to a shared Rosetta daemon socket. Use it only with trusted images. The cache lives on the data disk under `/var/lib/rosettad` in the guest.
+
+## When the VM sleeps
+
+After 60 seconds without a Docker client, Supalight checks the engine for work. It leaves the VM running for active or paused containers, containers with a restart policy, enabled plugins, or an active Swarm. A Docker event stream also keeps it awake. Stopped containers with no restart policy can stay on disk.
+
+When idle, the guest stops Docker and unmounts the disk. A small Blood process holds the Mac socket open. The next Docker request waits for the VM to boot, then reaches the engine. `supalight status` reports a sleeping VM without waking it. An explicit `supalight stop` closes the socket and disables wake until the next start.
+
 ## What runs where
 
-Blood manages the CLI, instance lock, data disk, sockets, readiness check, and shutdown. The Objective-C adapter starts one VM through Apple's Virtualization framework and forwards bytes between the Mac socket and a virtio socket. The VM boots directly from an ARM64 kernel and a small initramfs.
+Blood manages the CLI, instance lock, data disk, sockets and VM process. The Objective-C adapter boots Linux through Apple's Virtualization framework and forwards socket traffic over virtio. Each instance retains its own MAC address and releases its DHCP lease on normal shutdown.
 
-The read-only Alpine system runs stock `dockerd`, containerd, and the integrated BuildKit builder. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc. A second, sparse 24 GiB ext4 disk holds `/var/lib`. New disks use ext4 fast commits. Existing disks keep their format and containerd image store. The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
+The read-only Alpine system runs stock `dockerd` with [embedded containerd](https://docs.docker.com/engine/daemon/embedded-containerd/) and integrated BuildKit. This experimental Docker feature runs containerd in the daemon process. It keeps the containerd image store and omits the Kubernetes CRI service. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc.
 
-Mac directory sharing and published ports on Mac localhost are still pending. Docker bind paths and published ports refer to the guest. The VM can keep memory after a container exits. Stopping it releases that memory. Git build contexts and swap limits are unavailable in this guest. Use disposable development data for now.
+A sparse 24 GiB ext4 disk holds `/var/lib`. New disks enable fast commits and support file verity. Existing disks keep their format. The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
+
+Mac directory sharing and port forwarding to Mac localhost are still pending. Bind mount paths and published ports refer to the guest. While the VM is awake, macOS can continue to charge it for memory freed inside Linux. Git build contexts and swap limits are unavailable in this guest. Use disposable development data for now.
 
 ## Settings
 
@@ -41,7 +58,10 @@ Set these before starting a stopped VM. Use the same home for each command that 
 | `SUPALIGHT_HOME` | `~/.supalight` | Private absolute directory for the disk, sockets, locks, and `machine.log`. Supalight creates it with mode 0700. |
 | `SUPALIGHT_CPUS` | `4` | Virtual CPU count |
 | `SUPALIGHT_MEMORY_MIB` | `4096` | Guest memory limit in MiB |
+| `SUPALIGHT_IDLE_SECONDS` | `60` | Seconds to wait before checking for idle. Use `0` to keep the VM running. |
 | `SUPALIGHT_DISK_SYNC` | `fsync` | Use `full` to flush the drive's internal cache on guest sync requests. |
+
+The guest uses [expedited Linux RCU grace periods](https://docs.kernel.org/admin-guide/kernel-parameters.html) to reduce the time spent cleaning up network namespaces. This can increase CPU use and energy consumption.
 
 The default [fsync mode](https://developer.apple.com/documentation/virtualization/vzdiskimagesynchronizationmode/fsync) reduces write latency. A sudden power loss can lose data still in the drive cache. Choose [full synchronization](https://developer.apple.com/documentation/virtualization/vzdiskimagesynchronizationmode/full) for stronger durability.
 
@@ -49,6 +69,6 @@ Keep `.build/guest` beside the signed executable. If startup fails, check `machi
 
 ## Verify
 
-`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` uses Python 3.9 or later and starts a temporary VM and tests concurrent startup, streaming, exec, a local image build, shutdown, and persistence. Set `SUPALIGHT_TEST_AMD64=1` to include the translated Node workload.
+`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, both OCI runtimes, a local image build, disk persistence, sleep and concurrent wake. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
 
 See the [benchmark instructions and measurements](bench/README.md) for the timed workloads.
