@@ -28,6 +28,9 @@ python3 test/routes.py
 test "$(docker run --rm alpine:3.23 uname -m)" = aarch64
 test "$(docker run --rm --pid=host alpine:3.23 cat /proc/1/comm)" = init
 test "$(docker run --rm --runtime=runc alpine:3.23 uname -m)" = aarch64
+docker run --rm --memory=64m --memory-swap=128m alpine:3.23 sh -ec '
+    test "$(cat /sys/fs/cgroup/memory.swap.max)" = 67108864
+    test "$(wc -l </proc/swaps)" = 1'
 device=type=bind,src=/dev/hwrng,dst=/dev/probe,readonly
 docker run --rm --mount "$device" --device-cgroup-rule='c 10:183 r' alpine:3.23 sh -ec ': </dev/probe'
 docker run --rm --mount "$device" alpine:3.23 sh -ec '
