@@ -121,7 +121,7 @@ Blood manages the CLI, instance lock, data disk and sockets. It starts a separat
 
 The read-only Alpine system runs stock `dockerd` with [embedded containerd](https://docs.docker.com/engine/daemon/embedded-containerd/) and integrated BuildKit. This experimental Docker feature runs containerd in the daemon process. It keeps the containerd image store and omits the Kubernetes CRI service. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc.
 
-The guest [rebuilds the containerd task shim](guest/shim) with a [Go scheduler fix](https://go.dev/cl/873403) for a race that can stall container starts. The build stops if Alpine changes the packaged shim or the scheduler source no longer matches. Remove the rebuild once Alpine ships a shim compiled with the [fix](https://go.dev/issue/83882).
+The guest [rebuilds the containerd task shim](guest/shim) with a [Go scheduler backport](https://go.dev/cl/873403) for a race that can stall container starts. The build also disables transparent huge pages for the shim’s Go heap with `disablethp=1`. Containers do not inherit this setting. Remove the backport when Alpine’s Go toolchain includes the [fix](https://go.dev/issue/83882). Before switching to Alpine’s packaged shim, verify it includes the fix and compare heap mappings and memory use with several containers running.
 
 A sparse 24 GiB ext4 disk holds `/var/lib`. New disks enable fast commits and support file verity. Existing disks keep their format. The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 

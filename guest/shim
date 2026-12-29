@@ -20,16 +20,25 @@ cd /src
 tar xzf /containerd.tar.gz --strip-components=1
 revision=575b6ec1f834632945ce544c157809932e75af95
 pkg=github.com/containerd/containerd/v2/version
-CGO_ENABLED=1 go build -mod=readonly -trimpath -buildmode=pie -tags 'urfave_cli_no_docs no_grpc' \
-    -ldflags="-X $pkg.Version=v2.4.4 -X $pkg.Revision=$revision -X $pkg.Package=github.com/containerd/containerd/v2 -extldflags \"-static\" -s -w" \
-    -o /shim ./cmd/containerd-shim-runc-v2
+target=./cmd/containerd-shim-runc-v2
+tags='urfave_cli_no_docs no_grpc'
+defaults=$(CGO_ENABLED=1 go list -mod=readonly -tags "$tags" -f '{{.DefaultGODEBUG}}' "$target")
+defaults=${defaults:+$defaults,}disablethp=1
+CGO_ENABLED=1 go build -mod=readonly -trimpath -buildmode=pie -tags "$tags" \
+    -ldflags="-X runtime.godebugDefault=$defaults -X $pkg.Version=v2.4.4 -X $pkg.Revision=$revision -X $pkg.Package=github.com/containerd/containerd/v2 -extldflags \"-static\" -s -w" \
+    -o /shim "$target"
 strip /shim
+if ! grep -Fq 'debug.disablethp' "$(go env GOROOT)/src/runtime/mem_linux.go" || ! strings /shim | grep -Fx "$defaults" >/dev/null; then
+    echo 'Go heap settings changed. Review transparent huge pages for the shim.' >&2
+    exit 1
+fi
 sha256sum /shim
 
 notices=/out/usr/share/licenses/containerd-shim-runc-v2
 install -Dm644 /go-LICENSE "$notices/go/LICENSE"
 cp LICENSE NOTICE "$notices/"
 printf '%s\n' "containerd v2.4.4, revision $revision" \
+    "Linked GODEBUG defaults = $defaults" \
     'Go scheduler backport of https://go.dev/cl/873403 for https://go.dev/issue/83882.' > "$notices/SOURCE"
 go version -m /shim > "$notices/modules"
 awk '$1 == "dep" {print $2}' "$notices/modules" | while read -r module; do
