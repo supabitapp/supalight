@@ -77,6 +77,19 @@ docker --host "$host" run --rm --pull=never --platform linux/arm64 --shm-size 38
   alpine:3.23 sh -ec 'dd if=/dev/urandom of=/dev/shm/data bs=1M count=256 2>/dev/null; wc -c </dev/shm/data; sleep 5'
 ```
 
+### Memory with a service running
+
+Use a stopped test instance with Alpine already on disk. The script leaves one container running while each job writes random data to shared memory, checks the byte count and reads it back to verify the digest. It checks the service and boot ID after every job. The timer includes the Docker CLI. Sampling every 50 ms can miss a short peak and adds up to one sample interval to the duration.
+
+```sh
+home=${SUPALIGHT_HOME:-$HOME/.supalight}
+for resident in 128 1024 1024 128; do
+  SUPALIGHT_SWAP_MIB=1024 .build/supalight start
+  python3 bench/paging.py "$home" --resident-mib "$resident" --rounds 4
+  .build/supalight stop
+done
+```
+
 ## M5 Max results
 
 These tests ran on an 18-core M5 Max with 128 GiB and macOS 27.2.1 (26B131). The guest ran Linux 7.3.11, Docker Engine 29.10.2 with embedded containerd, and crun 1.32.
@@ -131,6 +144,17 @@ The [HTTP samples](results/ports.csv) include two 200-round passes with the init
 ### Memory and wake
 
 In [one allocation test](results/footprint-m5-max.csv), macOS charged the three Supalight processes a combined 494 MiB after running Alpine. Writing 256 MiB into a container's shared memory raised the footprint to 759 MiB. It stayed near 760 MiB after the container exited. With the default 60-second idle setting, the VM worker and virtualization service exited and the remaining listener used 1.47 MiB. The next `supalight run` woke the VM, resolved the Alpine tag and printed the architecture in 546 ms. That last time is a single observation.
+
+### Paging with a service running
+
+In [16 jobs across four fresh boots](results/paging.csv), each container wrote and verified 768 MiB under a 1 GiB total limit. The VM had four CPUs, 4 GiB of RAM and 1 GiB of host-backed swap in both cases. The resident limit determined whether the job used the pool. Each boot ran four jobs. The second pair of boots reversed the order.
+
+| Resident limit | Median swap peak | Median job time | Median peak Mac footprint | Median footprint 3 s after exit |
+| ---: | ---: | ---: | ---: | ---: |
+| 1024 MiB | 0 MiB | 5.77 s | 1274 MiB | 1274 MiB |
+| 128 MiB | 644 MiB | 6.19 s | 1325 MiB | 676 MiB |
+
+The smaller resident limit saved about 597 MiB three seconds after exit. Jobs took 7% longer and peak Mac memory rose by 52 MiB. This test forces paging. Enabling the pool alone does not force Linux to move ordinary resident pages into it.
 
 ## M5 Pro results
 
