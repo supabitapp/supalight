@@ -37,6 +37,15 @@ python3 bench/tasks.py "$host" --cli .build/supalight --rounds 30 > commands.csv
 
 The socket test resolves image IDs before timing. The CLI test times the full command, including process startup and tag resolution. Both include a second workload that checks for a clean filesystem, writes and reads the round number, then exits with code 37. Add `--node` after pulling the ARM64 Node image. Pass additional Docker sockets as `NAME=unix:///absolute/path` after the instance socket. Use the same CPU and memory limits for each VM and omit round zero from warm statistics.
 
+## Published TCP ports
+
+Start one ARM64 Node server per socket. The client alternates engines over Mac loopback, times each complete HTTP response, and checks the result. The first two cases use a 32-byte response on a new or reused connection. The last two reuse the connection for an 8 MiB download and upload. The client compares every downloaded byte and checks the server's reported upload length. Server startup and cleanup fall outside the timer. The smoke test separately echoes random bytes through both forwarding paths.
+
+```sh
+docker --host "$host" pull --platform linux/arm64 node:22.23.3-bookworm-slim
+python3 bench/ports.py "Supalight=$host" --rounds 120 > ports.csv
+```
+
 ## Startup
 
 Use an existing test disk with the native image preloaded. Stop the instance before measuring it. Each trial starts the engine, checks for a successful Docker `/_ping`, waits for the start command to finish, then stops the engine. With `--first-container` it also completes a native bridge cycle before stopping. Both readiness and first-cycle times start at CLI launch. Repeat `--engine` with separate test instances to rotate the order. The script will start and stop each named instance repeatedly.

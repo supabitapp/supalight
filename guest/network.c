@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -80,7 +81,7 @@ static void accept_stream(struct evconnlistener *listener, int fd, struct sockad
         return;
     }
     struct target *target = ctx;
-    struct sl_request request = {.version = 1, .operation = SL_CONNECT};
+    struct sl_request request = {.version = 2, .operation = SL_CONNECT};
     if (target->address.ss_family == AF_VSOCK) {
         struct sockaddr_in dst;
         socklen_t len = sizeof(dst);
@@ -149,6 +150,8 @@ static int gateway(void) {
     struct sockaddr_in local = {
         .sin_family = AF_INET, .sin_addr.s_addr = htonl(0xc00002fe), .sin_port = htons(SL_NETWORK)
     };
+    umask(0077);
+    if (target.loop && sl_routes(target.loop)) perror("direct TCP routes");
     if (!target.loop || !evconnlistener_new_bind(target.loop, accept_stream, &target,
             LEV_OPT_REUSEABLE, 256, (struct sockaddr *)&local, sizeof(local))) {
         perror("host gateway");
@@ -187,7 +190,7 @@ static int publish(char **args) {
         execv("/usr/bin/docker-proxy", args);
         return proxy_error("exec docker-proxy");
     }
-    struct sl_request request = {.version = 1};
+    struct sl_request request = {.version = 2};
     if (bound.ss_family == AF_INET) {
         struct sockaddr_in *v4 = (void *)&bound;
         if (v4->sin_addr.s_addr != INADDR_ANY && v4->sin_addr.s_addr != htonl(INADDR_LOOPBACK))
@@ -222,6 +225,8 @@ static int publish(char **args) {
             evutil_make_socket_nonblocking(4) || !evconnlistener_new(target.loop, accept_stream, &target, 0, 256, 4))
             return proxy_error("listen for published port");
         request.service = htonl(local.svm_port);
+        if (target.address.ss_family == AF_INET)
+            request.direct = htonl(sl_route((struct sockaddr_in *)&target.address));
     }
     int lease = socket(AF_VSOCK, SOCK_STREAM, 0);
     struct timeval timeout = {.tv_sec = 5};

@@ -1,9 +1,14 @@
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS base
 
+FROM base AS kernel
+RUN apk add --no-cache --no-scripts linux-virt linux-virt-dev gcc make musl-dev binutils
+COPY Kbuild flow.c /src/
+RUN make -C /lib/modules/*/build M=/src modules && strip --strip-debug /src/flow.ko
+
 FROM base AS network
-RUN apk add --no-cache gcc musl-dev linux-headers libevent-dev
-COPY network.c network.h datagram.c /
-RUN cc -Os -std=c17 -Wall -Wextra -Werror -s /network.c /datagram.c -levent_core -o /network
+RUN apk add --no-cache gcc musl-dev linux-headers libevent-dev nftables-dev
+COPY network.c network.h datagram.c routes.c /
+RUN cc -Os -std=c17 -Wall -Wextra -Werror -s /network.c /datagram.c /routes.c -levent_core -lnftables -o /network
 
 FROM network AS tasks
 RUN apk add --no-cache libseccomp-dev jq json-c-dev libmnl-dev
@@ -17,9 +22,12 @@ COPY tasks.c tasks.h task-network.c /
 RUN cc -O2 -std=c17 -Wall -Wextra -Werror -s /tasks.c /task-network.c -ljson-c -lmnl -o /tasks
 
 FROM base AS system
-RUN apk add --no-cache --no-scripts linux-virt docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent
+RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
 RUN apk add --no-cache --no-scripts bubblewrap containerd-ctr dnsmasq json-c libmnl
+COPY --from=kernel /boot/vmlinuz-virt /boot/
+COPY --from=kernel /lib/modules/ /lib/modules/
+COPY --from=kernel /src/flow.ko /lib/flow.ko
 COPY --from=network /network /sbin/network
 COPY --from=tasks /task.bpf /etc/task.bpf
 COPY --from=tasks /tasks /sbin/tasks

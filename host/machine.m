@@ -257,7 +257,7 @@ uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool
                 return;
             }
             delegate.device = (VZVirtioSocketDevice *)vm.socketDevices.firstObject;
-            delegate.network = [[SLNetwork alloc] initWithDevice:delegate.device hostPorts:policy];
+            delegate.network = [[SLNetwork alloc] initWithDevice:delegate.device hostPorts:policy mac:config.networkDevices.firstObject.MACAddress];
             [delegate waitForRelay:stop];
         }];
         CFRunLoopRun();

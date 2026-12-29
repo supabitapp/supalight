@@ -8,9 +8,10 @@ struct sl_request {
     uint8_t operation;
     uint16_t port;
     uint32_t service;
+    uint32_t direct;
 };
 
-_Static_assert(sizeof(struct sl_request) == 8, "network request size");
+_Static_assert(sizeof(struct sl_request) == 12, "network request size");
 
 enum { SL_UDP_QUEUE = 1048576, SL_UDP_TIMEOUT = 90 };
 
@@ -24,5 +25,8 @@ _Static_assert(sizeof(struct sl_datagram) == 4, "datagram header size");
 #ifdef __linux__
 #include <sys/socket.h>
 struct event_base;
+struct sockaddr_in;
+int sl_routes(struct event_base *loop);
+uint16_t sl_route(const struct sockaddr_in *target);
 int sl_datagrams(struct event_base *loop, int lease, const struct sockaddr *target, socklen_t size);
 #endif
