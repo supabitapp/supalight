@@ -77,7 +77,41 @@ docker --host "$host" run --rm --pull=never --platform linux/arm64 --shm-size 38
   alpine:3.23 sh -ec 'dd if=/dev/urandom of=/dev/shm/data bs=1M count=256 2>/dev/null; wc -c </dev/shm/data; sleep 5'
 ```
 
-## Measurements on Apple silicon
+## M5 Max results
+
+The [split CLI and worker](https://github.com/supabitapp/supalight/commit/faffd857d63f0acf9725180a129d0f5b9c077324) ran on an 18-core M5 Max with 128 GiB and macOS 27.2.1 (26B131). The VM had two virtual CPUs and 8 GiB. The guest ran Linux 7.3.11, Docker Engine 29.10.2 with embedded containerd, and crun 1.32. All times below are warm milliseconds. Each test rotated with another engine on this Mac. The linked CSVs contain only this instance's rows.
+
+### ARM64 commands
+
+The [socket tests](results/tasks.csv) used 60 rounds per case. The task socket runs one command and discards its filesystem. The Docker API creates a managed container, starts it, waits for exit, then removes it. Both paths used the same image IDs. The first task on a new VM took 39.2 ms to prepare the Alpine image and run `/bin/true` on a bridge. That observation is in round zero.
+
+| Workload | Network | Task median | Task p95 | Docker median | Docker p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `/bin/true` | Bridge | 1.92 | 2.13 | 48.77 | 54.98 |
+| `/bin/true` | Shared | 1.44 | 1.56 | 36.65 | 54.70 |
+| Write, read and exit 37 | Bridge | 2.14 | 2.30 | 48.21 | 56.28 |
+| Write, read and exit 37 | Shared | 1.73 | 1.93 | 36.71 | 46.59 |
+| Node | Bridge | 11.03 | 12.18 | 57.82 | 67.99 |
+| Node | Shared | 10.45 | 11.34 | 45.63 | 51.25 |
+
+The [CLI tests](results/commands.csv) include process startup and tag lookup. Across 30 rounds on the bridge, the write-and-read command took a median 9.12 ms with `supalight run` and 57.74 ms with `docker run --rm`. The Node command took 19.58 ms and 67.86 ms respectively.
+
+### HTTP over Mac loopback
+
+The [HTTP samples](results/ports.csv) include two 200-round passes with the initial engine order reversed. The table pools both passes after excluding each warmup. Upload timing varied across passes. The medians were 2.16 ms and 1.82 ms.
+
+| Request | Median | p95 |
+| --- | ---: | ---: |
+| 32 bytes, new connection | 0.434 | 0.545 |
+| 32 bytes, reused connection | 0.180 | 0.220 |
+| 8 MiB download | 1.267 | 2.080 |
+| 8 MiB upload | 1.954 | 3.231 |
+
+### Memory and wake
+
+In [one allocation test](results/footprint-m5-max.csv), macOS charged the three Supalight processes a combined 494 MiB after running Alpine. Writing 256 MiB into a container's shared memory raised the footprint to 759 MiB. It stayed near 760 MiB after the container exited. With the default 60-second idle setting, the VM worker and virtualization service exited and the remaining listener used 1.47 MiB. The next `supalight run` woke the VM, resolved the Alpine tag and printed the architecture in 546 ms. That last time is a single observation.
+
+## M5 Pro results
 
 Measured on an Apple M5 Pro with 18 cores and 48 GiB, macOS 27.0 (26A425). [Supalight dc80a4d](https://github.com/supabitapp/supalight/commit/dc80a4d5809254b0c972a4d767b0937de36af82a) used 4 virtual CPUs, 4 GiB, Linux 7.3.11, Docker Engine 29.10.2 with embedded containerd, crun 1.32 and a persistent ext4 disk with fast commits and `fsync`. The Mac stayed in normal use. Treat small differences as approximate.
 
