@@ -12,7 +12,7 @@ python3 bench/cycles.py "Supalight=$host" --rounds 20 > cycles.csv
 
 ## Container cycles
 
-Each cycle uses Docker API v1.48 to create a container, start it, wait for a successful exit, then remove it. A failed API call or a nonzero exit fails the run. The timer includes all four requests and the process itself. It excludes downloads and Docker CLI startup. The client reuses its HTTP connection when possible.
+Each cycle uses Docker API v1.48 to create a container, start it, wait for the expected exit code, then remove it. A failed API call or unexpected exit code fails the run. The timer includes all four requests and the process itself. It excludes downloads and Docker CLI startup. The client reuses its HTTP connection when possible.
 
 The native control runs Alpine `/bin/true`. The two AMD64 cases use the same Node image for `/bin/true` and a Node process that verifies `process.arch === "x64"`. Bridge mode creates a network namespace. Shared mode joins the namespace of a running Alpine sidecar. The sidecar is created before the timer and removed afterward.
 
@@ -25,6 +25,29 @@ docker --host "$host" pull --platform linux/arm64 node:22.23.3-bookworm-slim
 python3 bench/cycles.py "Supalight=$host" --arm64-node > control.csv
 python3 bench/cycles.py "Supalight=$host" --cache-for Supalight > cached.csv
 ```
+
+## Jobs and full Docker
+
+Use a dedicated instance with ARM64 Alpine and Node on disk. The two sockets have separate container lists and share the same images. The jobs socket keeps writable files until removal or VM shutdown. The Docker socket uses persistent storage.
+
+```sh
+host=$(.build/supalight socket)
+jobs_host=$(.build/supalight jobs)
+python3 bench/cycles.py "Jobs=$jobs_host" "Docker=$host" \
+  --native-only --write-read --arm64-node --rounds 90 > jobs.csv
+```
+
+The `--write-read` case checks that `/proof` is absent, writes the shell's PID, reads it back and verifies it before exiting with code 37. Both sockets must return 37. The Node case starts the image's default entrypoint and checks the process architecture.
+
+To measure first use, stop the test instance and supply its home explicitly. The [first-job benchmark](first_job.py) alternates which image goes first after boot. The first position includes launching the jobs service. Both positions include preparing a new image view. The script times a second cycle on each image before moving on. It excludes VM startup and shutdown.
+
+```sh
+.build/supalight stop
+python3 bench/first_job.py "${SUPALIGHT_HOME:-$HOME/.supalight}" \
+  --engine updated .build/supalight --rounds 12 > first-job.csv
+```
+
+Pass another `--engine NAME CLI` to compare two builds on the same disk. Use a multiple of four rounds for a balanced two-build comparison.
 
 ## One-shot tasks
 
@@ -112,6 +135,34 @@ Run both builds with different `SUPALIGHT_HOME` directories and the same CPU and
 ```sh
 python3 bench/cycles.py "baseline=$baseline" "updated=$updated" --native-only --rounds 90
 ```
+
+### Warm managed jobs
+
+The [job and Docker samples](results/jobs.csv) cover [the same build](https://github.com/supabitapp/supalight/commit/8402d69e94a35b9ff2ede39ec34b6954c610f93d) with two CPUs and 8 GiB. The two endpoints shared a VM. A third endpoint in a separate VM participated in the rotation. The CSV contains both Supalight endpoints. Each row below pools two 90-round passes with the initial endpoint order reversed. Times are milliseconds, excluding round zero in each pass.
+
+| Command | Network | Jobs median | Jobs p95 | Docker median | Docker p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `/bin/true` | Bridge | 3.01 | 4.34 | 44.57 | 64.83 |
+| `/bin/true` | Shared | 2.38 | 3.88 | 28.55 | 46.48 |
+| Write, read and exit 37 | Bridge | 3.09 | 4.68 | 44.41 | 70.96 |
+| Write, read and exit 37 | Shared | 2.52 | 3.97 | 28.48 | 46.38 |
+| Node | Bridge | 13.45 | 17.24 | 54.66 | 74.21 |
+| Node | Shared | 12.94 | 17.23 | 38.94 | 56.77 |
+
+All six cases use separate create, start, wait and remove requests. Jobs retain files across starts but lose them on VM shutdown. Use full Docker when you need persistent container state, mounts, published ports or resource limits. See the [jobs guide](../README.md#manage-short-lived-jobs) for the supported options.
+
+### First job after boot
+
+The [first-use comparison](results/first-job.csv) alternated the [previous build](https://github.com/supabitapp/supalight/commit/4cbd2b2a0960fabb00560ffae5d2def5155a41be) and [direct image preparation](https://github.com/supabitapp/supalight/commit/8402d69e94a35b9ff2ede39ec34b6954c610f93d) over 24 boots. The VM had two CPUs and 8 GiB. Both images were already unpacked. Each median covers six bridge cycles in milliseconds.
+
+| First use of an image | Jobs service | Previous | Updated |
+| --- | --- | ---: | ---: |
+| Alpine | Starts with this job | 63.17 | 25.26 |
+| Node | Starts with this job | 106.50 | 63.74 |
+| Alpine | Already running | 35.83 | 11.25 |
+| Node | Already running | 67.15 | 42.17 |
+
+The updated build asks containerd for a read-only view of the existing layers. Images that still need unpacking take a different path and can take longer.
 
 ### ARM64 commands
 
