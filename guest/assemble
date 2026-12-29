@@ -24,6 +24,6 @@ done
 test -s /early/modules
 (cd /early && find . | cpio -o -H newc | gzip -1 >/out/initrd)
 ln -sf /run/resolv.conf /system/etc/resolv.conf
-mkdir -p /system/var/lib /system/run /system/sys /system/proc /system/dev /system/rosetta
+mkdir -p /system/var/lib /system/run /system/sys /system/proc /system/dev /system/rosetta /system/mnt/share
 truncate -s 384M /out/system.ext4
 mkfs.ext4 -q -F -d /system /out/system.ext4

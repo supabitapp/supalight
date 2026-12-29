@@ -150,7 +150,7 @@ static VZMACAddress *networkAddress(NSString *home, NSError **error) {
     return nil;
 }
 
-static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu, uint64_t mib, bool full, NSString *images, NSError **error) {
+static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu, uint64_t mib, bool full, NSString *images, VZSharedDirectory *directory, NSError **error) {
     NSURL *guest = [NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"guest"];
     VZVirtualMachineConfiguration *config = [[VZVirtualMachineConfiguration alloc] init];
     config.CPUCount = cpu;
@@ -170,6 +170,12 @@ static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu
         share.share = rosetta;
         config.directorySharingDevices = @[share];
         [args appendString:@" supalight.rosetta"];
+    }
+    if (directory) {
+        VZVirtioFileSystemDeviceConfiguration *share = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:@"workspace"];
+        share.share = [[VZSingleDirectoryShare alloc] initWithDirectory:directory];
+        config.directorySharingDevices = [config.directorySharingDevices arrayByAddingObject:share];
+        [args appendString:directory.isReadOnly ? @" supalight.share=ro" : @" supalight.share=rw"];
     }
     if (images.length) [args appendFormat:@" supalight.images=%@", images];
     loader.commandLine = args;
@@ -210,7 +216,8 @@ static bool isUnixSocket(int fd) {
 }
 
 uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool full, uint32_t idle, int api, int stop, int tasks,
-               const uint8_t *imageIDs, size_t imageLength, const uint8_t *ports, size_t portLength) {
+               const uint8_t *imageIDs, size_t imageLength, const uint8_t *ports, size_t portLength,
+               const uint8_t *folder, size_t folderLength, bool writable) {
     @autoreleasepool {
         NSString *home = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
         if (!home || !isUnixSocket(api) || !isUnixSocket(stop) || !isUnixSocket(tasks)) {
@@ -219,7 +226,20 @@ uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool
         }
         NSError *error = nil;
         NSString *images = [[NSString alloc] initWithBytes:imageIDs length:imageLength encoding:NSUTF8StringEncoding];
-        VZVirtualMachineConfiguration *config = configuration(home, cpu, mib, full, images, &error);
+        VZSharedDirectory *directory = nil;
+        if (folderLength) {
+            NSString *path = [[NSString alloc] initWithBytes:folder length:folderLength encoding:NSUTF8StringEncoding];
+            NSURL *url = [NSURL fileURLWithPath:path isDirectory:YES].URLByResolvingSymlinksInPath;
+            NSURL *state = [NSURL fileURLWithPath:home isDirectory:YES].URLByResolvingSymlinksInPath;
+            NSURLRelationship relation;
+            if (![NSFileManager.defaultManager getRelationship:&relation ofDirectoryAtURL:url toItemAtURL:state error:&error]
+                || relation != NSURLRelationshipOther) {
+                fprintf(stderr, "Cannot share a directory containing Supalight's private state\n");
+                return 1;
+            }
+            directory = [[VZSharedDirectory alloc] initWithURL:url readOnly:!writable];
+        }
+        VZVirtualMachineConfiguration *config = configuration(home, cpu, mib, full, images, directory, &error);
         if (!config) {
             fprintf(stderr, "VM configuration: %s\n", error.localizedDescription.UTF8String);
             return 1;

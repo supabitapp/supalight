@@ -95,7 +95,22 @@ Use `host.docker.internal` for a TCP callback to Mac localhost. The guest DNS se
 SUPALIGHT_HOST_PORTS=3000,8080 .build/supalight start
 ```
 
-Bind mount paths still refer to the guest. While the VM is awake, macOS can continue to charge it for memory freed inside Linux. Git build contexts and swap limits are unavailable in this guest. Use disposable development data for now.
+## Share a Mac directory
+
+Bind mounts use guest paths. To share one Mac directory over virtiofs, select it before startup and use `/mnt/share` as the source in Docker. No Mac workspace is shared by default.
+
+```sh
+.build/supalight stop
+SUPALIGHT_SHARE="$PWD" .build/supalight start
+docker --host "$(.build/supalight socket)" run --rm \
+  --mount type=bind,source=/mnt/share,target=/work alpine:3.23 ls /work
+```
+
+The share is read-only. Set `SUPALIGHT_SHARE_MODE=rw` at startup to let the VM change files on the Mac. Only share a directory you trust every Docker client to access. A share cannot contain the instance's private state. Restart without the setting to remove the share.
+
+## Current limits
+
+While the VM is awake, macOS can continue to charge it for memory freed inside Linux. Git build contexts and swap limits are unavailable in this guest. Use disposable development data for now.
 
 ## Settings
 
@@ -106,6 +121,8 @@ Set these before starting a stopped VM. Use the same home for each command that 
 | `SUPALIGHT_HOME` | `~/.supalight` | Private absolute directory for the disk, sockets, locks, and `machine.log`. Supalight creates it with mode 0700. |
 | `SUPALIGHT_CACHE_IMAGES` | Empty | Up to 12 comma-separated `sha256:` image IDs for automatic Rosetta cache access with crun. |
 | `SUPALIGHT_HOST_PORTS` | `all` | Mac loopback TCP ports allowed through the gateway. Use `none` or a comma-separated list to restrict callbacks. |
+| `SUPALIGHT_SHARE` | Empty | Absolute path to one Mac directory mounted at `/mnt/share` in the guest. |
+| `SUPALIGHT_SHARE_MODE` | `ro` | Use `rw` for read and write access. |
 | `SUPALIGHT_CPUS` | `4` | Virtual CPU count |
 | `SUPALIGHT_MEMORY_MIB` | `4096` | Guest memory limit in MiB |
 | `SUPALIGHT_IDLE_SECONDS` | `60` | Seconds to wait before checking for idle. Use `0` to keep the VM running. |
