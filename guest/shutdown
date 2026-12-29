@@ -1,0 +1,8 @@
+#!/bin/sh
+if [ -f /run/docker.pid ]; then
+    pid=$(cat /run/docker.pid)
+    kill -TERM "$pid"
+    for _ in $(seq 200); do kill -0 "$pid" 2>/dev/null || break; sleep .1; done
+fi
+sync
+umount /var/lib

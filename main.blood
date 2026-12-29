@@ -1,0 +1,216 @@
+namespace supalight
+
+priv extern service Platform {
+    fn timeout(fd: i32) -> i32 = "sl_timeout"
+    fn run(home: [u8], cpu: u64, mib: u64, full: bool, api: i32, stop: i32) -> i32 = "sl_run"
+}
+
+priv fn ping(home: str) -> bool needs { Platform, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect("$home/docker.sock")?
+    defer { std.sys.Net.close(move fd) ?? () }
+    if Platform.timeout(fd.borrow().raw_fd()) != 0 { return false }
+    std.sys.Net.send(fd, "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+    let reply = std.bytes.Bytes.new()
+    while reply.len() < 8192 {
+        if std.sys.Net.recv_upto(fd, mut reply, 8192 - reply.len())? == 0 { break }
+    }
+    let text = reply.to_str() ?? ""
+    text.starts_with("HTTP/1.1 200 ") && text.ends_with("\r\n\r\nOK")
+}
+
+priv fn disk(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$home/data.raw"
+    if std.sys.Fs.exists(path)? {
+        if !(std.sys.Fs.stat(path)?.kind is .File) { fail std.sys.io(.Invalid, path) }
+        return
+    }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    std.sys.set_file_mode(fd, 0o600)?
+    std.sys.Fs.truncate(fd, 24 * 1024 * 1024 * 1024)?
+    std.sys.Fs.write_all(fd, "supalight-empty-v1")?
+}
+
+priv fn remove_socket(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    if (std.sys.Fs.stat(path)?.mode & 0o170000) != 0o140000 { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.remove(path)?
+}
+
+priv fn running(home: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.with_lock("$home/machine.lock", .ExclusiveNonBlocking, || { false }) catch {
+        e => {
+            if e.kind is .WouldBlock { return true }
+            fail e
+        },
+    }
+}
+
+priv fn serve(home: str, cpu: u64, mib: u64, full: bool) -> u8 needs { Platform, std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$home/machine.lock", .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let api_path = "$home/docker.sock"
+    let stop_path = "$home/stop.sock"
+    remove_socket(api_path)?
+    remove_socket(stop_path)?
+    let api = std.sys.Unix.listen_with_mode(api_path, 128, 0o600)?
+    defer { std.sys.Net.close(move api) ?? () }
+    defer { std.sys.Fs.remove(api_path) ?? () }
+    let stop = std.sys.Unix.listen_with_mode(stop_path, 4, 0o600)?
+    defer { std.sys.Net.close(move stop) ?? () }
+    defer { std.sys.Fs.remove(stop_path) ?? () }
+    disk(home)?
+    let rc = Platform.run(home, cpu, mib, full, api.borrow().raw_fd(), stop.borrow().raw_fd())
+    if rc == 0 { 0 } else { 1 }
+}
+
+priv fn launch(home: str) -> bool needs { Platform, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    command.args = ["serve"]
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: "$home/machine.log" },
+        stderr: .MergeStdout,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    })?
+    let started = std.sys.Clock.now()
+    let ready = false
+    while std.sys.Clock.now() - started < 30000000000 {
+        if (child.try_wait() ?? .None) is .Some(_) {
+            let _ = child.close_exit()?
+            return false
+        }
+        if ping(home) ?? false {
+            ready = true
+            break
+        }
+        std.time.sleep(std.time.millis(20))
+    }
+    match move child.detach() {
+        .Ok(_) => (),
+        .Err(failure) => {
+            let std.sys.IoDetachError { child: running, error } = move failure
+            running.abort()
+            fail error
+        },
+    }
+    ready
+}
+
+priv fn setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var_non_empty(name) else { return fallback }
+    std.num.parse_u64(text) ?? 0
+}
+
+priv fn stop(home: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if !running(home)? {
+        remove_socket("$home/docker.sock")?
+        remove_socket("$home/stop.sock")?
+        return true
+    }
+    let fd = std.sys.Unix.connect("$home/stop.sock")?
+    std.sys.Net.close(move fd)?
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 30000000000 {
+        if !running(home)? { return true }
+        std.time.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn cli(home: str, command: str) -> u8 needs { Platform, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let host = "unix://$home/docker.sock"
+    if !home.starts_with("/") || home.len() > 90 {
+        std.sys.Stdio.eprintln("SUPALIGHT_HOME must be an absolute path of at most 90 bytes")
+        return 2
+    }
+    if command == "socket" {
+        std.sys.Stdio.write_out("$host\n")?
+        return 0
+    }
+    if command == "status" {
+        if ping(home) ?? false {
+            std.sys.Stdio.write_out("Running at $host\n")?
+            return 0
+        }
+        std.sys.Stdio.write_out("Stopped or starting\n")?
+        return 1
+    }
+    if command != "serve" && command != "start" && command != "stop" {
+        std.sys.Stdio.write_out("Usage: supalight start | status | socket | stop\n")?
+        return if command == "help" { 0 } else { 2 }
+    }
+    if !std.sys.Fs.exists(home)? {
+        if command == "stop" { return 0 }
+        std.sys.Fs.create_dir_mode(home, 0o700) catch {
+            e => { if !(e.kind is .Exists) { fail e } },
+        }
+    }
+    let state = std.sys.Fs.stat(home)?
+    if !(state.kind is .Dir) || (state.mode & 0o077) != 0 {
+        std.sys.Stdio.eprintln("Supalight needs a private directory (mode 0700) at $home")
+        return 2
+    }
+    if command == "stop" {
+        if std.sys.Fs.with_lock("$home/control.lock", .Exclusive, || { stop(home)? })? { return 0 }
+        std.sys.Stdio.eprintln("Shutdown timed out. Check $home/machine.log")
+        return 1
+    }
+    let cpu = setting("SUPALIGHT_CPUS", 4)
+    let mib = setting("SUPALIGHT_MEMORY_MIB", 4096)
+    if cpu == 0 || mib < 512 || mib > 1048576 {
+        std.sys.Stdio.eprintln("Invalid CPU count or memory size")
+        return 2
+    }
+    let sync = std.sys.Env.var_non_empty("SUPALIGHT_DISK_SYNC") ?? "fsync"
+    if sync != "fsync" && sync != "full" {
+        std.sys.Stdio.eprintln("SUPALIGHT_DISK_SYNC must be fsync or full")
+        return 2
+    }
+    if command == "serve" { return serve(home, cpu, mib, sync == "full")? }
+    let ready = std.sys.Fs.with_lock("$home/control.lock", .Exclusive, || {
+        if running(home)? { ping(home) ?? false } else { launch(home)? }
+    })?
+    if !ready {
+        std.sys.Stdio.eprintln("Docker is unavailable. Check $home/machine.log")
+        return 1
+    }
+    std.sys.Stdio.write_out("Supalight ready. DOCKER_HOST=$host\n")?
+    0
+}
+
+pub fn main() -> u8 fails { NotFound } {
+    provide { std.sys.Host, Platform } {
+        std.sys.Process.ignore_sigpipe()
+        let home = std.sys.Env.var_non_empty("SUPALIGHT_HOME") ?? std.path.join(std.os.env("HOME")?, ".supalight")
+        cli(home, std.sys.Env.arg(0) ?? "help") catch {
+            e => {
+                std.sys.Stdio.eprintln("${e.path}: ${e.kind.message()}")
+                1
+            },
+        }
+    }
+}
+
+test "the persistent disk is created only once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("/state/data.raw", "existing")?
+        disk("/state")?
+        assert std.sys.Fs.read_text("/state/data.raw")? == "existing"
+    }
+}
+
+test "a file at the socket path survives startup cleanup" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("/state/docker.sock", "keep")?
+        let cleared = try remove_socket("/state/docker.sock")
+        assert cleared is .Err(_)
+        assert std.sys.Fs.read_text("/state/docker.sock")? == "keep"
+    }
+}

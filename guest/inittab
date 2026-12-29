@@ -1,0 +1,2 @@
+::sysinit:/sbin/boot
+::shutdown:/sbin/shutdown

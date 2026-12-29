@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+trap 'echo "Guest boot failed on line $LINENO" >&2; poweroff -f' EXIT
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /var/log
+mount -t tmpfs tmpfs /opt
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+hostname supalight
+ulimit -n 1048576
+modprobe virtio_rng
+marker=supalight-empty-v1
+if printf %s "$marker" | cmp -s -n "${#marker}" /dev/vdb -; then
+    mkfs.ext4 -q -F -E nodiscard,lazy_journal_init=1 /dev/vdb
+    dd if=/dev/zero of=/dev/vdb bs=512 count=1 2>/dev/null
+fi
+mount -o noatime -t ext4 /dev/vdb /var/lib
+modprobe vmw_vsock_virtio_transport
+modprobe virtio_net
+modprobe virtio_balloon
+modprobe overlay
+modprobe bridge
+modprobe br_netfilter
+modprobe veth
+ip link set lo up
+ip link set eth0 up
+udhcpc -i eth0 -s /sbin/lease -t 4 -T 1 -b
+if grep -qw supalight.rosetta /proc/cmdline; then
+    modprobe virtiofs
+    modprobe binfmt_misc
+    mount -t virtiofs -o ro rosetta /rosetta
+    mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+    registration=':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/rosetta/rosetta:F'
+    echo "$registration" >/proc/sys/fs/binfmt_misc/register
+fi
+socat VSOCK-LISTEN:2376,fork EXEC:/sbin/poweroff &
+dockerd --host=unix:///run/docker.sock --group=root --log-level=warn &
+daemon=$!
+until [ -S /run/docker.sock ]; do
+    kill -0 "$daemon"
+    sleep .02
+done
+socat -t 86400 VSOCK-LISTEN:2375,fork,backlog=256 UNIX-CONNECT:/run/docker.sock &
+trap - EXIT

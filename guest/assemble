@@ -1,0 +1,27 @@
+set -eu
+mkdir -p /out /early/bin /early/dev /early/proc /early/sys /early/root
+cp /bin/busybox.static /early/bin/busybox
+ln -s busybox /early/bin/sh
+kernel=/system/boot/vmlinuz-virt
+offset=$(od -An -tu4 -j8 -N4 "$kernel")
+length=$(od -An -tu4 -j12 -N4 "$kernel")
+tail -c +$((offset+1)) "$kernel" | head -c "$((length))" | gzip -dc >/out/Image
+test "$(od -An -tx1 -j56 -N4 /out/Image | tr -d ' ')" = 41524d64
+rm -rf /system/boot
+version=$(ls /system/lib/modules)
+for module in virtio_blk ext4; do
+    modprobe -d /system -S "$version" --show-depends "$module" >/dependencies
+    while read -r kind path _; do
+        if [ "$kind" = insmod ]; then
+            file=$(basename "$path" .gz)
+            gzip -dc "$path" >"/early/$file"
+            echo "$file" >>/early/modules
+        fi
+    done </dependencies
+done
+test -s /early/modules
+(cd /early && find . | cpio -o -H newc | gzip -1 >/out/initrd)
+ln -sf /run/resolv.conf /system/etc/resolv.conf
+mkdir -p /system/var/lib /system/run /system/sys /system/proc /system/dev /system/rosetta
+truncate -s 384M /out/system.ext4
+mkfs.ext4 -q -F -d /system /out/system.ext4

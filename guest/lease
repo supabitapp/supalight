@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    bound|renew)
+        : "${interface:?}" "${ip:?}" "${subnet:?}" "${router:?}" "${dns:?}"
+        ifconfig "$interface" "$ip" netmask "$subnet"
+        ip route replace default via "${router%% *}" dev "$interface"
+        for server in $dns; do echo "nameserver $server"; done >/run/resolv.conf
+        ;;
+esac
