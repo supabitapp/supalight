@@ -29,10 +29,14 @@ class Engine(http.client.HTTPConnection):
         self.sock.connect(self.path)
 
     def api(self, method, route, body=None):
-        self.request(method, "/v1.48/containers/" + route,
-                     json.dumps(body) if body else None, {"Content-Type": "application/json"})
-        response = self.getresponse()
-        payload = response.read()
+        try:
+            self.request(method, "/v1.48/containers/" + route,
+                         json.dumps(body) if body else None, {"Content-Type": "application/json"})
+            response = self.getresponse()
+            payload = response.read()
+        except (OSError, http.client.HTTPException):
+            self.close()
+            raise
         if not 200 <= response.status < 300:
             raise RuntimeError(f"{self.label} {route}: HTTP {response.status} {payload!r}")
         return json.loads(payload) if payload else None
