@@ -79,9 +79,30 @@ docker --host "$host" run --rm --pull=never --platform linux/arm64 --shm-size 38
 
 ## M5 Max results
 
-The [split CLI and worker](https://github.com/supabitapp/supalight/commit/faffd857d63f0acf9725180a129d0f5b9c077324) ran on an 18-core M5 Max with 128 GiB and macOS 27.2.1 (26B131). The VM had two virtual CPUs and 8 GiB. The guest ran Linux 7.3.11, Docker Engine 29.10.2 with embedded containerd, and crun 1.32. All times below are warm milliseconds. Each test rotated with another engine on this Mac. The linked CSVs contain only this instance's rows.
+These tests ran on an 18-core M5 Max with 128 GiB and macOS 27.2.1 (26B131). The guest ran Linux 7.3.11, Docker Engine 29.10.2 with embedded containerd, and crun 1.32.
+
+### Managed ARM64 containers
+
+The [updated guest](https://github.com/supabitapp/supalight/commit/db5ca32f9df60fd1d6ab38a124b1474cb2bdc074) completed a native bridge cycle in 36.8 ms at the default four CPUs and 4 GiB. The guest lets crun reuse its verified device filter. On fewer than four CPUs it also gives Docker four Go execution slots so opening container pipes can proceed concurrently. The [smoke test](../test/smoke) checks that an explicit device grant stays local to one container.
+
+Each run alternated the [baseline](https://github.com/supabitapp/supalight/commit/eee46735849afa79a7369e6e4ecba030bee3b296) and updated builds on this Mac with separate copies of the same guest disk. Each row covers 90 measured cycles per build after one warmup. The timer includes create, start, wait and removal through the Docker API. All times are milliseconds.
+
+| Guest | Network | Baseline median | Updated median | Baseline p95 | Updated p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [4 CPUs, 4 GiB](results/managed-4cpu.csv) | Bridge | 41.79 | 36.84 | 49.06 | 41.84 |
+| 4 CPUs, 4 GiB | Shared | 28.04 | 22.81 | 32.33 | 28.86 |
+| [2 CPUs, 8 GiB](results/managed-2cpu.csv) | Bridge | 47.19 | 35.45 | 56.10 | 40.50 |
+| 2 CPUs, 8 GiB | Shared | 35.38 | 22.07 | 46.83 | 26.72 |
+
+Run both builds with different `SUPALIGHT_HOME` directories and the same CPU and memory settings. Pass their socket URLs to the [cycle benchmark](cycles.py).
+
+```sh
+python3 bench/cycles.py "baseline=$baseline" "updated=$updated" --native-only --rounds 90
+```
 
 ### ARM64 commands
+
+The following command, HTTP and memory results use the [split CLI and worker](https://github.com/supabitapp/supalight/commit/faffd857d63f0acf9725180a129d0f5b9c077324) with two virtual CPUs and 8 GiB. The command and HTTP tests rotated with another engine on this Mac. Their CSVs contain only this instance's rows. The tables show warm times in milliseconds.
 
 The [socket tests](results/tasks.csv) used 60 rounds per case. The task socket runs one command and discards its filesystem. The Docker API creates a managed container, starts it, waits for exit, then removes it. Both paths used the same image IDs. The first task on a new VM took 39.2 ms to prepare the Alpine image and run `/bin/true` on a bridge. That observation is in round zero.
 
