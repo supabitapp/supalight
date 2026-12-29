@@ -54,11 +54,8 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
         sl_udp(fd, family, lease);
         return;
     }
-    __block struct sl_route route = sl_destination(mac, ntohl(request.direct));
     dispatch_source_t source = sl_listen(fd, ^(int client) {
-        if (route.index && route.expiry <= (unsigned long long)time(NULL))
-            route = sl_destination(mac, ntohl(request.direct));
-        sl_connect(client, route, ^{
+        sl_connect(client, mac, ntohl(request.direct), ^{
             [device connectToPort:ntohl(request.service) completionHandler:^(VZVirtioSocketConnection *guest, NSError *__unused error) {
                 if (guest) sl_forward(client, guest, ^{});
                 else close(client);

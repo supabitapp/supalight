@@ -3,9 +3,20 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <net/if_dl.h>
+#include <net/route.h>
 #include <netinet/tcp.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+struct sl_route {
+    struct in_addr address;
+    unsigned index;
+    unsigned long long expiry;
+};
+
+static const char leasePath[] = "/var/db/dhcpd_leases";
 
 static unsigned bridge(struct in_addr address) {
     struct ifaddrs *list;
@@ -25,10 +36,11 @@ static unsigned bridge(struct in_addr address) {
     return index;
 }
 
-struct sl_route sl_destination(VZMACAddress *mac, uint32_t port) {
-    if (port < 1024 || port > UINT16_MAX) return (struct sl_route){0};
-    NSString *leases = [NSString stringWithContentsOfFile:@"/var/db/dhcpd_leases"
-                                               encoding:NSUTF8StringEncoding error:nil];
+static struct sl_route lookup(VZMACAddress *mac) {
+    NSString *leases = [NSString stringWithContentsOfFile:@(leasePath) encoding:NSUTF8StringEncoding error:nil];
+    struct sl_route route = {0};
+    NSMutableIndexSet *others = [NSMutableIndexSet indexSet];
+    unsigned long long now = time(NULL);
     ether_addr_t expected = mac.ethernetAddress;
     for (NSString *entry in [leases componentsSeparatedByString:@"}"]) {
         uint8_t hardware[6] = {0};
@@ -42,12 +54,70 @@ struct sl_route sl_destination(VZMACAddress *mac, uint32_t port) {
             sscanf(text, " lease=%llx", &expiry);
         }
         struct in_addr address;
-        if (expiry <= (unsigned long long)time(NULL) || memcmp(hardware, &expected, 6) ||
-            inet_pton(AF_INET, ip, &address) != 1) continue;
-        unsigned index = bridge(address);
-        if (index) return (struct sl_route){address, htons(port), index, expiry};
+        if (expiry <= now || inet_pton(AF_INET, ip, &address) != 1) continue;
+        if (memcmp(hardware, &expected, 6)) {
+            [others addIndex:address.s_addr];
+        } else {
+            if (route.expiry) return (struct sl_route){0};
+            route.address = address;
+            route.expiry = expiry;
+        }
     }
-    return (struct sl_route){0};
+    if (route.expiry && ![others containsIndex:route.address.s_addr]) route.index = bridge(route.address);
+    return route;
+}
+
+static struct sl_route destination(VZMACAddress *mac) {
+    static struct stat previous;
+    static VZMACAddress *owner;
+    static struct sl_route route;
+    struct stat current;
+    if (stat(leasePath, &current)) return (struct sl_route){0};
+    if (route.expiry <= (unsigned long long)time(NULL) || ![owner isEqual:mac] ||
+        previous.st_ino != current.st_ino || previous.st_size != current.st_size ||
+        previous.st_mtimespec.tv_sec != current.st_mtimespec.tv_sec ||
+        previous.st_mtimespec.tv_nsec != current.st_mtimespec.tv_nsec) {
+        previous = current;
+        owner = mac;
+        route = lookup(mac);
+        if (!route.index) route.expiry = time(NULL) + 1;
+    }
+    return route;
+}
+
+static BOOL ownsNeighbor(struct sl_route route, VZMACAddress *mac) {
+    int fd = socket(PF_ROUTE, SOCK_RAW, AF_INET);
+    if (fd < 0) return NO;
+    struct {
+        struct rt_msghdr header;
+        struct sockaddr_in address;
+    } query = {
+        .header = {.rtm_msglen = sizeof(query), .rtm_version = RTM_VERSION, .rtm_type = RTM_GET,
+                   .rtm_index = route.index, .rtm_flags = RTF_IFSCOPE, .rtm_addrs = RTA_DST, .rtm_seq = 1},
+        .address = {.sin_len = sizeof(struct sockaddr_in), .sin_family = AF_INET, .sin_addr = route.address}
+    };
+    struct {
+        struct rt_msghdr header;
+        struct sockaddr_in address;
+        struct sockaddr_dl link;
+    } reply;
+    ssize_t bytes = -1;
+    if (write(fd, &query, sizeof(query)) == sizeof(query)) {
+        for (unsigned i = 0; i < 8; i++) {
+            bytes = recv(fd, &reply, sizeof(reply), MSG_DONTWAIT);
+            if (bytes < (ssize_t)sizeof(reply.header) ||
+                (reply.header.rtm_pid == getpid() && reply.header.rtm_seq == query.header.rtm_seq)) break;
+        }
+    }
+    close(fd);
+    if (bytes < (ssize_t)sizeof(reply) || reply.header.rtm_pid != getpid() || reply.header.rtm_seq != query.header.rtm_seq ||
+        reply.header.rtm_type != RTM_GET || reply.header.rtm_errno || reply.header.rtm_index != route.index ||
+        !(reply.header.rtm_flags & RTF_LLINFO) || reply.header.rtm_addrs != (RTA_DST | RTA_GATEWAY) ||
+        reply.address.sin_family != AF_INET || reply.address.sin_len != sizeof(reply.address) ||
+        reply.address.sin_addr.s_addr != route.address.s_addr || reply.link.sdl_family != AF_LINK ||
+        reply.link.sdl_index != route.index || reply.link.sdl_alen != 6 || reply.link.sdl_nlen != 0) return NO;
+    ether_addr_t expected = mac.ethernetAddress;
+    return !memcmp(LLADDR(&reply.link), &expected, 6);
 }
 
 static BOOL reserveConnection(void) {
@@ -59,10 +129,10 @@ static BOOL reserveConnection(void) {
     return YES;
 }
 
-void sl_connect(int client, struct sl_route route, dispatch_block_t fallback) {
-    if (!route.index || route.expiry <= (unsigned long long)time(NULL) || !reserveConnection())
-        return fallback();
-    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = route.port, .sin_addr = route.address};
+static void connectDirect(int client, VZMACAddress *mac, uint16_t port, dispatch_queue_t queue, dispatch_block_t fallback) {
+    struct sl_route route = destination(mac);
+    if (!route.index || !ownsNeighbor(route, mac)) return fallback();
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr = route.address};
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return fallback();
     int yes = 1;
@@ -74,7 +144,6 @@ void sl_connect(int client, struct sl_route route, dispatch_block_t fallback) {
         close(fd);
         return fallback();
     }
-    dispatch_queue_t queue = dispatch_get_main_queue();
     dispatch_source_t ready = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, fd, 0, queue);
     __block BOOL connected = NO;
     dispatch_source_set_event_handler(ready, ^{
@@ -84,12 +153,26 @@ void sl_connect(int client, struct sl_route route, dispatch_block_t fallback) {
         dispatch_source_cancel(ready);
     });
     dispatch_source_set_cancel_handler(ready, ^{
-        if (connected) sl_relay(client, fd, ^{ close(fd); });
-        else {
-            close(fd);
-            fallback();
+        if (connected) {
+            struct sl_route current = destination(mac);
+            if (current.index == route.index && current.address.s_addr == route.address.s_addr && ownsNeighbor(route, mac)) {
+                dispatch_async(dispatch_get_main_queue(), ^{ sl_relay(client, fd, ^{ close(fd); }); });
+                return;
+            }
         }
+        close(fd);
+        fallback();
     });
     dispatch_resume(ready);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), queue, ^{ dispatch_source_cancel(ready); });
+}
+
+void sl_connect(int client, VZMACAddress *mac, uint32_t port, dispatch_block_t fallback) {
+    if (port < 1024 || port > UINT16_MAX || !reserveConnection()) return fallback();
+    static dispatch_once_t once;
+    static dispatch_queue_t queue;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("supalight.routes", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(queue, ^{
+        connectDirect(client, mac, port, queue, ^{ dispatch_async(dispatch_get_main_queue(), fallback); });
+    });
 }
