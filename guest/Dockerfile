@@ -2,8 +2,8 @@ FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c60
 
 FROM base AS kernel
 RUN apk add --no-cache --no-scripts linux-virt linux-virt-dev gcc make musl-dev binutils
-COPY Kbuild flow.c /src/
-RUN make -C /lib/modules/*/build M=/src modules && strip --strip-debug /src/flow.ko
+COPY Kbuild flow.c swap.c swap.h /src/
+RUN make -C /lib/modules/*/build M=/src modules && strip --strip-debug /src/*.ko
 
 FROM base AS network
 RUN apk add --no-cache gcc musl-dev linux-headers libevent-dev nftables-dev
@@ -27,7 +27,7 @@ ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d7333
 RUN apk add --no-cache --no-scripts bubblewrap containerd-ctr dnsmasq json-c libmnl
 COPY --from=kernel /boot/vmlinuz-virt /boot/
 COPY --from=kernel /lib/modules/ /lib/modules/
-COPY --from=kernel /src/flow.ko /lib/flow.ko
+COPY --from=kernel /src/flow.ko /src/swap.ko /lib/
 COPY --from=network /network /sbin/network
 COPY --from=tasks /task.bpf /etc/task.bpf
 COPY --from=tasks /tasks /sbin/tasks

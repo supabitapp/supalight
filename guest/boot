@@ -24,6 +24,11 @@ udhcpc -i eth0 -s /sbin/lease -t 4 -T 1 -b -R -p /run/udhcpc.pid &
 lease=$!
 modprobe -a vmw_vsock_virtio_transport overlay bridge br_netfilter veth &
 modules=$!
+if grep -qw supalight.swap /proc/cmdline; then
+    insmod /lib/swap.ko
+    mkswap /dev/slmem >/dev/null
+    swapon -dpages /dev/slmem
+fi
 marker=supalight-empty-v1
 if printf %s "$marker" | cmp -s -n "${#marker}" /dev/vdb -; then
     mkfs.ext4 -q -F -O fast_commit,verity -E nodiscard,lazy_journal_init=1 /dev/vdb

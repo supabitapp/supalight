@@ -7,7 +7,7 @@ host: .build/supalight .build/supalight-vm
 	blood build -o $@.tmp
 	mv $@.tmp $@
 
-.build/supalight-vm: $(wildcard host/*) guest/network.h
+.build/supalight-vm: $(wildcard host/* guest/*.h)
 	mkdir -p .build
 	$(CC) -O2 -std=c17 -Wall -Wextra -fobjc-arc $(wildcard host/*.m) -o $@.tmp \
 		-framework CoreFoundation -framework Foundation -framework Virtualization

@@ -255,6 +255,15 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         std.sys.Stdio.eprintln("Invalid CPU count or memory size")
         return 2
     }
+    let amount: Option<u32> = try std.num.parse_u32(std.sys.Env.var_non_empty("SUPALIGHT_SWAP_MIB") ?? "0")
+    let .Some(swap) = amount else {
+        std.sys.Stdio.eprintln("SUPALIGHT_SWAP_MIB must be a non-negative integer")
+        return 2
+    }
+    if swap > 8192 || swap % 2 != 0 {
+        std.sys.Stdio.eprintln("SUPALIGHT_SWAP_MIB must be an even number between 0 and 8192")
+        return 2
+    }
     let sync = std.sys.Env.var_non_empty("SUPALIGHT_DISK_SYNC") ?? "fsync"
     if sync != "fsync" && sync != "full" {
         std.sys.Stdio.eprintln("SUPALIGHT_DISK_SYNC must be fsync or full")
@@ -291,7 +300,7 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         let worker = std.sys.command(std.path.join(directory, "supalight-vm"))
         worker.args = [
             home.clone(), "$cpu", "$mib", sync.clone(), "$idle",
-            images.clone(), host_ports.clone(), share.clone(), mode.clone(),
+            images.clone(), host_ports.clone(), share.clone(), mode.clone(), "$swap",
         ]
         return serve(home, move worker)?
     }

@@ -1,4 +1,5 @@
 #import "transport.h"
+#import "swap.h"
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -14,6 +15,7 @@
 @property(nonatomic) int tasks;
 @property(nonatomic) dispatch_source_t runner;
 @property(nonatomic) SLNetwork *network;
+@property(nonatomic) id swap;
 @property(nonatomic) VZVirtioSocketDevice *device;
 @property(nonatomic) dispatch_source_t listener;
 @property(nonatomic) dispatch_source_t control;
@@ -201,7 +203,7 @@ static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu
     VZVirtioConsoleDeviceSerialPortConfiguration *serial = [[VZVirtioConsoleDeviceSerialPortConfiguration alloc] init];
     serial.attachment = [[VZFileHandleSerialPortAttachment alloc] initWithFileHandleForReading:nil fileHandleForWriting:NSFileHandle.fileHandleWithStandardOutput];
     config.serialPorts = @[serial];
-    return [config validateWithError:error] ? config : nil;
+    return config;
 }
 
 static bool isUnixSocket(int fd) {
@@ -211,7 +213,7 @@ static bool isUnixSocket(int fd) {
 }
 
 int main(int argc, const char *__unused argv[]) {
-    if (argc != 13) return 2;
+    if (argc != 14) return 2;
     signal(SIGPIPE, SIG_IGN);
     @autoreleasepool {
         NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
@@ -221,7 +223,8 @@ int main(int argc, const char *__unused argv[]) {
         uint32_t idle = (uint32_t)args[5].longLongValue;
         NSString *images = args[6], *policy = args[7], *path = args[8];
         BOOL writable = [args[9] isEqualToString:@"rw"];
-        int api = args[10].intValue, stop = args[11].intValue, tasks = args[12].intValue;
+        uint64_t swap = args[10].longLongValue;
+        int api = args[11].intValue, stop = args[12].intValue, tasks = args[13].intValue;
         if (api < 3 || stop < 3 || tasks < 3 || api == stop || api == tasks || stop == tasks ||
             !isUnixSocket(api) || !isUnixSocket(stop) || !isUnixSocket(tasks)) {
             fprintf(stderr, "Expected the server's Docker, control and task sockets\n");
@@ -241,11 +244,20 @@ int main(int argc, const char *__unused argv[]) {
             directory = [[VZSharedDirectory alloc] initWithURL:url readOnly:!writable];
         }
         VZVirtualMachineConfiguration *config = configuration(home, cpu, mib, full, images, directory, &error);
-        if (!config) {
+        Machine *delegate = [Machine new];
+        if (config && swap) {
+            delegate.swap = sl_swap(config, swap << 20);
+            if (!delegate.swap) {
+                fprintf(stderr, "Host-backed swap requires macOS 27 and its SDK\n");
+                return 1;
+            }
+            VZLinuxBootLoader *loader = (VZLinuxBootLoader *)config.bootLoader;
+            loader.commandLine = [loader.commandLine stringByAppendingString:@" supalight.swap"];
+        }
+        if (!config || ![config validateWithError:&error]) {
             fprintf(stderr, "VM configuration: %s\n", error.localizedDescription.UTF8String);
             return 1;
         }
-        Machine *delegate = [Machine new];
         VZVirtualMachine *vm = [[VZVirtualMachine alloc] initWithConfiguration:config];
         vm.delegate = delegate;
         delegate.api = api;

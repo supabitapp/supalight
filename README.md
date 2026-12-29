@@ -112,9 +112,24 @@ docker --host "$(.build/supalight socket)" run --rm \
 
 The share is read-only. Set `SUPALIGHT_SHARE_MODE=rw` at startup to let the VM change files on the Mac. Only share a directory you trust every Docker client to access. A share cannot contain the instance's private state. Restart without the setting to remove the share.
 
+## Return memory while services stay up
+
+On macOS 27 or later, Supalight can use Mac memory as temporary Linux swap. This helps when a short job needs much more memory than a service you want to keep running. Set the swap pool at startup, then limit the job's resident memory with Docker. The feature requires a build with the macOS 27 SDK or later.
+
+```sh
+SUPALIGHT_SWAP_MIB=1024 .build/supalight start
+docker --host "$(.build/supalight socket)" run --rm \
+  --memory=128m --memory-swap=1024m --shm-size=784m alpine:3.23 \
+  sh -ec 'dd if=/dev/urandom of=/dev/shm/data bs=1M count=768 2>/dev/null; sha256sum /dev/shm/data'
+```
+
+Here the job can use 128 MiB of guest RAM and up to 896 MiB of swap. Docker counts both toward `--memory-swap`. The VM shares the swap pool across containers. Linux can also use it under VM-wide pressure. When Linux discards a free 2 MiB block, Supalight releases its Mac memory. The pool disappears when the VM stops and never uses the guest data disk.
+
+Paging can slow down a job and raise peak memory use. The benefit is a smaller footprint after the job exits. Unused pages in ordinary guest RAM may still count against the Mac until the VM sleeps. Leave swap disabled for workloads that fit comfortably in memory.
+
 ## Current limits
 
-While the VM is awake, macOS can continue to charge it for memory freed inside Linux. Git build contexts and swap limits are unavailable in this guest. Use disposable development data for now.
+Git build contexts are unavailable in this guest. Use disposable development data for now.
 
 ## Settings
 
@@ -129,6 +144,7 @@ Set these before starting a stopped VM. Use the same home for each command that 
 | `SUPALIGHT_SHARE_MODE` | `ro` | Use `rw` for read and write access. |
 | `SUPALIGHT_CPUS` | `4` | Virtual CPU count |
 | `SUPALIGHT_MEMORY_MIB` | `4096` | Guest memory limit in MiB |
+| `SUPALIGHT_SWAP_MIB` | `0` | Optional [host-backed swap](#return-memory-while-services-stay-up) in MiB. Use an even number from 0 to 8192. |
 | `SUPALIGHT_IDLE_SECONDS` | `60` | Seconds to wait before checking for idle. Use `0` to keep the VM running. |
 | `SUPALIGHT_DISK_SYNC` | `fsync` | Use `full` to flush the drive's internal cache on guest sync requests. |
 
