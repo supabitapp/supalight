@@ -108,11 +108,18 @@ until [ -S /run/docker.sock ] && curl -fs --unix-socket /run/docker.sock http://
 done
 /sbin/task-image recover
 mkdir -p /sys/fs/cgroup/supalight /run/tasks
+mkdir -m700 /run/jobs /run/listeners
 echo +pids >/sys/fs/cgroup/supalight/cgroup.subtree_control
 /sbin/tasks </dev/null &
-echo $! >/run/tasks.pid
-mkdir -m700 /run/jobs
+tasks=$!
+echo "$tasks" >/run/tasks.pid
 /sbin/tasks jobs </dev/null &
-echo $! >/run/jobs.pid
+jobs=$!
+echo "$jobs" >/run/jobs.pid
+until [ -d /run/listeners/tasks ] && [ -d /run/listeners/jobs ]; do
+    kill -0 "$tasks"
+    kill -0 "$jobs"
+    sleep .001
+done
 /sbin/network relay &
 trap - EXIT

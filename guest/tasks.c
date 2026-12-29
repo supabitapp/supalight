@@ -204,10 +204,11 @@ static void run(int fd) {
     finish(fd, result, NULL);
 }
 
-static int listen_tasks(unsigned port) {
+static int listen_tasks(unsigned port, const char *ready) {
     int listener = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
     struct sockaddr_vm address = {.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_ANY, .svm_port = port};
-    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 256)) {
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) ||
+        listen(listener, 256) || mkdir(ready, 0700)) {
         perror("task listener");
         return -1;
     }
@@ -215,7 +216,7 @@ static int listen_tasks(unsigned port) {
 }
 
 static int jobs(void) {
-    int fd = listen_tasks(2380);
+    int fd = listen_tasks(2380, "/run/listeners/jobs");
     if (fd < 0) return 1;
     struct pollfd ready = {fd, POLLIN, 0};
     while (poll(&ready, 1, -1) < 0) {
@@ -235,7 +236,7 @@ int main(int argc, char **argv) {
         snprintf(config, sizeof(config), "/run/tasks/%s/config", argv[2]);
         return sandbox(argv + 2, config, argv[1]);
     }
-    int listener = listen_tasks(2379);
+    int listener = listen_tasks(2379, "/run/listeners/tasks");
     if (listener < 0) return 1;
     signal(SIGCHLD, SIG_IGN);
     pid_t parent = getpid();
