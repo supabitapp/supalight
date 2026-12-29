@@ -87,6 +87,7 @@ for iface in docker+ br-+; do
 done
 iptables -t nat -A OUTPUT -p tcp -d 192.0.2.254 -j DNAT --to-destination 192.0.2.254:2378
 /sbin/network &
+if [ "$(nproc)" -lt 4 ]; then export GOMAXPROCS=4; fi
 dockerd --host=unix:///run/docker.sock --group=root --log-level=warn \
     --host-gateway-ip=192.0.2.254 --dns=192.0.2.253 --userland-proxy-path=/sbin/network \
     --feature embedded-containerd \
