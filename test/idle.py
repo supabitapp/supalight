@@ -38,6 +38,7 @@ def main(cli):
     output(cli, "start")
     initial = boot_id()
     address = mac_address()
+    image = output("docker", "image", "inspect", "--format", "{{.Id}}", "alpine:3.23")
     name = output("docker", "run", "-d", "--rm", "alpine:3.23", "sleep", "120")
     try:
         time.sleep(2)
@@ -73,6 +74,9 @@ def main(cli):
     check(output("docker", "inspect", "-f", "{{.State.Status}}", stopped) == "exited",
           "Stopped container missing after wake")
     output("docker", "rm", stopped)
+    wait_for_sleep(cli)
+    task_boot = output(cli, "run", image, "sh", "-ec", "cat /proc/sys/kernel/random/boot_id; sleep 3")
+    check(task_boot != boots[0] and task_boot == boot_id(), "Task failed to wake or keep the VM awake")
     wait_for_sleep(cli)
     output(cli, "stop")
     check(not os.path.exists(os.environ["DOCKER_HOST"].removeprefix("unix://")),

@@ -2,7 +2,7 @@
 all: host guest
 
 host: .build/supalight
-.build/supalight: main.blood package.blood $(wildcard host/*) guest/network.h
+.build/supalight: $(wildcard *.blood) $(wildcard host/*) guest/network.h
 	mkdir -p .build
 	blood build -o $@.tmp
 	codesign --force --sign - --entitlements host/entitlements.plist $@.tmp

@@ -37,13 +37,14 @@ class Engine(http.client.HTTPConnection):
             raise RuntimeError(f"{self.label} {route}: HTTP {response.status} {payload!r}")
         return json.loads(payload) if payload else None
 
-    def create(self, arch, image, command, network):
+    def create(self, arch, image, command, network, *, direct=False):
         config = {"NetworkMode": network}
         if self.cache and arch == "amd64":
             config["DeviceRequests"] = [{"Driver": "cdi", "DeviceIDs": ["supalight.dev/rosetta=cached"]}]
-        return self.api("POST", "create?platform=linux%2F" + arch, {
-            "Image": image, "Cmd": command, "HostConfig": config,
-        })["Id"]
+        body = {"Image": image, "Cmd": command, "HostConfig": config}
+        if direct:
+            body["Entrypoint"] = [""]
+        return self.api("POST", "create?platform=linux%2F" + arch, body)["Id"]
 
     def remove(self, container):
         self.api("DELETE", container + "?v=true&force=true")

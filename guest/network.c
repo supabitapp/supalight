@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include "network.h"
 
@@ -22,6 +24,7 @@ struct endpoint {
     struct bufferevent *io;
     struct endpoint *peer;
     int eof;
+    int connected;
 };
 
 struct target {
@@ -45,6 +48,7 @@ static void transfer(struct bufferevent *io, void *ctx) {
 
 static void drained(struct bufferevent *io, void *ctx) {
     struct endpoint *side = ctx;
+    if (!side->connected) return;
     if (!side->peer->eof) {
         bufferevent_enable(side->peer->io, EV_READ);
     } else if (!evbuffer_get_length(bufferevent_get_output(io))) {
@@ -57,6 +61,9 @@ static void status(struct bufferevent *io, short events, void *ctx) {
     struct endpoint *side = ctx;
     if (events & (BEV_EVENT_ERROR | BEV_EVENT_TIMEOUT)) {
         release(side);
+    } else if (events & BEV_EVENT_CONNECTED) {
+        side->connected = 1;
+        drained(io, side);
     } else if (events & BEV_EVENT_EOF) {
         transfer(io, side);
         side->eof = 1;
@@ -67,8 +74,11 @@ static void status(struct bufferevent *io, short events, void *ctx) {
 
 static void accept_stream(struct evconnlistener *listener, int fd, struct sockaddr *address, int size, void *ctx) {
     (void)listener;
-    (void)address;
-    (void)size;
+    if (address->sa_family == AF_VSOCK &&
+        (size != sizeof(struct sockaddr_vm) || ((struct sockaddr_vm *)address)->svm_cid != VMADDR_CID_HOST)) {
+        close(fd);
+        return;
+    }
     struct target *target = ctx;
     struct sl_request request = {.version = 1, .operation = SL_CONNECT};
     if (target->address.ss_family == AF_VSOCK) {
@@ -85,6 +95,7 @@ static void accept_stream(struct evconnlistener *listener, int fd, struct sockad
     if (!ends) { close(fd); return; }
     for (int i = 0; i < 2; ++i) {
         ends[i].peer = &ends[1-i];
+        ends[i].connected = !i;
         ends[i].io = bufferevent_socket_new(target->loop, i ? -1 : fd, BEV_OPT_CLOSE_ON_FREE);
         if (!ends[i].io) {
             if (i) bufferevent_free(ends[0].io);
@@ -97,6 +108,39 @@ static void accept_stream(struct evconnlistener *listener, int fd, struct sockad
     }
     if (bufferevent_socket_connect(ends[1].io, (struct sockaddr *)&target->address, target->size) ||
         (request.port && bufferevent_write(ends[1].io, &request, sizeof(request)))) release(ends);
+}
+
+static void control(struct evconnlistener *listener, int fd, struct sockaddr *addr, int size, void *ctx) {
+    (void)listener;
+    const char *path = ctx;
+    if (size == sizeof(struct sockaddr_vm) && ((struct sockaddr_vm *)addr)->svm_cid == VMADDR_CID_HOST && !fork()) {
+        if (dup2(fd, STDOUT_FILENO) < 0 || syscall(SYS_close_range, 3, ~0U, 0)) _exit(1);
+        signal(SIGCHLD, SIG_DFL);
+        execl(path, path, NULL);
+        _exit(1);
+    }
+    close(fd);
+}
+
+static int bind_service(struct event_base *loop, unsigned port, evconnlistener_cb accept, void *context) {
+    struct sockaddr_vm local = {.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_ANY, .svm_port = port};
+    int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    return fd >= 0 && !bind(fd, (struct sockaddr *)&local, sizeof(local)) &&
+        evconnlistener_new(loop, accept, context, LEV_OPT_CLOSE_ON_EXEC, 256, fd);
+}
+
+static int relay(void) {
+    struct sockaddr_un local = {.sun_family = AF_UNIX, .sun_path = "/run/docker.sock"};
+    struct target target = {.loop = event_base_new(), .size = sizeof(local)};
+    memcpy(&target.address, &local, sizeof(local));
+    signal(SIGCHLD, SIG_IGN);
+    if (!target.loop || !bind_service(target.loop, 2376, control, "/sbin/shutdown") ||
+        !bind_service(target.loop, 2377, control, "/sbin/idle") ||
+        !bind_service(target.loop, 2375, accept_stream, &target)) {
+        perror("engine relay");
+        return 1;
+    }
+    return event_base_dispatch(target.loop);
 }
 
 static int gateway(void) {
@@ -196,5 +240,6 @@ static int publish(char **args) {
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    if (argc == 2 && !strcmp(argv[1], "relay")) return relay();
     return argc == 1 ? gateway() : publish(argv);
 }

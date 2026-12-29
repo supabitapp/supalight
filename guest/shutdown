@@ -16,6 +16,11 @@ stop() {
     exit 1
 }
 
+stop tasks
+if [ -d /sys/fs/cgroup/supalight ]; then
+    echo 1 >/sys/fs/cgroup/supalight/cgroup.kill
+    /sbin/task-image unmount
+fi
 stop docker
 stop rosettad
 stop udhcpc

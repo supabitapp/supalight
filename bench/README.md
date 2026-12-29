@@ -26,6 +26,17 @@ python3 bench/cycles.py "Supalight=$host" --arm64-node > control.csv
 python3 bench/cycles.py "Supalight=$host" --cache-for Supalight > cached.csv
 ```
 
+## One-shot tasks
+
+Compare a complete `run.sock` exchange with a Docker create, start, wait and remove cycle. Both paths run the same command directly, with the image entrypoint disabled. Each task opens a new connection, receives the exit code and waits for EOF. The Docker client reuses its HTTP connection. The two interfaces provide different lifecycle guarantees.
+
+```sh
+python3 bench/tasks.py "$host" --rounds 60 > tasks.csv
+python3 bench/tasks.py "$host" --cli .build/supalight --rounds 30 > commands.csv
+```
+
+The socket test resolves image IDs before timing. The CLI test times the full command, including process startup and tag resolution. Both include a second workload that checks for a clean filesystem, writes and reads the round number, then exits with code 37. Add `--node` after pulling the ARM64 Node image. Pass additional Docker sockets as `NAME=unix:///absolute/path` after the instance socket. Use the same CPU and memory limits for each VM and omit round zero from warm statistics.
+
 ## Startup
 
 Use an existing test disk with the native image preloaded. Stop the instance before measuring it. Each trial starts the engine, checks for a successful Docker `/_ping`, waits for the start command to finish, then stops the engine. With `--first-container` it also completes a native bridge cycle before stopping. Both readiness and first-cycle times start at CLI launch. Repeat `--engine` with separate test instances to rotate the order. The script will start and stop each named instance repeatedly.

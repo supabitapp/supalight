@@ -16,6 +16,8 @@ int sl_timeout(int fd) {
 @property(nonatomic) uint64_t generation;
 @property(nonatomic) uint64_t idle;
 @property(nonatomic) int api;
+@property(nonatomic) int tasks;
+@property(nonatomic) dispatch_source_t runner;
 @property(nonatomic) SLNetwork *network;
 @property(nonatomic) VZVirtioSocketDevice *device;
 @property(nonatomic) dispatch_source_t listener;
@@ -40,14 +42,14 @@ int sl_timeout(int fd) {
                               DISPATCH_TIME_FOREVER, 100 * NSEC_PER_MSEC);
 }
 
-- (void)accept:(int)client {
+- (void)accept:(int)client port:(uint32_t)port {
     self.clients++;
     self.generation++;
     dispatch_block_t finished = ^{
         self.clients--;
         [self armTimer];
     };
-    [self.device connectToPort:2375 completionHandler:^(VZVirtioSocketConnection *socket, NSError *error) {
+    [self.device connectToPort:port completionHandler:^(VZVirtioSocketConnection *socket, NSError *error) {
         if (socket) sl_forward(client, socket, finished);
         else {
             close(client);
@@ -58,7 +60,8 @@ int sl_timeout(int fd) {
 
 - (void)listen {
     __weak Machine *weak = self;
-    self.listener = sl_listen(self.api, ^(int client) { [weak accept:client]; });
+    self.listener = sl_listen(self.api, ^(int client) { [weak accept:client port:2375]; });
+    self.runner = sl_listen(self.tasks, ^(int client) { [weak accept:client port:2379]; });
     [self armTimer];
 }
 
@@ -66,6 +69,8 @@ int sl_timeout(int fd) {
     self.sleeping = sleep;
     if (self.listener) {
         dispatch_source_cancel(self.listener);
+        dispatch_source_cancel(self.runner);
+        self.runner = nil;
         self.listener = nil;
     }
     [self.device connectToPort:2376 completionHandler:^(VZVirtioSocketConnection *socket, NSError *error) {
@@ -125,6 +130,7 @@ int sl_timeout(int fd) {
     if (self.timer) dispatch_source_cancel(self.timer);
     if (self.listener) dispatch_source_cancel(self.listener);
     if (self.control) dispatch_source_cancel(self.control);
+    if (self.runner) dispatch_source_cancel(self.runner);
     self.device = nil;
 }
 @end
@@ -203,11 +209,11 @@ static bool isUnixSocket(int fd) {
     return getsockname(fd, (struct sockaddr *)&address, &size) == 0 && address.sun_family == AF_UNIX;
 }
 
-uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool full, uint32_t idle, int api, int stop,
+uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool full, uint32_t idle, int api, int stop, int tasks,
                const uint8_t *imageIDs, size_t imageLength) {
     @autoreleasepool {
         NSString *home = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
-        if (!home || !isUnixSocket(api) || !isUnixSocket(stop)) {
+        if (!home || !isUnixSocket(api) || !isUnixSocket(stop) || !isUnixSocket(tasks)) {
             fprintf(stderr, "Expected the server's Docker and control sockets\n");
             return 1;
         }
@@ -222,6 +228,7 @@ uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool
         VZVirtualMachine *vm = [[VZVirtualMachine alloc] initWithConfiguration:config];
         vm.delegate = delegate;
         delegate.api = api;
+        delegate.tasks = tasks;
         delegate.idle = idle;
         [vm startWithCompletionHandler:^(NSError *failure) {
             if (failure) {

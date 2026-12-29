@@ -77,12 +77,16 @@ dockerd --host=unix:///run/docker.sock --group=root --log-level=warn \
     --feature embedded-containerd \
     --add-runtime "crun=$runtime" --default-runtime crun &
 daemon=$!
-socat VSOCK-LISTEN:2376,fork EXEC:/sbin/shutdown,nofork &
-socat VSOCK-LISTEN:2377,fork EXEC:/sbin/idle &
 wait "$lease"
 until [ -S /run/docker.sock ] && curl -fs --unix-socket /run/docker.sock http://localhost/_ping >/dev/null; do
     kill -0 "$daemon"
     sleep .005
 done
-socat -t 86400 VSOCK-LISTEN:2375,fork,backlog=256 UNIX-CONNECT:/run/docker.sock &
+/sbin/task-image recover
+echo +pids >/sys/fs/cgroup/cgroup.subtree_control
+mkdir -p /sys/fs/cgroup/supalight /run/tasks
+echo +pids >/sys/fs/cgroup/supalight/cgroup.subtree_control
+/sbin/tasks </dev/null &
+echo $! >/run/tasks.pid
+/sbin/network relay &
 trap - EXIT

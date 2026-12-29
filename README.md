@@ -45,11 +45,32 @@ docker --host "$host" run --rm --platform linux/amd64 --user node node:22.23.3-b
 
 The [runtime](guest/cache-runtime) checks Docker's local metadata at container creation. Every AMD64 container using a selected ID with crun gets the socket, including commands with different arguments or input. Trust all code you run in those containers. A new image under the same tag needs its own ID. Restart without the setting to clear the selection. The per-container device remains available independently.
 
+## Run a one-shot command
+
+Use `supalight run` for short, non-interactive commands in an existing Linux ARM64 image. Pull or build the image in the same instance first.
+
+```sh
+.build/supalight start
+host=$(.build/supalight socket)
+docker --host "$host" pull --platform linux/arm64 alpine:3.23
+.build/supalight run alpine:3.23 sh -ec 'echo "$$"; uname -m'
+id=$(docker --host "$host" image inspect alpine:3.23 --format '{{.Id}}')
+.build/supalight run --network=none "$id" echo offline
+```
+
+The command runs as PID 1 with the image's environment and working directory. It replaces the image entrypoint and command. Standard input is closed. The CLI streams stdout and stderr and returns the exit code. Disconnecting cancels the task and its descendants.
+
+Each task gets a fresh writable overlay, PID, user, mount, IPC, UTS and cgroup namespaces, a 512-process limit, no capabilities, and a seccomp allowlist. The default bridge gives the task its own network namespace. Use `--network=none` for loopback only or `--network=container:ID` with the full ID of a running Docker container to share its network. Sharing the VM's host network is disabled.
+
+The first run mounts a read-only image view from containerd. Supalight pins it until the VM sleeps or stops. A full image ID can keep working during that interval even after Docker removes the tag. Tags are resolved through Docker on every invocation.
+
+Tasks use a separate private `run.sock` and never appear in `docker ps`. Use Docker for managed containers, image-defined non-root users or volumes, mounts, stdin, TTYs, port publishing, and translated images. Both sockets grant control of the instance. Keep them private.
+
 ## When the VM sleeps
 
-After 60 seconds without a Docker client, Supalight checks the engine for work. It leaves the VM running for active or paused containers, containers with a restart policy, enabled plugins, or an active Swarm. A Docker event stream also keeps it awake. Stopped containers with no restart policy can stay on disk.
+After 60 seconds without a Docker client or task, Supalight checks the engine for work. It leaves the VM running for active or paused containers, containers with a restart policy, enabled plugins, or an active Swarm. A Docker event stream also keeps it awake. Stopped containers with no restart policy can stay on disk.
 
-When idle, the guest stops Docker and unmounts the disk. A small Blood process holds the Mac socket open. The next Docker request waits for the VM to boot, then reaches the engine. `supalight status` reports a sleeping VM without waking it. An explicit `supalight stop` closes the socket and disables wake until the next start.
+When idle, the guest stops Docker and unmounts the disk. A small Blood process holds the Mac socket open. The next Docker request or task waits for the VM to boot, then reaches the engine. `supalight status` reports a sleeping VM without waking it. An explicit `supalight stop` closes the socket and disables wake until the next start.
 
 ## What runs where
 

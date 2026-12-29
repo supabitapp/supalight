@@ -1,0 +1,211 @@
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <json-c/json.h>
+#include <linux/vm_sockets.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "tasks.h"
+
+enum { MAX_ARGS = 1024, MAX_ENV = 512, MAX_BYTES = 65536 };
+
+bool hex_id(const char *value) {
+    return strlen(value) == 64 && strspn(value, "0123456789abcdef") == 64;
+}
+
+static int send_all(int fd, const void *data, size_t size) {
+    const char *p = data;
+    while (size) {
+        ssize_t n = send(fd, p, size, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        p += n;
+        size -= n;
+    }
+    return 0;
+}
+
+static void finish(int fd, int status, const char *error) {
+    if (error) {
+        uint32_t length = htonl((2u << 24) | strlen(error));
+        send_all(fd, &length, sizeof(length));
+        send_all(fd, error, strlen(error));
+    }
+    uint32_t end = htonl((3u << 24) | status);
+    send_all(fd, &end, sizeof(end));
+}
+
+static int read_task(int fd, char *data, char **args) {
+    uint32_t size;
+    if (recv(fd, &size, sizeof(size), MSG_WAITALL) != sizeof(size)) return -1;
+    size = ntohl(size);
+    if (!size || size > MAX_BYTES || recv(fd, data, size, MSG_WAITALL) != size || data[size-1]) return -1;
+    int count = 0;
+    for (char *p = data; p < data + size; p += strlen(p) + 1) {
+        if (count == MAX_ARGS) return -1;
+        args[count++] = p;
+    }
+    args[count] = NULL;
+    if (count < 3 || !*args[2] || strncmp(args[0], "sha256:", 7) || !hex_id(args[0] + 7)) return -1;
+    return 0;
+}
+
+static int prepare(const char *id, const char *config) {
+    if (!access(config, R_OK)) return 0;
+    pid_t helper = fork();
+    if (!helper) {
+        execl("/sbin/task-image", "task-image", id, NULL);
+        _exit(125);
+    }
+    int status;
+    return helper > 0 && waitpid(helper, &status, 0) == helper && status == 0 ? 0 : -1;
+}
+
+static int control(const char *path, const char *value) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, value, strlen(value));
+    close(fd);
+    return n == (ssize_t)strlen(value) ? 0 : -1;
+}
+
+static int sandbox(char **request, const char *config) {
+    char root[128];
+    snprintf(root, sizeof(root), "/run/tasks/%s/root", request[0]);
+    json_object *image = json_object_from_file(config);
+    json_object *env, *cwd;
+    if (!image || !json_object_object_get_ex(image, "env", &env) || !json_object_is_type(env, json_type_array) ||
+        !json_object_object_get_ex(image, "cwd", &cwd) || !json_object_is_type(cwd, json_type_string) ||
+        json_object_array_length(env) > MAX_ENV) return 125;
+    const char *directory = json_object_get_string(cwd);
+    const char *args[MAX_ARGS + MAX_ENV * 3 + 64] = {
+        "bwrap", "--die-with-parent", "--new-session", "--unshare-user", "--disable-userns",
+        "--unshare-pid", "--as-pid-1", "--unshare-uts", "--hostname", "task", "--unshare-ipc",
+        "--unshare-cgroup", "--cap-drop", "ALL", "--clearenv", "--overlay-src", root, "--tmp-overlay", "/",
+        "--proc", "/proc", "--dev", "/dev", "--ro-bind", "/run/resolv.conf", "/etc/resolv.conf",
+        "--chdir", *directory ? directory : "/", "--seccomp", "3", NULL
+    };
+    int n = 0;
+    while (args[n]) ++n;
+    if (!strcmp(request[1], "none")) args[n++] = "--unshare-net";
+    for (size_t i = 0; i < json_object_array_length(env); ++i) {
+        json_object *item = json_object_array_get_idx(env, i);
+        if (!json_object_is_type(item, json_type_string)) return 125;
+        const char *pair = json_object_get_string(item);
+        const char *sep = strchr(pair, '=');
+        if (!sep || pair == sep || strlen(pair) != (size_t)json_object_get_string_len(item)) return 125;
+        args[n++] = "--setenv";
+        args[n++] = strndup(pair, sep - pair);
+        if (!args[n-1]) return 125;
+        args[n++] = sep + 1;
+    }
+    args[n++] = "--";
+    for (int i = 2; request[i]; ++i) args[n++] = request[i];
+    args[n] = NULL;
+    if (setgroups(0, NULL) || task_network(request[1])) {
+        dprintf(2, "Cannot enter the requested network\n");
+        return 125;
+    }
+    int filter = open("/etc/task.bpf", O_RDONLY);
+    if (filter < 0 || dup2(filter, 3) == -1 || syscall(SYS_close_range, 4, ~0U, 0)) return 125;
+    execv("/usr/bin/bwrap", (char *const *)args);
+    return 125;
+}
+
+static int supervise(int fd, int out, int err, pid_t pid) {
+    int process = syscall(SYS_pidfd_open, pid, 0);
+    if (process < 0) return -1;
+    struct pollfd events[] = {{out, POLLIN, 0}, {err, POLLIN, 0}, {fd, POLLIN, 0}, {process, POLLIN, 0}};
+    while (events[0].fd >= 0 || events[1].fd >= 0 || events[3].fd >= 0) {
+        if (poll(events, 4, -1) < 0 || events[2].revents) return -1;
+        if (events[3].revents) events[3].fd = -1;
+        for (int i = 0; i < 2; ++i) {
+            if (!events[i].revents) continue;
+            struct { uint32_t header; char data[32768]; } frame;
+            ssize_t count = read(events[i].fd, frame.data, sizeof(frame.data));
+            if (count < 0) return -1;
+            if (!count) { events[i].fd = -1; continue; }
+            frame.header = htonl(((i+1) << 24) | count);
+            if (send_all(fd, &frame, sizeof(frame.header) + count)) return -1;
+        }
+    }
+    return 0;
+}
+
+static void run(int fd) {
+    char data[MAX_BYTES], *args[MAX_ARGS+1];
+    if (read_task(fd, data, args)) return finish(fd, 125, "Invalid task request\n");
+    char config[128];
+    snprintf(config, sizeof(config), "/run/tasks/%s/config", args[0]);
+    if (prepare(args[0], config))
+        return finish(fd, 125, "Cannot mount image. Use a local ARM64 image with the default user and no volumes. Check machine.log.\n");
+    int out[2], err[2];
+    if (pipe2(out, O_CLOEXEC) || pipe2(err, O_CLOEXEC)) return finish(fd, 125, "Cannot create task streams\n");
+    char group[96];
+    snprintf(group, sizeof(group), "/sys/fs/cgroup/supalight/%d", getpid());
+    if (mkdir(group, 0700) || chdir(group)) return finish(fd, 125, "Cannot create task cgroup\n");
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (!child) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent ||
+            dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0 || control("pids.max", "512") ||
+            control("cgroup.procs", "0") || chdir("/")) _exit(125);
+        _exit(sandbox(args, config));
+    }
+    close(out[1]);
+    close(err[1]);
+    int status = 0, result = 125;
+    if (child > 0) {
+        if (supervise(fd, out[0], err[0], child)) {
+            kill(child, SIGKILL);
+            control("cgroup.kill", "1");
+        }
+        if (waitpid(child, &status, 0) == child)
+            result = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+    chdir("/");
+    for (unsigned i = 0; rmdir(group); ++i) {
+        if (errno != EBUSY || i == 100) return finish(fd, 125, "Task cgroup still busy\n");
+        usleep(1000);
+    }
+    finish(fd, result, NULL);
+}
+
+int main(void) {
+    int listener = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_vm address = {.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_ANY, .svm_port = 2379};
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 256)) {
+        perror("task listener");
+        return 1;
+    }
+    signal(SIGCHLD, SIG_IGN);
+    pid_t parent = getpid();
+    for (;;) {
+        struct sockaddr_vm peer;
+        socklen_t size = sizeof(peer);
+        int fd = accept4(listener, (struct sockaddr *)&peer, &size, SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR) continue;
+            perror("task accept");
+            return 1;
+        }
+        if (peer.svm_cid == VMADDR_CID_HOST && !fork()) {
+            if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(1);
+            signal(SIGCHLD, SIG_DFL);
+            close(listener);
+            run(fd);
+            _exit(0);
+        }
+        close(fd);
+    }
+}
