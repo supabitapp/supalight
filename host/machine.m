@@ -144,7 +144,7 @@ static VZMACAddress *networkAddress(NSString *home, NSError **error) {
     return nil;
 }
 
-static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu, uint64_t mib, bool full, NSError **error) {
+static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu, uint64_t mib, bool full, NSString *images, NSError **error) {
     NSURL *guest = [NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"guest"];
     VZVirtualMachineConfiguration *config = [[VZVirtualMachineConfiguration alloc] init];
     config.CPUCount = cpu;
@@ -165,6 +165,7 @@ static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu
         config.directorySharingDevices = @[share];
         [args appendString:@" supalight.rosetta"];
     }
+    if (images.length) [args appendFormat:@" supalight.images=%@", images];
     loader.commandLine = args;
     config.bootLoader = loader;
     NSURL *root = [guest URLByAppendingPathComponent:@"system.ext4"];
@@ -202,7 +203,8 @@ static bool isUnixSocket(int fd) {
     return getsockname(fd, (struct sockaddr *)&address, &size) == 0 && address.sun_family == AF_UNIX;
 }
 
-uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool full, uint32_t idle, int api, int stop) {
+uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool full, uint32_t idle, int api, int stop,
+               const uint8_t *imageIDs, size_t imageLength) {
     @autoreleasepool {
         NSString *home = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
         if (!home || !isUnixSocket(api) || !isUnixSocket(stop)) {
@@ -210,7 +212,8 @@ uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool
             return 1;
         }
         NSError *error = nil;
-        VZVirtualMachineConfiguration *config = configuration(home, cpu, mib, full, &error);
+        NSString *images = [[NSString alloc] initWithBytes:imageIDs length:imageLength encoding:NSUTF8StringEncoding];
+        VZVirtualMachineConfiguration *config = configuration(home, cpu, mib, full, images, &error);
         if (!config) {
             fprintf(stderr, "VM configuration: %s\n", error.localizedDescription.UTF8String);
             return 1;

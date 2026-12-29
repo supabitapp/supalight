@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 cli=${SUPALIGHT_BIN:-.build/supalight}
 SUPALIGHT_HOME=$(mktemp -d /tmp/supalight.XXXXXX)
 export SUPALIGHT_HOME
-unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER
+unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER SUPALIGHT_CACHE_IMAGES
 DOCKER_HOST=$("$cli" socket)
 export DOCKER_HOST
 cleanup() {
@@ -55,6 +55,24 @@ if [ "${SUPALIGHT_TEST_AMD64:-0}" = 1 ]; then
                 test ! -w /run/rosettad
                 test "$(node -p process.arch)" = x64'
     done
+    id=$(docker image inspect "$image" --format '{{.Id}}')
+    native=$(docker image inspect alpine:3.23 --format '{{.Id}}')
+    docker tag "$image" local/pinned
+    "$cli" stop
+    SUPALIGHT_CACHE_IMAGES="$id,$native" "$cli" start
+    docker run --rm --platform linux/amd64 --user node local/pinned sh -ec '
+        test -S /run/rosettad/rosetta.sock
+        test -w /run/rosettad/rosetta.sock
+        test ! -w /run/rosettad
+        test "$(node -p process.arch)" = x64'
+    docker run --rm --platform linux/amd64 --runtime=runc "$image" test ! -e /run/rosettad/rosetta.sock
+    docker run --rm alpine:3.23 test ! -e /run/rosettad/rosetta.sock
+    printf 'FROM %s\nLABEL different=yes\n' "$image" |
+        docker buildx build --platform linux/amd64 --load -t local/pinned -
+    docker run --rm --platform linux/amd64 local/pinned test ! -e /run/rosettad/rosetta.sock
+    "$cli" stop
+    "$cli" start
+    docker run --rm --platform linux/amd64 "$image" test ! -e /run/rosettad/rosetta.sock
 fi
 "$cli" stop
 python3 test/idle.py "$cli"

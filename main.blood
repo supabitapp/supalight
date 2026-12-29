@@ -2,7 +2,7 @@ namespace supalight
 
 priv extern service Platform {
     fn timeout(fd: i32) -> i32 = "sl_timeout"
-    fn run(home: [u8], cpu: u64, mib: u64, full: bool, idle: u32, api: i32, stop: i32) -> u8 = "sl_run"
+    fn run(home: [u8], cpu: u64, mib: u64, full: bool, idle: u32, api: i32, stop: i32, images: [u8]) -> u8 = "sl_run"
 }
 
 priv fn ping(home: str) -> bool needs { Platform, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
@@ -144,6 +144,20 @@ priv fn setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     std.num.parse_u64(text) ?? 0
 }
 
+priv fn cache_images_valid(images: str) -> bool {
+    if images.is_empty() { return true }
+    let ids = images.split(",")
+    if ids.len() > 12 { return false }
+    for id in ids {
+        if id.len() != 71 || !id.starts_with("sha256:") { return false }
+        for i in 7..71 {
+            let byte = id.byte(i)
+            if !(byte >= '0' && byte <= '9' || byte >= 'a' && byte <= 'f') { return false }
+        }
+    }
+    true
+}
+
 priv fn stop(home: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     if !locked("$home/machine.lock")? {
         remove_socket("$home/docker.sock")?
@@ -218,12 +232,17 @@ priv fn cli(home: str, command: str) -> u8 needs { Platform, std.sys.Env, std.sy
         std.sys.Stdio.eprintln("SUPALIGHT_IDLE_SECONDS must be a non-negative integer")
         return 2
     }
+    let images = std.sys.Env.var_non_empty("SUPALIGHT_CACHE_IMAGES") ?? ""
+    if !cache_images_valid(images) {
+        std.sys.Stdio.eprintln("SUPALIGHT_CACHE_IMAGES expects up to 12 comma-separated sha256 image IDs")
+        return 2
+    }
     if command == "serve" { return serve(home)? }
     if command == "machine" {
         let api = std.num.parse_i32(std.sys.Env.arg(1) ?? "") ?? -1
         let stop_fd = std.num.parse_i32(std.sys.Env.arg(2) ?? "") ?? -1
         if api < 3 || stop_fd < 3 || api == stop_fd { return 1 }
-        return Platform.run(home, cpu, mib, sync == "full", idle, api, stop_fd)
+        return Platform.run(home, cpu, mib, sync == "full", idle, api, stop_fd, images)
     }
     let ready = std.sys.Fs.with_lock("$home/control.lock", .Exclusive, || {
         if locked("$home/machine.lock")? { ping(home) ?? false } else { launch(home)? }
@@ -266,4 +285,15 @@ test "a file at the socket path survives startup cleanup" {
         assert cleared is .Err(_)
         assert std.sys.Fs.read_text("/state/docker.sock")? == "keep"
     }
+}
+
+test "automatic cache access requires complete immutable image IDs" {
+    let id = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert cache_images_valid("")
+    assert cache_images_valid("$id,$id")
+    assert !cache_images_valid("linux:latest")
+    assert !cache_images_valid("sha256:1234")
+    assert !cache_images_valid("$id,")
+    assert !cache_images_valid("$id extra")
+    assert !cache_images_valid("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg")
 }

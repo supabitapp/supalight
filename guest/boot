@@ -54,6 +54,17 @@ if grep -qw supalight.rosetta /proc/cmdline; then
         done
     fi
 fi
+runtime=/usr/bin/crun
+if [ -f /run/cdi/rosetta.json ]; then
+    for arg in $(cat /proc/cmdline); do
+        case "$arg" in
+            supalight.images=*)
+                echo "${arg#*=}" | tr , '\n' >/run/cache-images
+                runtime=/sbin/cache-runtime
+                ;;
+        esac
+    done
+fi
 wait "$modules"
 ip addr add 192.0.2.254/32 dev lo
 for iface in docker+ br-+; do
@@ -64,7 +75,7 @@ iptables -t nat -A OUTPUT -p tcp -d 192.0.2.254 -j DNAT --to-destination 192.0.2
 dockerd --host=unix:///run/docker.sock --group=root --log-level=warn \
     --host-gateway-ip=192.0.2.254 --userland-proxy-path=/sbin/network \
     --feature embedded-containerd \
-    --add-runtime crun=/usr/bin/crun --default-runtime crun &
+    --add-runtime "crun=$runtime" --default-runtime crun &
 daemon=$!
 socat VSOCK-LISTEN:2376,fork EXEC:/sbin/shutdown,nofork &
 socat VSOCK-LISTEN:2377,fork EXEC:/sbin/idle &

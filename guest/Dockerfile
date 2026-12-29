@@ -10,7 +10,7 @@ RUN apk add --no-cache --no-scripts linux-virt docker-engine containerd runc ipt
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
 COPY --from=network /network /sbin/network
 COPY inittab rosetta.json /etc/
-COPY --chmod=755 boot shutdown lease idle /sbin/
+COPY --chmod=755 boot shutdown lease idle cache-runtime /sbin/
 
 FROM base AS builder
 RUN apk add --no-cache busybox-static e2fsprogs kmod cpio gzip

@@ -4,7 +4,7 @@ Run Docker Engine in a small Linux VM on Apple silicon. Supalight serves a priva
 
 ## Try it
 
-Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.26, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to assemble the guest. Once built, Supalight runs independently. Testing so far covers macOS 27.0.
+Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.26, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to assemble the guest. Once built, Supalight runs independently. Testing covers macOS 27.0 and 27.2.1.
 
 ```sh
 make
@@ -33,6 +33,18 @@ docker --host "$(.build/supalight socket)" run --rm --platform linux/amd64 \
 
 The first translation can take seconds. Later containers can reuse the compiled code, even after a VM restart. The device grants access to a shared Rosetta daemon socket. Use it only with trusted images. The cache lives on the data disk under `/var/lib/rosettad` in the guest.
 
+For a client that cannot request devices, pin a trusted image by its full local ID. Pull or build the image first, then restart the instance with the selection.
+
+```sh
+host=$(.build/supalight socket)
+id=$(docker --host "$host" image inspect node:22.23.3-bookworm-slim --format '{{.Id}}')
+.build/supalight stop
+SUPALIGHT_CACHE_IMAGES="$id" .build/supalight start
+docker --host "$host" run --rm --platform linux/amd64 --user node node:22.23.3-bookworm-slim test -S /run/rosettad/rosetta.sock
+```
+
+The [runtime](guest/cache-runtime) checks Docker's local metadata at container creation. Every AMD64 container using a selected ID with crun gets the socket, including commands with different arguments or input. Trust all code you run in those containers. A new image under the same tag needs its own ID. Restart without the setting to clear the selection. The per-container device remains available independently.
+
 ## When the VM sleeps
 
 After 60 seconds without a Docker client, Supalight checks the engine for work. It leaves the VM running for active or paused containers, containers with a restart policy, enabled plugins, or an active Swarm. A Docker event stream also keeps it awake. Stopped containers with no restart policy can stay on disk.
@@ -60,6 +72,7 @@ Set these before starting a stopped VM. Use the same home for each command that 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SUPALIGHT_HOME` | `~/.supalight` | Private absolute directory for the disk, sockets, locks, and `machine.log`. Supalight creates it with mode 0700. |
+| `SUPALIGHT_CACHE_IMAGES` | Empty | Up to 12 comma-separated `sha256:` image IDs for automatic Rosetta cache access with crun. |
 | `SUPALIGHT_CPUS` | `4` | Virtual CPU count |
 | `SUPALIGHT_MEMORY_MIB` | `4096` | Guest memory limit in MiB |
 | `SUPALIGHT_IDLE_SECONDS` | `60` | Seconds to wait before checking for idle. Use `0` to keep the VM running. |
