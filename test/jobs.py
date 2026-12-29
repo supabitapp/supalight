@@ -124,7 +124,7 @@ def check_images():
         with container(tag, "sh", "-ec", "test ! -e /check") as original:
             docker("tag", "local/smoke", tag)
             with container(tag, "sh", "-ec", 'test "$(cat /check)" = built') as updated:
-                docker("image", "rm", tag)
+                docker("image", "rm", tag, "local/smoke")
                 rejected("create", tag, "true")
                 for identifier in (original, updated):
                     jobs("start", identifier)

@@ -19,34 +19,8 @@ if [ "$1" = unmount ] || [ "$1" = recover ]; then
 fi
 id=$1
 dir=$base/$id
-mkdir -p "$dir/root" "$state"
-exec 3>"$dir/lock"
-flock 3
-[ ! -f "$dir/config" ] || exit 0
-curl -fsS --unix-socket /run/docker.sock "http://localhost/images/$id/json" >"$dir/image"
-jq -e --arg id "$id" '
-    .Id == $id and .Architecture == "arm64" and .Os == "linux" and
-    ((.Config.User // "") | IN("", "0", "root", "0:0", "root:root")) and
-    ((.Config.Volumes // {}) | length == 0)' "$dir/image" >/dev/null || {
-    echo "Tasks require a local Linux ARM64 image with the default root user and no declared volumes" >&2
-    exit 1
-}
 ref=$(ctr images ls -q "target.digest==$id" | head -n1)
 [ -n "$ref" ] || exit 1
-chain=
-for layer in $(jq -er '.RootFS.Layers[]' "$dir/image"); do
-    if [ -z "$chain" ]; then
-        chain=$layer
-    else
-        hash=$(printf '%s %s' "$chain" "$layer" | sha256sum)
-        chain=sha256:${hash%% *}
-    fi
-done
-touch "$state/$id"
 ctr images mount --platform linux/arm64 "$ref" "$dir/root" >"$dir/mount"
-trap 'ctr images unmount --rm "$dir/root" >/dev/null' EXIT
-[ -n "$chain" ] && [ "$(head -n1 "$dir/mount")" = "$chain" ] || exit 1
-jq -ce '.Config | {env:(.Env // []), cwd:(.WorkingDir // "/"), Entrypoint, Cmd, Healthcheck, StopSignal}' "$dir/image" >"$dir/new"
+[ "$(head -n1 "$dir/mount")" = "$2" ] || exit 1
 ctr snapshots label "$dir/root" "containerd.io/gc.root=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >/dev/null
-mv "$dir/new" "$dir/config"
-trap - EXIT

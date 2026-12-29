@@ -252,6 +252,12 @@ func main() {
 	if err := connect(); err != nil {
 		log.Fatal(err)
 	}
+	if len(os.Args) == 3 && os.Args[1] == "prepare" {
+		if _, err := loadImage(os.Args[2]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	listener, err := vsock.FileListener(os.Stdin)
 	if err != nil {
 		log.Fatal(err)

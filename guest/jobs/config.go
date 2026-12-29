@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
 	"regexp"
 	"strings"
 )
@@ -145,26 +143,9 @@ func resolve(ctx context.Context, cfg config) (string, []string, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	if !imageID.MatchString(id) {
-		return "", nil, errors.New("invalid image ID")
-	}
-	path := "/run/tasks/" + id + "/config"
-	metadata, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		helper := exec.Command("/sbin/task-image", id)
-		helper.Stderr = os.Stderr
-		if err := helper.Run(); err != nil {
-			return "", nil, errors.New("need a local Linux ARM64 image with the default root user and no volumes")
-		}
-		metadata, err = os.ReadFile(path)
-	}
-	var image struct {
-		Entrypoint, Cmd []string
-		StopSignal      string
-		Healthcheck     json.RawMessage
-	}
-	if err != nil || json.Unmarshal(metadata, &image) != nil {
-		return "", nil, errors.New("cannot load image config")
+	image, err := loadImage(id)
+	if err != nil {
+		return "", nil, err
 	}
 	if image.StopSignal != "" && image.StopSignal != "SIGTERM" && image.StopSignal != "15" {
 		return "", nil, errors.New("image stop signals require the Docker socket")

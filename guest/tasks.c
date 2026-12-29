@@ -65,7 +65,7 @@ static int prepare(const char *id, const char *config) {
     if (!access(config, R_OK)) return 0;
     pid_t helper = fork();
     if (!helper) {
-        execl("/sbin/task-image", "task-image", id, NULL);
+        execl("/sbin/jobs", "jobs", "prepare", id, NULL);
         _exit(125);
     }
     int status;
@@ -85,8 +85,8 @@ static int sandbox(char **request, const char *config, const char *job) {
     snprintf(root, sizeof(root), "/run/tasks/%s/root", request[0]);
     json_object *image = json_object_from_file(config);
     json_object *env, *cwd;
-    if (!image || !json_object_object_get_ex(image, "env", &env) || !json_object_is_type(env, json_type_array) ||
-        !json_object_object_get_ex(image, "cwd", &cwd) || !json_object_is_type(cwd, json_type_string) ||
+    if (!image || !json_object_object_get_ex(image, "Env", &env) || !json_object_is_type(env, json_type_array) ||
+        !json_object_object_get_ex(image, "WorkingDir", &cwd) || !json_object_is_type(cwd, json_type_string) ||
         json_object_array_length(env) > MAX_ENV) return 125;
     const char *directory = json_object_get_string(cwd);
     char upper[128], work[128];

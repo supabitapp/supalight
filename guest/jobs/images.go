@@ -8,6 +8,8 @@ import (
 	"time"
 
 	images "github.com/containerd/containerd/api/services/images/v1"
+	snapshots "github.com/containerd/containerd/api/services/snapshots/v1"
+	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/distribution/reference"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -15,6 +17,7 @@ import (
 )
 
 var store images.ImagesClient
+var views snapshots.SnapshotsClient
 
 func connect() error {
 	conn, err := grpc.NewClient("unix:///run/docker/containerd/containerd.sock", grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -22,6 +25,7 @@ func connect() error {
 		return err
 	}
 	store = images.NewImagesClient(conn)
+	views = snapshots.NewSnapshotsClient(conn)
 	return nil
 }
 
@@ -59,4 +63,26 @@ func imageDigest(ctx context.Context, ref string) (string, error) {
 		return "", fmt.Errorf("cannot resolve local image %s, pull it on the Docker socket first: %w", name, err)
 	}
 	return img.GetImage().GetTarget().GetDigest(), nil
+}
+
+func mountView(id, parent string) error {
+	if !imageID.MatchString(id) || !imageID.MatchString(parent) {
+		return errors.New("invalid image or layer chain")
+	}
+	root := "/run/tasks/" + id + "/root"
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx, "containerd-namespace", "moby")
+	view, err := views.View(ctx, &snapshots.ViewSnapshotRequest{
+		Snapshotter: "overlayfs", Key: root, Parent: parent,
+		Labels: map[string]string{"containerd.io/gc.root": time.Now().UTC().Format(time.RFC3339)},
+	})
+	if err != nil {
+		return err
+	}
+	mounts := mount.FromProto(view.Mounts)
+	if len(mounts) != 1 || !mounts[0].ReadOnly() {
+		return errors.New("expected one read-only image mount")
+	}
+	return mount.All(mounts, root)
 }
