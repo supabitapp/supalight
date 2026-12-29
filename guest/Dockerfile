@@ -21,17 +21,31 @@ RUN cc -O2 -std=c17 -Wall -Wextra -Werror /task-filter.c -lseccomp -o /filter &&
 COPY tasks.c tasks.h task-network.c /
 RUN cc -O2 -std=c17 -Wall -Wextra -Werror -s /tasks.c /task-network.c -ljson-c -lmnl -o /tasks
 
-FROM base AS jobs
+FROM base AS toolchain
 RUN apk add --no-cache go
+
+FROM toolchain AS jobs
 COPY jobs/go.mod jobs/go.sum /src/
 RUN cd /src && go mod download
 COPY jobs/ /src/
 RUN --mount=type=cache,target=/root/.cache/go-build cd /src && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /jobs .
 
+FROM toolchain AS shim
+RUN apk add --no-cache git
+ADD --checksum=sha256:2b0627201f26aae996f7b38497be1b1468b15f686a1222be3fd9f6cf1e7fe4f0 https://github.com/containerd/containerd/archive/v2.4.4.tar.gz /containerd.tar.gz
+ADD --checksum=sha256:14b15ae7280262fa0ba696dd7e7f2173774c6be1cea6a9c5f29331ee60784468 https://github.com/golang/go/commit/e2f51fb91713434620ecb94eb11ab0552f3a70f0.diff /go-81759.diff
+ADD --checksum=sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE /go-LICENSE
+COPY shim /build-shim
+RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/root/go/pkg/mod sh /build-shim
+
 FROM base AS system
 RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
 RUN apk add --no-cache --no-scripts bubblewrap containerd-ctr dnsmasq json-c libmnl
+RUN echo '277d3c58f6d26b3eeaa0e24e600a3f8c972326d5e53545f7bdefbde78ff8117b  /usr/bin/containerd-shim-runc-v2' | sha256sum -c || \
+    { echo 'Alpine shim changed. Verify https://go.dev/issue/83882 and remove or refresh the shim build.' >&2; exit 1; }
+COPY --from=shim /shim /usr/bin/containerd-shim-runc-v2
+COPY --from=shim /out/ /
 COPY --from=kernel /boot/vmlinuz-virt /boot/
 COPY --from=kernel /lib/modules/ /lib/modules/
 COPY --from=kernel /src/flow.ko /src/swap.ko /lib/
