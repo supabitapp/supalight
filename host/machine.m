@@ -49,7 +49,8 @@
         [self armTimer];
     };
     [self.device connectToPort:port completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
-        if (socket) sl_forward(client, socket, finished);
+        if (socket && port == 2375) sl_engine(client, socket, finished);
+        else if (socket) sl_forward(client, socket, finished);
         else {
             close(client);
             finished();

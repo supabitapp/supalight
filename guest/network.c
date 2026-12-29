@@ -16,6 +16,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include "network.h"
+#include "stream.h"
 
 static const struct sockaddr_vm host = {
     .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = SL_NETWORK
@@ -130,18 +131,78 @@ static int bind_service(struct event_base *loop, unsigned port, evconnlistener_c
         evconnlistener_new(loop, accept, context, LEV_OPT_CLOSE_ON_EXEC, 256, fd);
 }
 
+struct engine_stream {
+    struct sl_stream stream;
+    struct event *events[SL_EVENTS];
+    unsigned enabled;
+    bool connected;
+};
+
+static void close_engine(struct engine_stream *client) {
+    for (unsigned i = 0; i < SL_EVENTS; ++i)
+        if (client->events[i]) event_free(client->events[i]);
+    close(client->stream.wire);
+    if (client->stream.local >= 0) close(client->stream.local);
+    free(client);
+}
+
+static void engine_update(int fd, short flags, void *context) {
+    (void)fd;
+    (void)flags;
+    struct engine_stream *client = context;
+    struct sl_stream *s = &client->stream;
+    if (!client->connected) {
+        ssize_t n = sl_receive(s);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        if (n <= 0 || s->wire_eof || s->got_fin) return close_engine(client);
+        if (!s->buffered) return;
+        struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_path = "/run/docker.sock"};
+        if (connect(s->local, (struct sockaddr *)&address, sizeof(address))) return close_engine(client);
+        client->connected = true;
+    }
+    unsigned next = sl_pump(s);
+    if (!next) return close_engine(client);
+    for (unsigned i = 0; i < SL_EVENTS; ++i) {
+        unsigned bit = 1 << i;
+        if (!((client->enabled ^ next) & bit)) continue;
+        if (next & bit) {
+            if (event_add(client->events[i], NULL)) return close_engine(client);
+        } else event_del(client->events[i]);
+    }
+    client->enabled = next;
+}
+
+static void accept_engine(struct evconnlistener *listener, int fd, struct sockaddr *addr, int size, void *ctx) {
+    (void)listener;
+    if (size != sizeof(struct sockaddr_vm) || ((struct sockaddr_vm *)addr)->svm_cid != VMADDR_CID_HOST) {
+        close(fd);
+        return;
+    }
+    struct engine_stream *client = calloc(1, sizeof(*client));
+    if (!client) { close(fd); return; }
+    client->stream.wire = fd;
+    client->stream.local = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (client->stream.local < 0) return close_engine(client);
+    for (unsigned i = 0; i < SL_EVENTS; ++i) {
+        int target = i < SL_LOCAL_READ ? fd : client->stream.local;
+        short mask = i % 2 ? EV_WRITE : EV_READ;
+        client->events[i] = event_new(ctx, target, mask | EV_PERSIST, engine_update, client);
+        if (!client->events[i]) return close_engine(client);
+    }
+    client->enabled = 1 << SL_WIRE_READ;
+    if (event_add(client->events[SL_WIRE_READ], NULL)) close_engine(client);
+}
+
 static int relay(void) {
-    struct sockaddr_un local = {.sun_family = AF_UNIX, .sun_path = "/run/docker.sock"};
-    struct target target = {.loop = event_base_new(), .size = sizeof(local)};
-    memcpy(&target.address, &local, sizeof(local));
+    struct event_base *loop = event_base_new();
     signal(SIGCHLD, SIG_IGN);
-    if (!target.loop || !bind_service(target.loop, 2376, control, "/sbin/shutdown") ||
-        !bind_service(target.loop, 2377, control, "/sbin/idle") ||
-        !bind_service(target.loop, 2375, accept_stream, &target)) {
+    if (!loop || !bind_service(loop, 2376, control, "/sbin/shutdown") ||
+        !bind_service(loop, 2377, control, "/sbin/idle") ||
+        !bind_service(loop, 2375, accept_engine, loop)) {
         perror("engine relay");
         return 1;
     }
-    return event_base_dispatch(target.loop);
+    return event_base_dispatch(loop);
 }
 
 static int gateway(void) {

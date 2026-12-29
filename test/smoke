@@ -20,9 +20,9 @@ first=$!
 "$cli" start
 wait "$first"
 "$cli" status
-python3 test/streams.py
 test "$(docker info --format '{{.Name}} {{.DefaultRuntime}}')" = 'supalight crun'
 docker pull --platform linux/arm64 alpine:3.23
+python3 test/streams.py
 python3 test/network.py
 python3 test/routes.py
 test "$(docker run --rm alpine:3.23 uname -m)" = aarch64
