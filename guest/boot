@@ -13,6 +13,7 @@ mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /dev/shm
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
+mount -t bpf -o mode=0700,nosuid,nodev,noexec bpffs /sys/fs/bpf
 hostname supalight
 ulimit -n 1048576
 echo 96 >/sys/block/vda/queue/read_ahead_kb
