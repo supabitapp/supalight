@@ -43,6 +43,7 @@ def isolated(index):
 def check_placement():
     run(IMAGE, "sh", "-ec", """
         test "$$" = 1
+        getent hosts host.docker.internal | grep -q '^192.0.2.254 '
         test ! -e /run/docker.sock
         test ! -e /dev/vdb
         test ! -e /sys/fs/cgroup/cgroup.procs

@@ -11,3 +11,18 @@ struct sl_request {
 };
 
 _Static_assert(sizeof(struct sl_request) == 8, "network request size");
+
+enum { SL_UDP_QUEUE = 1048576, SL_UDP_TIMEOUT = 90 };
+
+struct sl_datagram {
+    uint16_t port;
+    uint16_t length;
+};
+
+_Static_assert(sizeof(struct sl_datagram) == 4, "datagram header size");
+
+#ifdef __linux__
+#include <sys/socket.h>
+struct event_base;
+int sl_datagrams(struct event_base *loop, int lease, const struct sockaddr *target, socklen_t size);
+#endif

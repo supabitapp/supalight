@@ -2,7 +2,7 @@ namespace supalight
 
 priv extern service Platform {
     fn timeout(fd: i32) -> i32 = "sl_timeout"
-    fn run(home: [u8], cpu: u64, mib: u64, full: bool, idle: u32, api: i32, stop: i32, tasks: i32, images: [u8]) -> u8 = "sl_run"
+    fn run(home: [u8], cpu: u64, mib: u64, full: bool, idle: u32, api: i32, stop: i32, tasks: i32, images: [u8], host_ports: [u8]) -> u8 = "sl_run"
 }
 
 priv fn ping(home: str) -> bool needs { Platform, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
@@ -171,6 +171,16 @@ priv fn cache_images_valid(images: str) -> bool {
     true
 }
 
+priv fn valid_ports(ports: str) -> bool {
+    if ports == "all" || ports == "none" { return true }
+    if ports.is_empty() { return false }
+    for port in ports.split(",") {
+        let number = std.num.parse_u32(port) ?? 0
+        if number == 0 || number > 65535 || "$number" != port { return false }
+    }
+    true
+}
+
 priv fn stop(home: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     if !locked("$home/machine.lock")? {
         remove_socket("$home/docker.sock")?
@@ -252,13 +262,18 @@ priv fn cli(home: str, command: str) -> u8 needs { Platform, std.sys.Env, std.sy
         std.sys.Stdio.eprintln("SUPALIGHT_CACHE_IMAGES expects up to 12 comma-separated sha256 image IDs")
         return 2
     }
+    let host_ports = std.sys.Env.var("SUPALIGHT_HOST_PORTS") ?? "all"
+    if !valid_ports(host_ports) {
+        std.sys.Stdio.eprintln("SUPALIGHT_HOST_PORTS must be all, none, or comma-separated TCP ports")
+        return 2
+    }
     if command == "serve" { return serve(home)? }
     if command == "machine" {
         let api = std.num.parse_i32(std.sys.Env.arg(1) ?? "") ?? -1
         let stop_fd = std.num.parse_i32(std.sys.Env.arg(2) ?? "") ?? -1
         let task_fd = std.num.parse_i32(std.sys.Env.arg(3) ?? "") ?? -1
         if api < 3 || stop_fd < 3 || task_fd < 3 || api == stop_fd || api == task_fd || stop_fd == task_fd { return 1 }
-        return Platform.run(home, cpu, mib, sync == "full", idle, api, stop_fd, task_fd, images)
+        return Platform.run(home, cpu, mib, sync == "full", idle, api, stop_fd, task_fd, images, host_ports)
     }
     let ready = std.sys.Fs.with_lock("$home/control.lock", .Exclusive, || {
         if locked("$home/machine.lock")? { ping(home) ?? false } else { launch(home)? }
@@ -312,4 +327,16 @@ test "automatic cache access requires complete immutable image IDs" {
     assert !cache_images_valid("$id,")
     assert !cache_images_valid("$id extra")
     assert !cache_images_valid("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg")
+}
+
+test "the host callback policy accepts only explicit ports or a named policy" {
+    assert valid_ports("all")
+    assert valid_ports("none")
+    assert valid_ports("1,9000,65535")
+    assert !valid_ports("")
+    assert !valid_ports("0")
+    assert !valid_ports("80,")
+    assert !valid_ports("01")
+    assert !valid_ports("80,65536")
+    assert !valid_ports("none,8080")
 }

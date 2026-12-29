@@ -42,11 +42,16 @@ static int bindLoopback(int family, int type, uint16_t port) {
 }
 
 static void publish(struct sl_request request, VZVirtioSocketConnection *lease, VZVirtioSocketDevice *device) {
-    int family = request.operation == SL_TCP4 ? AF_INET : AF_INET6;
-    int fd = bindLoopback(family, SOCK_STREAM, request.port);
+    BOOL udp = request.operation == SL_UDP4 || request.operation == SL_UDP6;
+    int family = request.operation == SL_TCP4 || request.operation == SL_UDP4 ? AF_INET : AF_INET6;
+    int fd = bindLoopback(family, udp ? SOCK_DGRAM : SOCK_STREAM, request.port);
     char reply = fd < 0;
     if (write(lease.fileDescriptor, &reply, 1) != 1 || fd < 0) {
         if (fd >= 0) close(fd);
+        return;
+    }
+    if (udp) {
+        sl_udp(fd, family, lease);
         return;
     }
     dispatch_source_t source = sl_listen(fd, ^(int client) {
@@ -62,29 +67,38 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
     });
 }
 
-static void receive(VZVirtioSocketConnection *guest, VZVirtioSocketDevice *device, NSMutableData *data) {
+static void receive(VZVirtioSocketConnection *guest, VZVirtioSocketDevice *device, NSIndexSet *allowed, NSMutableData *data) {
     size_t length = sizeof(struct sl_request);
     uint8_t bytes[sizeof(struct sl_request)];
     ssize_t n = read(guest.fileDescriptor, bytes, length - data.length);
     if (n > 0) [data appendBytes:bytes length:n];
     else if (!n || (errno != EAGAIN && errno != EINTR)) return;
     if (data.length != length) {
-        sl_ready(guest.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{ receive(guest, device, data); });
+        sl_ready(guest.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{ receive(guest, device, allowed, data); });
         return;
     }
     struct sl_request request;
     [data getBytes:&request length:length];
     if (request.version != 1 || !request.port) return;
-    if (request.operation == SL_CONNECT) {
+    if (request.operation == SL_CONNECT && [allowed containsIndex:ntohs(request.port)]) {
         connectLoopback(request.port, guest);
-    } else if ((request.operation == SL_TCP4 || request.operation == SL_TCP6) && ntohl(request.service) > 1024) {
+    } else if (request.operation == SL_UDP4 || request.operation == SL_UDP6 ||
+               ((request.operation == SL_TCP4 || request.operation == SL_TCP6) && ntohl(request.service) > 1024)) {
         publish(request, guest, device);
     }
 }
 
-@implementation SLNetwork
-- (instancetype)initWithDevice:(VZVirtioSocketDevice *)device {
+@implementation SLNetwork {
+    NSIndexSet *_allowed;
+}
+- (instancetype)initWithDevice:(VZVirtioSocketDevice *)device hostPorts:(NSString *)ports {
     if ((self = [super init])) {
+        NSMutableIndexSet *allowed = [NSMutableIndexSet indexSet];
+        if ([ports isEqualToString:@"all"]) [allowed addIndexesInRange:NSMakeRange(1, UINT16_MAX)];
+        else if (![ports isEqualToString:@"none"]) {
+            for (NSString *port in [ports componentsSeparatedByString:@","]) [allowed addIndex:port.integerValue];
+        }
+        _allowed = allowed;
         VZVirtioSocketListener *listener = [VZVirtioSocketListener new];
         listener.delegate = self;
         [device setSocketListener:listener forPort:SL_NETWORK];
@@ -97,7 +111,7 @@ static void receive(VZVirtioSocketConnection *guest, VZVirtioSocketDevice *devic
     dispatch_async(dispatch_get_main_queue(), ^{
         int fd = guest.fileDescriptor;
         if (fd < 0 || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)) return;
-        receive(guest, device, [NSMutableData data]);
+        receive(guest, device, self->_allowed, [NSMutableData data]);
     });
     return YES;
 }

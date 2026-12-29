@@ -210,7 +210,7 @@ static bool isUnixSocket(int fd) {
 }
 
 uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool full, uint32_t idle, int api, int stop, int tasks,
-               const uint8_t *imageIDs, size_t imageLength) {
+               const uint8_t *imageIDs, size_t imageLength, const uint8_t *ports, size_t portLength) {
     @autoreleasepool {
         NSString *home = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
         if (!home || !isUnixSocket(api) || !isUnixSocket(stop) || !isUnixSocket(tasks)) {
@@ -224,6 +224,7 @@ uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool
             fprintf(stderr, "VM configuration: %s\n", error.localizedDescription.UTF8String);
             return 1;
         }
+        NSString *policy = [[NSString alloc] initWithBytes:ports length:portLength encoding:NSUTF8StringEncoding];
         Machine *delegate = [Machine new];
         VZVirtualMachine *vm = [[VZVirtualMachine alloc] initWithConfiguration:config];
         vm.delegate = delegate;
@@ -236,7 +237,7 @@ uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool
                 return;
             }
             delegate.device = (VZVirtioSocketDevice *)vm.socketDevices.firstObject;
-            delegate.network = [[SLNetwork alloc] initWithDevice:delegate.device];
+            delegate.network = [[SLNetwork alloc] initWithDevice:delegate.device hostPorts:policy];
             [delegate waitForRelay:stop];
         }];
         CFRunLoopRun();

@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 cli=${SUPALIGHT_BIN:-.build/supalight}
 SUPALIGHT_HOME=$(mktemp -d /tmp/supalight.XXXXXX)
 export SUPALIGHT_HOME
-unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER SUPALIGHT_CACHE_IMAGES
+unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER SUPALIGHT_CACHE_IMAGES SUPALIGHT_HOST_PORTS
 DOCKER_HOST=$("$cli" socket)
 export DOCKER_HOST
 cleanup() {
@@ -53,6 +53,7 @@ if [ "${SUPALIGHT_TEST_AMD64:-0}" = 1 ]; then
     docker run --rm --platform linux/amd64 "$image" sh -ec '
         test ! -e /run/rosettad/rosetta.sock
         test "$(node -p process.arch)" = x64'
+    python3 test/datagrams.py "$image" linux/amd64
     for _ in 1 2; do
         docker run --rm --platform linux/amd64 --user node \
             --device=supalight.dev/rosetta=cached "$image" sh -ec '
@@ -80,5 +81,7 @@ if [ "${SUPALIGHT_TEST_AMD64:-0}" = 1 ]; then
     "$cli" start
     docker run --rm --platform linux/amd64 "$image" test ! -e /run/rosettad/rosetta.sock
 fi
+"$cli" stop
+python3 test/settings.py "$cli"
 "$cli" stop
 python3 test/idle.py "$cli"

@@ -6,7 +6,7 @@ Package {
     ffi: Ffi {
         symbols: ["sl_timeout", "sl_run"]
         macos: Link {
-            c_sources: ["host/machine.m", "host/transport.m", "host/ports.m"]
+            c_sources: ["host/machine.m", "host/transport.m", "host/ports.m", "host/datagram.m"]
             c_flags: ["-std=c17", "-fobjc-arc", "-Wall", "-Wextra"]
             frameworks: ["CoreFoundation", "Foundation", "Virtualization"]
         }

@@ -80,9 +80,20 @@ The read-only Alpine system runs stock `dockerd` with [embedded containerd](http
 
 A sparse 24 GiB ext4 disk holds `/var/lib`. New disks enable fast commits and support file verity. Existing disks keep their format. The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
-Docker publishes TCP ports on the Mac loopback interfaces. Both fixed and dynamically allocated ports work. Try `docker run --rm -p 127.0.0.1:8080:80 nginx:alpine` with the instance's Docker socket selected. Guest-specific addresses and UDP ports remain inside Linux.
+## Networking
 
-For callbacks to a service on Mac localhost, add `--add-host=host.docker.internal:host-gateway` and connect to `host.docker.internal` from the container. This maps to `192.0.2.254`. Containers on the default and named bridges can access Mac loopback TCP services via that address, even without the hostname. Run trusted containers only.
+Docker publishes TCP and UDP ports on Mac loopback. Both fixed and dynamically allocated ports work. Try `docker run --rm -p 127.0.0.1:8080:80 nginx:alpine` with the instance's Docker socket selected. A Mac port conflict fails container startup. An explicit guest interface address keeps the mapping inside Linux.
+
+UDP forwarding keeps up to 512 peers per mapping and expires idle peers after 90 seconds. Packets can drop under load. The Mac only sends replies to local clients that contacted the published port.
+
+Use `host.docker.internal` for a TCP callback to Mac localhost. The guest DNS server resolves it to `192.0.2.254` on default and named bridges and in bridged tasks. A container with custom DNS can use `--add-host=host.docker.internal:host-gateway`.
+
+**By default, containers can reach every TCP port on Mac loopback through this gateway.** Set `SUPALIGHT_HOST_PORTS=none` to disable it or list the services you want to expose. The Mac enforces the policy even if a container uses the IP directly. It applies to the callback gateway only. It does not filter ordinary outbound traffic.
+
+```sh
+.build/supalight stop
+SUPALIGHT_HOST_PORTS=3000,8080 .build/supalight start
+```
 
 Bind mount paths still refer to the guest. While the VM is awake, macOS can continue to charge it for memory freed inside Linux. Git build contexts and swap limits are unavailable in this guest. Use disposable development data for now.
 
@@ -94,6 +105,7 @@ Set these before starting a stopped VM. Use the same home for each command that 
 | --- | --- | --- |
 | `SUPALIGHT_HOME` | `~/.supalight` | Private absolute directory for the disk, sockets, locks, and `machine.log`. Supalight creates it with mode 0700. |
 | `SUPALIGHT_CACHE_IMAGES` | Empty | Up to 12 comma-separated `sha256:` image IDs for automatic Rosetta cache access with crun. |
+| `SUPALIGHT_HOST_PORTS` | `all` | Mac loopback TCP ports allowed through the gateway. Use `none` or a comma-separated list to restrict callbacks. |
 | `SUPALIGHT_CPUS` | `4` | Virtual CPU count |
 | `SUPALIGHT_MEMORY_MIB` | `4096` | Guest memory limit in MiB |
 | `SUPALIGHT_IDLE_SECONDS` | `60` | Seconds to wait before checking for idle. Use `0` to keep the VM running. |
@@ -107,6 +119,6 @@ Keep `.build/guest` beside the signed executable. If startup fails, check `machi
 
 ## Verify
 
-`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, both OCI runtimes, a local image build, disk persistence, sleep and concurrent wake. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
+`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, task isolation, both OCI runtimes, a local image build, disk persistence, sleep and concurrent wake. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
 
 See the [benchmark instructions and measurements](bench/README.md) for the timed workloads.

@@ -181,7 +181,8 @@ static int publish(char **args) {
     const char *port = option(args, "-container-port");
     struct sockaddr_storage bound;
     socklen_t len = sizeof(bound);
-    if (!protocol || strcmp(protocol, "tcp") || !ip || !port ||
+    int udp = protocol && !strcmp(protocol, "udp");
+    if (!protocol || (!udp && strcmp(protocol, "tcp")) || !ip || !port ||
         getsockname(4, (struct sockaddr *)&bound, &len)) {
         execv("/usr/bin/docker-proxy", args);
         return proxy_error("exec docker-proxy");
@@ -191,13 +192,13 @@ static int publish(char **args) {
         struct sockaddr_in *v4 = (void *)&bound;
         if (v4->sin_addr.s_addr != INADDR_ANY && v4->sin_addr.s_addr != htonl(INADDR_LOOPBACK))
             return execv("/usr/bin/docker-proxy", args);
-        request.operation = SL_TCP4;
+        request.operation = udp ? SL_UDP4 : SL_TCP4;
         request.port = v4->sin_port;
     } else {
         struct sockaddr_in6 *v6 = (void *)&bound;
         if (!IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr) && !IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr))
             return execv("/usr/bin/docker-proxy", args);
-        request.operation = SL_TCP6;
+        request.operation = udp ? SL_UDP6 : SL_TCP6;
         request.port = v6->sin6_port;
     }
     struct target target = {.loop = event_base_new()};
@@ -212,14 +213,16 @@ static int publish(char **args) {
         ((struct sockaddr_in6 *)&target.address)->sin6_port = htons(p);
         target.size = sizeof(struct sockaddr_in6);
     }
-    int vm = socket(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    struct sockaddr_vm local = {.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_ANY, .svm_port = VMADDR_PORT_ANY};
-    len = sizeof(local);
-    if (vm < 0 || bind(vm, (struct sockaddr *)&local, len) || getsockname(vm, (struct sockaddr *)&local, &len) ||
-        !evconnlistener_new(target.loop, accept_stream, &target, 0, 256, vm) ||
-        evutil_make_socket_nonblocking(4) || !evconnlistener_new(target.loop, accept_stream, &target, 0, 256, 4))
-        return proxy_error("listen for published port");
-    request.service = htonl(local.svm_port);
+    if (!udp) {
+        int vm = socket(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        struct sockaddr_vm local = {.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_ANY, .svm_port = VMADDR_PORT_ANY};
+        len = sizeof(local);
+        if (vm < 0 || bind(vm, (struct sockaddr *)&local, len) || getsockname(vm, (struct sockaddr *)&local, &len) ||
+            !evconnlistener_new(target.loop, accept_stream, &target, 0, 256, vm) ||
+            evutil_make_socket_nonblocking(4) || !evconnlistener_new(target.loop, accept_stream, &target, 0, 256, 4))
+            return proxy_error("listen for published port");
+        request.service = htonl(local.svm_port);
+    }
     int lease = socket(AF_VSOCK, SOCK_STREAM, 0);
     struct timeval timeout = {.tv_sec = 5};
     char reply;
@@ -231,6 +234,8 @@ static int publish(char **args) {
         errno = EADDRINUSE;
         return proxy_error("bind Mac loopback");
     }
+    if (udp && sl_datagrams(target.loop, lease, (struct sockaddr *)&target.address, target.size))
+        return proxy_error("listen for datagrams");
     signal(SIGINT, stop);
     signal(SIGTERM, stop);
     if (write(3, "0\n", 2) != 2) return 1;

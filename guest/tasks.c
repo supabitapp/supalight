@@ -92,7 +92,7 @@ static int sandbox(char **request, const char *config) {
         "bwrap", "--die-with-parent", "--new-session", "--unshare-user", "--disable-userns",
         "--unshare-pid", "--as-pid-1", "--unshare-uts", "--hostname", "task", "--unshare-ipc",
         "--unshare-cgroup", "--cap-drop", "ALL", "--clearenv", "--overlay-src", root, "--tmp-overlay", "/",
-        "--proc", "/proc", "--dev", "/dev", "--ro-bind", "/run/resolv.conf", "/etc/resolv.conf",
+        "--proc", "/proc", "--dev", "/dev", "--ro-bind", "/run/tasks-resolv.conf", "/etc/resolv.conf",
         "--chdir", *directory ? directory : "/", "--seccomp", "3", NULL
     };
     int n = 0;
