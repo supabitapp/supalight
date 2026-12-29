@@ -11,15 +11,17 @@ ALPINE = "alpine:3.23"
 NODE = "node:22.23.3-bookworm-slim"
 CASES = {
     "arm64-true": ("arm64", ALPINE, ["/bin/true"]),
+    "arm64-node": ("arm64", NODE, ["node", "-e", 'process.exit(process.arch==="arm64"?0:2)']),
     "amd64-true": ("amd64", NODE, ["/bin/true"]),
     "amd64-node": ("amd64", NODE, ["node", "-e", 'process.exit(process.arch==="x64"?0:2)']),
 }
 
 
 class Engine(http.client.HTTPConnection):
-    def __init__(self, endpoint):
+    def __init__(self, endpoint, cache=False):
         super().__init__("localhost", timeout=30)
         self.label, self.path = endpoint.split("=unix://", 1)
+        self.cache = cache
 
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -36,8 +38,11 @@ class Engine(http.client.HTTPConnection):
         return json.loads(payload) if payload else None
 
     def create(self, arch, image, command, network):
+        config = {"NetworkMode": network}
+        if self.cache and arch == "amd64":
+            config["DeviceRequests"] = [{"Driver": "cdi", "DeviceIDs": ["supalight.dev/rosetta=cached"]}]
         return self.api("POST", "create?platform=linux%2F" + arch, {
-            "Image": image, "Cmd": command, "HostConfig": {"NetworkMode": network},
+            "Image": image, "Cmd": command, "HostConfig": config,
         })["Id"]
 
     def remove(self, container):
@@ -69,17 +74,40 @@ class Engine(http.client.HTTPConnection):
         return [round(ns / 1e6, 3) for ns in (t1-t0, t2-t1, t3-t2, t4-t3, t4-t0)]
 
 
+def order(engines, trial):
+    count = len(engines)
+    indices = [0]
+    for i in range(1, count):
+        indices.append((i + 1) // 2 if i % 2 else -(i // 2))
+    if count % 2 and (trial // count) % 2:
+        indices.reverse()
+    return [engines[(i + trial) % count] for i in indices]
+
+
 def main():
     parser = argparse.ArgumentParser(description="Time complete container lifecycles with cached images.")
     parser.add_argument("engine", nargs="+", metavar="NAME=unix:///path/to/docker.sock")
     parser.add_argument("--rounds", type=int, default=20)
     parser.add_argument("--native-only", action="store_true")
+    parser.add_argument("--cache-for", action="append", default=[], metavar="NAME",
+                        help="request the Rosetta cache device on AMD64 runs for this engine")
+    parser.add_argument("--arm64-node", action="store_true",
+                        help="also measure the ARM64 build of the Node image")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("rounds must be positive")
-    engines = [Engine(endpoint) for endpoint in args.engine]
-    cases = ["arm64-true"] if args.native_only else list(CASES)
-    writer = csv.writer(sys.stdout)
+    engines = [Engine(endpoint, endpoint.split("=", 1)[0] in args.cache_for) for endpoint in args.engine]
+    labels = {engine.label for engine in engines}
+    if len(labels) != len(engines):
+        parser.error("engine names must be unique")
+    if set(args.cache_for) - labels:
+        parser.error("--cache-for requires an engine name from this run")
+    cases = ["arm64-true"]
+    if not args.native_only:
+        cases.extend(["amd64-true", "amd64-node"])
+    if args.arm64_node:
+        cases.append("arm64-node")
+    writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["engine", "workload", "network", "round", "create_ms", "start_ms",
                      "wait_ms", "remove_ms", "total_ms"])
     with contextlib.ExitStack() as stack:
@@ -88,10 +116,10 @@ def main():
             stack.callback(engine.close)
             shared[engine] = stack.enter_context(engine.sidecar())
         for trial in range(args.rounds + 1):
-            offset = trial % len(engines)
+            sequence = order(engines, trial)
             for case in cases:
                 for mode in ("bridge", "shared"):
-                    for engine in engines[offset:] + engines[:offset]:
+                    for engine in sequence:
                         target = shared[engine] if mode == "shared" else "bridge"
                         row = engine.cycle(case, target)
                         writer.writerow([engine.label, case, mode, trial, *row])

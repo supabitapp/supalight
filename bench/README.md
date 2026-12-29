@@ -1,6 +1,6 @@
 # Measuring Supalight
 
-The benchmark uses the Docker Engine HTTP API over Unix sockets. It does not change the active Docker context. Use Python 3.9 or later. Preload both images on each engine you want to measure.
+Use Python 3.9 or later. All workloads address explicit Unix sockets and use cached images. The scripts leave the active Docker context alone.
 
 ```sh
 .build/supalight start
@@ -10,52 +10,90 @@ docker --host "$host" pull --platform linux/amd64 node:22.23.3-bookworm-slim
 python3 bench/cycles.py "Supalight=$host" --rounds 20 > cycles.csv
 ```
 
-Pass more `NAME=unix:///absolute/path` arguments to rotate the first engine on every round. Use `--native-only` to skip the Node image and Rosetta. The script requires preloaded images, fails on an API error or nonzero container exit, and removes its own containers.
+## Container cycles
 
-A cycle covers create, start, wait, and remove. Each engine keeps an open HTTP connection when supported. The bridge case allocates a network namespace. The shared case joins the network namespace of a running Alpine sidecar. The AMD64 control and Node process use the same image. Node checks that its reported architecture is `x64`. Round 0 warms each case and is excluded from the summary. This is a small process and network test. It does not run an application suite.
+Each cycle uses Docker API v1.48 to create a container, start it, wait for a successful exit, then remove it. A failed API call or a nonzero exit fails the run. The timer includes all four requests and the process itself. It excludes downloads and Docker CLI startup. The client reuses its HTTP connection when possible.
 
-## Memory
+The native control runs Alpine `/bin/true`. The two AMD64 cases use the same Node image for `/bin/true` and a Node process that verifies `process.arch === "x64"`. Bridge mode creates a network namespace. Shared mode joins the namespace of a running Alpine sidecar. The sidecar is created before the timer and removed afterward.
 
-`bench/footprint.py` samples the macOS physical footprint of each supplied process group every 50 ms. Find the Supalight process with `pgrep -f 'supalight serve$'`. Apple runs the VM as a separate service. Identify the service that holds this instance's data disk open with the following command.
+Add more `NAME=unix:///absolute/path` arguments to interleave engines. The order balances positions and immediate predecessors over a block of rounds. For an even number of engines, use a multiple of the engine count. For an odd number, use a multiple of twice that count. Round zero is an extra warmup. Exclude it when taking medians or nearest-rank p95 values. Compute each percentile from the full cycle column. The medians of individual phases need not add up to the median total.
+
+Use `--native-only` to skip AMD64. On a multi-platform image store, add an ARM64 Node control or opt into the persistent Rosetta cache on one endpoint.
 
 ```sh
-lsof -n "${SUPALIGHT_HOME:-$HOME/.supalight}/data.raw"
+docker --host "$host" pull --platform linux/arm64 node:22.23.3-bookworm-slim
+python3 bench/cycles.py "Supalight=$host" --arm64-node > control.csv
+python3 bench/cycles.py "Supalight=$host" --cache-for Supalight > cached.csv
 ```
 
-Include both PIDs, separated by a comma. Start the sampler before running the workload. Replace the example PIDs with the two you identified.
+## Startup
+
+Use an existing test disk with the native image preloaded. Stop the instance before measuring it. Each trial starts the engine, checks for a successful Docker `/_ping`, waits for the start command to finish, then stops the engine. With `--first-container` it also completes a native bridge cycle before stopping. Both readiness and first-cycle times start at CLI launch. Repeat `--engine` with separate test instances to rotate the order. The script will start and stop each named instance repeatedly.
 
 ```sh
-python3 bench/footprint.py Supalight=123,456 --seconds 150 > footprint.csv
+.build/supalight stop
+python3 bench/boots.py --rounds 16 --first-container \\
+  --engine Supalight "$PWD/.build/supalight" "$host" > boots.csv
 ```
 
-The footprint is an OS accounting value for the selected processes. It includes guest memory still held by the VM. The CPU column is cumulative. A value in `missing_pids` means the sample covers fewer processes. Confirm whether the VM exited or restarted before interpreting that change.
+## Physical memory and CPU
 
-## First checkpoint
-
-Apple M5 Pro, 48 GiB, macOS 27.0. Supalight used four virtual CPUs, 4096 MiB, the sparse ext4 disk in `fsync` mode, Linux 6.18.71, and Docker Engine 29.5.2. The kernel, guest root, and images were already on disk. Four engines ran in rotation on the same Mac. The [timings for this VM](results/cycles.csv) include one warmup and 20 measured rounds per case. Times below are full cycles in milliseconds. The 95th percentile uses nearest rank.
-
-| Workload | Network | Median | p95 | Range |
-| --- | --- | ---: | ---: | ---: |
-| ARM64 `/bin/true` | bridge | 92.8 | 111.7 | 81.6–121.3 |
-| ARM64 `/bin/true` | shared | 58.2 | 69.4 | 50.9–78.0 |
-| AMD64 `/bin/true` | bridge | 117.5 | 128.0 | 105.6–143.2 |
-| AMD64 `/bin/true` | shared | 76.7 | 83.0 | 68.2–84.0 |
-| AMD64 Node | bridge | 259.4 | 271.8 | 247.3–274.8 |
-| AMD64 Node | shared | 225.0 | 239.9 | 209.7–241.5 |
-
-The shared-network Node case spent a median 172.5 ms in the wait request. The same image running `/bin/true` spent 30.6 ms there. Wait includes process execution and cleanup. A faster socket alone has little room to change that gap. Across 1,000 fresh Unix connections, the median request to `/_ping` took 0.36 ms.
-
-Across [seven measured restarts](results/boots.csv) after a warmup, the median from launching `supalight start` to a successful Docker `/_ping` was 753 ms (727–787 ms). A separate client checked readiness every 10 ms. Graceful shutdown took a median 3.18 seconds. The disk already existed.
-
-During the 71.3-second run, the [combined physical footprint](results/footprint.csv) of Supalight and the VM went from 544 MiB to a peak of 750 MiB. CPU time across those two processes was 20.6 seconds. Sixty-five seconds after the run the footprint was still 750 MiB.
-
-### Memory after exit
-
-To reproduce the separate allocation test, restart the VM, run one native container to warm the image, identify the new PIDs, start the sampler, and run the following. The command should print `268435456` before holding the allocation for five seconds.
+Restart the VM, run one native container and sample its three processes. The Blood listener and VM worker hold the instance lock. The Virtualization service holds the disk. Check the list on a running instance before timing.
 
 ```sh
-docker --host "$host" run --rm --pull=never --platform linux/arm64 --shm-size 384m \
+.build/supalight start
+docker --host "$host" run --rm --pull=never alpine:3.23 true
+home=${SUPALIGHT_HOME:-$HOME/.supalight}
+pids=$(lsof -t "$home/machine.lock" "$home/data.raw" | sort -nu | paste -sd, -)
+python3 bench/footprint.py "Supalight=$pids" --seconds 150 > footprint.csv
+```
+
+Start the workload from another shell while the sampler runs. It reads macOS `phys_footprint` for the supplied processes every 50 ms and sums their cumulative user and system CPU times. An exited process drops out of the footprint and keeps its last observed CPU count. `missing_pids` marks exits. A new VM has new PIDs, so start a new sample after waking it. Measurements exclude separate client processes and any system cache outside the selected processes.
+
+For the allocation test, use a fresh boot and a new sampler. This command should print `268435456` and hold the allocation for five seconds. Keep sampling for at least 65 seconds after exit.
+
+```sh
+docker --host "$host" run --rm --pull=never --platform linux/arm64 --shm-size 384m \\
   alpine:3.23 sh -ec 'dd if=/dev/urandom of=/dev/shm/data bs=1M count=256 2>/dev/null; wc -c </dev/shm/data; sleep 5'
 ```
 
-The host and VM occupied 548 MiB before the allocation, 807 MiB at peak, and 807 MiB 65 seconds after exit. The guest can reuse freed pages while macOS continues to charge them to the VM. This version has a virtio balloon device but no controller that sets its target size.
+## Measurements on Apple silicon
+
+Measured on an Apple M5 Pro with 18 cores and 48 GiB, macOS 27.0 (26A425). [Supalight dc80a4d](https://github.com/supabitapp/supalight/commit/dc80a4d5809254b0c972a4d767b0937de36af82a) used 4 virtual CPUs, 4 GiB, Linux 7.3.11, Docker Engine 29.10.2 with embedded containerd, crun 1.32 and a persistent ext4 disk with fast commits and `fsync`. The Mac stayed in normal use. Treat small differences as approximate.
+
+The allocation test and cold cache sequence ran just before the cache socket was made accessible to non-root containers. They used a native workload and a root process, respectively. All times here precede the [fix for slow shutdowns](https://github.com/supabitapp/supalight/commit/581f3bdb1946475978213b9b03e102619a1b0d59). Shutdown timings use an engine with no running containers.
+
+Four engines ran in rotation on the same Mac. The table shows Supalight's [20 measured rounds](results/cycles.csv) per case in milliseconds, with the [first checkpoint](https://github.com/supabitapp/supalight/blob/aa4161449df0969431394f05d99044bb8ed1cc9e/bench/README.md) for context. Both used the same image versions. The kernel, engine, runtime, disk format and ordering changed between checkpoints, so this comparison measures their combined effect.
+
+| Command | Network | First median | Current median | Current p95 |
+| --- | --- | ---: | ---: | ---: |
+| ARM64 `/bin/true` | bridge | 92.8 | 52.0 | 65.0 |
+| ARM64 `/bin/true` | shared | 58.2 | 37.6 | 43.8 |
+| AMD64 `/bin/true` | bridge | 117.5 | 79.3 | 87.9 |
+| AMD64 `/bin/true` | shared | 76.7 | 59.3 | 66.6 |
+| AMD64 Node | bridge | 259.4 | 221.4 | 243.3 |
+| AMD64 Node | shared | 225.0 | 209.7 | 226.1 |
+
+### Translation
+
+The [paired cache run](results/cache.csv) included the same VM twice, once with the device and once without it. Each configuration had its own sidecar. The [first cached Node cycle](results/cache-first.csv) took 2.49 s and added 61.2 MiB on the guest disk. The next took 145 ms, and the first cached cycle after restarting the VM took 161 ms. The cache is opt-in because a one-off command can be much slower to finish.
+
+| AMD64 Node | Without cache | With warm cache | Warm p95 |
+| --- | ---: | ---: | ---: |
+| Bridge | 219.5 ms | 159.6 ms | 175.7 ms |
+| Shared | 209.2 ms | 135.9 ms | 154.7 ms |
+
+In a [separate single-engine run](results/control.csv) with both platforms of the same Node release, the native shared-network cycle took 40.6 ms versus 194.1 ms for AMD64 without the cache. This measures the complete lifecycle, including the different binaries and translation.
+
+### Boot, shutdown and memory
+
+Over [16 measured restarts](results/boots.csv) the median time to a successful engine ping was 551 ms. The first native bridge cycle finished 623 ms after launch. Graceful stop took 88 ms. In a [separate wake test](results/wake.csv) with a one-second idle threshold, batches of 24 simultaneous ping requests finished in a median 490 ms over 12 measured wakes.
+
+The [physical footprint summary](results/footprint.csv) includes the socket listener, VM worker and Virtualization service. The 70.3-second mixed run used 15.9 CPU-seconds across those processes. The listener remained available after the VM exited. Times in the last two columns start at workload completion.
+
+| Workload | Before | Peak | 30 s later | 65 s later |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed cycles | 429 MiB | 611 MiB | 611 MiB | 2.2 MiB |
+| 256 MiB allocation | 426 MiB | 693 MiB | 694 MiB | 2.2 MiB |
+
+The peak covers only the active interval. Memory can rise slightly afterward. The allocation test ran concurrently on all four engines. It shows that the VM can hold freed pages until it sleeps. A VM kept awake by a service or an open API connection can retain those pages indefinitely.
