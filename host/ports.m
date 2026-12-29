@@ -59,7 +59,7 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
         if (route.index && route.expiry <= (unsigned long long)time(NULL))
             route = sl_destination(mac, ntohl(request.direct));
         sl_connect(client, route, ^{
-            [device connectToPort:ntohl(request.service) completionHandler:^(VZVirtioSocketConnection *guest, NSError *error) {
+            [device connectToPort:ntohl(request.service) completionHandler:^(VZVirtioSocketConnection *guest, NSError *__unused error) {
                 if (guest) sl_forward(client, guest, ^{});
                 else close(client);
             }];

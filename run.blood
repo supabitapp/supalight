@@ -9,18 +9,17 @@ priv fn receive(fd: std.os.Fd, mut buffer: std.bytes.Bytes, count: u64) needs { 
     }
 }
 
-priv fn resolve_image(home: str, image: str) -> str needs { Platform, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+priv fn resolve_image(home: str, image: str) -> str needs { std.os.Libc, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     if image.starts_with("sha256:") { return image.clone() }
     let fd = std.sys.Unix.connect("$home/docker.sock")?
     defer { std.sys.Net.close(move fd) ?? () }
-    if Platform.timeout(fd.borrow().raw_fd()) != 0 { fail std.sys.io(.Invalid, "Docker socket timeout") }
     let name = ""
     std.url.encode_component(mut name, image)
     std.sys.Net.send(fd, "GET /v1.48/images/$name/json HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
     let response = std.bytes.Bytes.new()
     let offset: u64 = 0
     while response.len() < 4194304 {
-        if std.sys.Net.recv_upto(fd, mut response, 65536)? == 0 { break }
+        if docker_read(fd, mut response, 65536)? == 0 { break }
         if offset == 0 {
             let end = std.bytes.find(response.view_of(), 0, response.len(), "\r\n\r\n")
             if end == response.len() { continue }
@@ -35,7 +34,7 @@ priv fn resolve_image(home: str, image: str) -> str needs { Platform, std.sys.Un
     ""
 }
 
-priv fn run_image(home: str) -> u8 needs { Platform, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+priv fn run_image(home: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     let args = std.os.args()
     let index: u64 = 1
     let network = "bridge"

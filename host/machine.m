@@ -1,13 +1,8 @@
 #import "transport.h"
-#include <fcntl.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-int sl_timeout(int fd) {
-    struct timeval timeout = {.tv_sec = 5};
-    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-}
 
 @interface Machine : NSObject <VZVirtualMachineDelegate>
 @property(nonatomic) BOOL failed;
@@ -49,7 +44,7 @@ int sl_timeout(int fd) {
         self.clients--;
         [self armTimer];
     };
-    [self.device connectToPort:port completionHandler:^(VZVirtioSocketConnection *socket, NSError *error) {
+    [self.device connectToPort:port completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
         if (socket) sl_forward(client, socket, finished);
         else {
             close(client);
@@ -86,7 +81,7 @@ int sl_timeout(int fd) {
 - (void)checkIdle {
     if (self.clients || !self.listener) return;
     uint64_t generation = self.generation;
-    [self.device connectToPort:2377 completionHandler:^(VZVirtioSocketConnection *socket, NSError *error) {
+    [self.device connectToPort:2377 completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
         if (!socket) {
             [self armTimer];
             return;
@@ -104,7 +99,7 @@ int sl_timeout(int fd) {
 
 - (void)waitForRelay:(int)stop {
     if (!self.device) return;
-    [self.device connectToPort:2375 completionHandler:^(VZVirtioSocketConnection *socket, NSError *error) {
+    [self.device connectToPort:2375 completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
         if (!self.device) return;
         if (!socket) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC),
@@ -215,20 +210,26 @@ static bool isUnixSocket(int fd) {
     return getsockname(fd, (struct sockaddr *)&address, &size) == 0 && address.sun_family == AF_UNIX;
 }
 
-uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool full, uint32_t idle, int api, int stop, int tasks,
-               const uint8_t *imageIDs, size_t imageLength, const uint8_t *ports, size_t portLength,
-               const uint8_t *folder, size_t folderLength, bool writable) {
+int main(int argc, const char *__unused argv[]) {
+    if (argc != 13) return 2;
+    signal(SIGPIPE, SIG_IGN);
     @autoreleasepool {
-        NSString *home = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
-        if (!home || !isUnixSocket(api) || !isUnixSocket(stop) || !isUnixSocket(tasks)) {
-            fprintf(stderr, "Expected the server's Docker and control sockets\n");
+        NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
+        NSString *home = args[1];
+        uint64_t cpu = args[2].longLongValue, mib = args[3].longLongValue;
+        BOOL full = [args[4] isEqualToString:@"full"];
+        uint32_t idle = (uint32_t)args[5].longLongValue;
+        NSString *images = args[6], *policy = args[7], *path = args[8];
+        BOOL writable = [args[9] isEqualToString:@"rw"];
+        int api = args[10].intValue, stop = args[11].intValue, tasks = args[12].intValue;
+        if (api < 3 || stop < 3 || tasks < 3 || api == stop || api == tasks || stop == tasks ||
+            !isUnixSocket(api) || !isUnixSocket(stop) || !isUnixSocket(tasks)) {
+            fprintf(stderr, "Expected the server's Docker, control and task sockets\n");
             return 1;
         }
         NSError *error = nil;
-        NSString *images = [[NSString alloc] initWithBytes:imageIDs length:imageLength encoding:NSUTF8StringEncoding];
         VZSharedDirectory *directory = nil;
-        if (folderLength) {
-            NSString *path = [[NSString alloc] initWithBytes:folder length:folderLength encoding:NSUTF8StringEncoding];
+        if (path.length) {
             NSURL *url = [NSURL fileURLWithPath:path isDirectory:YES].URLByResolvingSymlinksInPath;
             NSURL *state = [NSURL fileURLWithPath:home isDirectory:YES].URLByResolvingSymlinksInPath;
             NSURLRelationship relation;
@@ -244,7 +245,6 @@ uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool
             fprintf(stderr, "VM configuration: %s\n", error.localizedDescription.UTF8String);
             return 1;
         }
-        NSString *policy = [[NSString alloc] initWithBytes:ports length:portLength encoding:NSUTF8StringEncoding];
         Machine *delegate = [Machine new];
         VZVirtualMachine *vm = [[VZVirtualMachine alloc] initWithConfiguration:config];
         vm.delegate = delegate;

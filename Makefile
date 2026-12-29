@@ -1,10 +1,16 @@
 .PHONY: all host guest test smoke
 all: host guest
 
-host: .build/supalight
-.build/supalight: $(wildcard *.blood) $(wildcard host/*) guest/network.h
+host: .build/supalight .build/supalight-vm
+.build/supalight: $(wildcard *.blood)
 	mkdir -p .build
 	blood build -o $@.tmp
+	mv $@.tmp $@
+
+.build/supalight-vm: $(wildcard host/*) guest/network.h
+	mkdir -p .build
+	$(CC) -O2 -std=c17 -Wall -Wextra -fobjc-arc $(wildcard host/*.m) -o $@.tmp \
+		-framework CoreFoundation -framework Foundation -framework Virtualization
 	codesign --force --sign - --entitlements host/entitlements.plist $@.tmp
 	mv $@.tmp $@
 
@@ -15,7 +21,7 @@ guest: .build/guest/.ready
 	mv .build/export/Image .build/export/initrd .build/export/system.ext4 .build/guest/
 	touch $@
 
-test:
+test: host
 	blood test
 	blood check
 	blood lint

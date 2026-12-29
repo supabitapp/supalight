@@ -74,7 +74,7 @@ When idle, the guest stops Docker and unmounts the disk. A small Blood process h
 
 ## What runs where
 
-Blood manages the CLI, instance lock, data disk, sockets and VM process. The Objective-C adapter boots Linux through Apple's Virtualization framework and forwards socket traffic over virtio. Each instance retains its own MAC address and releases its DHCP lease on normal shutdown.
+Blood manages the CLI, instance lock, data disk and sockets. It starts a separate Objective-C worker that boots Linux through Apple's Virtualization framework. Only that worker loads the framework and has the virtualization entitlement. Keep `supalight`, `supalight-vm` and the `guest` directory together when moving a build. Each instance retains its own MAC address and releases its DHCP lease on normal shutdown.
 
 The read-only Alpine system runs stock `dockerd` with [embedded containerd](https://docs.docker.com/engine/daemon/embedded-containerd/) and integrated BuildKit. This experimental Docker feature runs containerd in the daemon process. It keeps the containerd image store and omits the Kubernetes CRI service. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc.
 

@@ -1,18 +1,25 @@
 namespace supalight
 
-priv extern service Platform {
-    fn timeout(fd: i32) -> i32 = "sl_timeout"
-    fn run(home: [u8], cpu: u64, mib: u64, full: bool, idle: u32, api: i32, stop: i32, tasks: i32, images: [u8], host_ports: [u8], share: [u8], writable: bool) -> u8 = "sl_run"
+priv fn docker_read(fd: std.os.Fd, mut buffer: std.bytes.Bytes, count: u64) -> u64 needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
+    let fds = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    loop {
+        match try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 5000) {
+            .Ok(0) => fail std.sys.io(.TimedOut, "Docker socket"),
+            .Ok(_) => break,
+            .Err(e) if e.code == std.os.EINTR => (),
+            .Err(e) => fail std.sys.io(.Other { code: e.code }, "Docker socket"),
+        }
+    }
+    std.sys.Net.recv_upto(fd, mut buffer, count)?
 }
 
-priv fn ping(home: str) -> bool needs { Platform, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+priv fn ping(home: str) -> bool needs { std.os.Libc, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     let fd = std.sys.Unix.connect("$home/docker.sock")?
     defer { std.sys.Net.close(move fd) ?? () }
-    if Platform.timeout(fd.borrow().raw_fd()) != 0 { return false }
     std.sys.Net.send(fd, "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
     let reply = std.bytes.Bytes.new()
     while reply.len() < 8192 {
-        if std.sys.Net.recv_upto(fd, mut reply, 8192 - reply.len())? == 0 { break }
+        if docker_read(fd, mut reply, 8192 - reply.len())? == 0 { break }
         let text = reply.to_str() ?? ""
         if text.ends_with("\r\n\r\nOK") { return text.starts_with("HTTP/1.1 200 ") }
     }
@@ -71,7 +78,7 @@ priv fn inherit(fd: std.os.BorrowedFd) -> i32 needs { std.os.Libc } fails { std.
     raw
 }
 
-priv fn serve(home: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+priv fn serve(home: str, move worker: std.sys.Command) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let lock = std.sys.Fs.open("$home/machine.lock", .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
@@ -95,8 +102,9 @@ priv fn serve(home: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, st
     let api_fd = inherit(api.borrow())?
     let stop_fd = inherit(stop.borrow())?
     let task_fd = inherit(tasks.borrow())?
-    let worker = std.sys.command(std.sys.Process.self_path()?)
-    worker.args = ["machine", "$api_fd", "$stop_fd", "$task_fd"]
+    worker.args.push("$api_fd")
+    worker.args.push("$stop_fd")
+    worker.args.push("$task_fd")
     worker.stdout = .Inherit
     worker.stderr = .Inherit
     loop {
@@ -112,7 +120,7 @@ priv fn serve(home: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, st
     }
 }
 
-priv fn launch(home: str) -> bool needs { Platform, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn launch(home: str) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
     command.args = ["serve"]
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
@@ -198,7 +206,7 @@ priv fn stop(home: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, s
     false
 }
 
-priv fn cli(home: str, command: str) -> u8 needs { Platform, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
     let host = "unix://$home/docker.sock"
     if !home.starts_with("/") || home.len() > 90 {
         std.sys.Stdio.eprintln("SUPALIGHT_HOME must be an absolute path of at most 90 bytes")
@@ -221,7 +229,7 @@ priv fn cli(home: str, command: str) -> u8 needs { Platform, std.sys.Env, std.sy
         std.sys.Stdio.write_out("Stopped or starting\n")?
         return 1
     }
-    if command != "serve" && command != "machine" && command != "start" && command != "stop" {
+    if command != "serve" && command != "start" && command != "stop" {
         std.sys.Stdio.write_out("Usage: supalight start | status | socket | stop | run [--network=MODE] IMAGE COMMAND [ARG...]\n")?
         return if command == "help" { 0 } else { 2 }
     }
@@ -277,13 +285,15 @@ priv fn cli(home: str, command: str) -> u8 needs { Platform, std.sys.Env, std.sy
         std.sys.Stdio.eprintln("SUPALIGHT_SHARE must be an absolute path to a directory")
         return 2
     }
-    if command == "serve" { return serve(home)? }
-    if command == "machine" {
-        let api = std.num.parse_i32(std.sys.Env.arg(1) ?? "") ?? -1
-        let stop_fd = std.num.parse_i32(std.sys.Env.arg(2) ?? "") ?? -1
-        let task_fd = std.num.parse_i32(std.sys.Env.arg(3) ?? "") ?? -1
-        if api < 3 || stop_fd < 3 || task_fd < 3 || api == stop_fd || api == task_fd || stop_fd == task_fd { return 1 }
-        return Platform.run(home, cpu, mib, sync == "full", idle, api, stop_fd, task_fd, images, host_ports, share, mode == "rw")
+    if command == "serve" {
+        let path = std.sys.Process.self_path()?
+        let .Ok(directory) = try std.path.parent(path) else { fail std.sys.io(.Invalid, path) }
+        let worker = std.sys.command(std.path.join(directory, "supalight-vm"))
+        worker.args = [
+            home.clone(), "$cpu", "$mib", sync.clone(), "$idle",
+            images.clone(), host_ports.clone(), share.clone(), mode.clone(),
+        ]
+        return serve(home, move worker)?
     }
     let ready = std.sys.Fs.with_lock("$home/control.lock", .Exclusive, || {
         if locked("$home/machine.lock")? { ping(home) ?? false } else { launch(home)? }
@@ -297,7 +307,7 @@ priv fn cli(home: str, command: str) -> u8 needs { Platform, std.sys.Env, std.sy
 }
 
 pub fn main() -> u8 fails { NotFound } {
-    provide { std.sys.Host, std.os.Libc, Platform } {
+    provide { std.sys.Host, std.os.Libc } {
         std.sys.Process.ignore_sigpipe()
         let home = std.sys.Env.var_non_empty("SUPALIGHT_HOME") ?? std.path.join(std.os.env("HOME")?, ".supalight")
         cli(home, std.sys.Env.arg(0) ?? "help") catch {
