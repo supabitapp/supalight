@@ -61,7 +61,7 @@ docker --host "$host" run --rm --pull=never --platform linux/arm64 --shm-size 38
 
 Measured on an Apple M5 Pro with 18 cores and 48 GiB, macOS 27.0 (26A425). [Supalight dc80a4d](https://github.com/supabitapp/supalight/commit/dc80a4d5809254b0c972a4d767b0937de36af82a) used 4 virtual CPUs, 4 GiB, Linux 7.3.11, Docker Engine 29.10.2 with embedded containerd, crun 1.32 and a persistent ext4 disk with fast commits and `fsync`. The Mac stayed in normal use. Treat small differences as approximate.
 
-The allocation test and cold cache sequence ran just before the cache socket was made accessible to non-root containers. They used a native workload and a root process, respectively. All times here precede the [fix for slow shutdowns](https://github.com/supabitapp/supalight/commit/581f3bdb1946475978213b9b03e102619a1b0d59). Shutdown timings use an engine with no running containers.
+The allocation test and cold cache sequence ran just before the cache socket was made accessible to non-root containers. They used a native workload and a root process, respectively. Except for the repeat startup test, all times here precede the [fix for slow shutdowns](https://github.com/supabitapp/supalight/commit/581f3bdb1946475978213b9b03e102619a1b0d59). Shutdown timings use an engine with no running containers.
 
 Four engines ran in rotation on the same Mac. The table shows Supalight's [20 measured rounds](results/cycles.csv) per case in milliseconds, with the [first checkpoint](https://github.com/supabitapp/supalight/blob/aa4161449df0969431394f05d99044bb8ed1cc9e/bench/README.md) for context. Both used the same image versions. The kernel, engine, runtime, disk format and ordering changed between checkpoints, so this comparison measures their combined effect.
 
@@ -88,6 +88,8 @@ In a [separate single-engine run](results/control.csv) with both platforms of th
 ### Boot, shutdown and memory
 
 Over [16 measured restarts](results/boots.csv) the median time to a successful engine ping was 551 ms. The first native bridge cycle finished 623 ms after launch. Graceful stop took 88 ms. In a [separate wake test](results/wake.csv) with a one-second idle threshold, batches of 24 simultaneous ping requests finished in a median 490 ms over 12 measured wakes.
+
+A [repeat of the 16-start test](results/boots-after.csv) on the fixed guest under heavier host load took 626 ms to ping, 717 ms through the first container, and 147 ms to stop at the median. All trials shut down cleanly. Host activity varied across the two runs, so the difference between them does not isolate the effect of the fix.
 
 The [physical footprint summary](results/footprint.csv) includes the socket listener, VM worker and Virtualization service. The 70.3-second mixed run used 15.9 CPU-seconds across those processes. The listener remained available after the VM exited. Times in the last two columns start at workload completion.
 
