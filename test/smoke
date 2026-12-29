@@ -23,6 +23,7 @@ wait "$first"
 python3 test/streams.py
 test "$(docker info --format '{{.Name}} {{.DefaultRuntime}}')" = 'supalight crun'
 docker pull --platform linux/arm64 alpine:3.23
+python3 test/network.py
 test "$(docker run --rm alpine:3.23 uname -m)" = aarch64
 test "$(docker run --rm --pid=host alpine:3.23 cat /proc/1/comm)" = init
 test "$(docker run --rm --runtime=runc alpine:3.23 uname -m)" = aarch64

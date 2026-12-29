@@ -55,7 +55,14 @@ if grep -qw supalight.rosetta /proc/cmdline; then
     fi
 fi
 wait "$modules"
+ip addr add 192.0.2.254/32 dev lo
+for iface in docker+ br-+; do
+    iptables -t nat -A PREROUTING -i "$iface" -p tcp -d 192.0.2.254 -j DNAT --to-destination 192.0.2.254:2378
+done
+iptables -t nat -A OUTPUT -p tcp -d 192.0.2.254 -j DNAT --to-destination 192.0.2.254:2378
+/sbin/network &
 dockerd --host=unix:///run/docker.sock --group=root --log-level=warn \
+    --host-gateway-ip=192.0.2.254 --userland-proxy-path=/sbin/network \
     --feature embedded-containerd \
     --add-runtime crun=/usr/bin/crun --default-runtime crun &
 daemon=$!

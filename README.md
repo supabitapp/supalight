@@ -47,7 +47,11 @@ The read-only Alpine system runs stock `dockerd` with [embedded containerd](http
 
 A sparse 24 GiB ext4 disk holds `/var/lib`. New disks enable fast commits and support file verity. Existing disks keep their format. The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
-Mac directory sharing and port forwarding to Mac localhost are still pending. Bind mount paths and published ports refer to the guest. While the VM is awake, macOS can continue to charge it for memory freed inside Linux. Git build contexts and swap limits are unavailable in this guest. Use disposable development data for now.
+Docker publishes TCP ports on the Mac loopback interfaces. Both fixed and dynamically allocated ports work. Try `docker run --rm -p 127.0.0.1:8080:80 nginx:alpine` with the instance's Docker socket selected. Guest-specific addresses and UDP ports remain inside Linux.
+
+For callbacks to a service on Mac localhost, add `--add-host=host.docker.internal:host-gateway` and connect to `host.docker.internal` from the container. This maps to `192.0.2.254`. Containers on the default and named bridges can access Mac loopback TCP services via that address, even without the hostname. Run trusted containers only.
+
+Bind mount paths still refer to the guest. While the VM is awake, macOS can continue to charge it for memory freed inside Linux. Git build contexts and swap limits are unavailable in this guest. Use disposable development data for now.
 
 ## Settings
 
@@ -69,6 +73,6 @@ Keep `.build/guest` beside the signed executable. If startup fails, check `machi
 
 ## Verify
 
-`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, both OCI runtimes, a local image build, disk persistence, sleep and concurrent wake. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
+`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, both OCI runtimes, a local image build, disk persistence, sleep and concurrent wake. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
 
 See the [benchmark instructions and measurements](bench/README.md) for the timed workloads.

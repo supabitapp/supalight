@@ -1,0 +1,104 @@
+#import "transport.h"
+#include "../guest/network.h"
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+static void connectLoopback(uint16_t port, VZVirtioSocketConnection *guest) {
+    struct sockaddr_in address = {
+        .sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)
+    };
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    if (client < 0) return;
+    fcntl(client, F_SETFL, O_NONBLOCK);
+    if (!connect(client, (struct sockaddr *)&address, sizeof(address))) {
+        sl_forward(client, guest, ^{});
+    } else if (errno == EINPROGRESS) {
+        sl_ready(client, DISPATCH_SOURCE_TYPE_WRITE, ^{
+            int error;
+            socklen_t size = sizeof(error);
+            if (getsockopt(client, SOL_SOCKET, SO_ERROR, &error, &size) || error) close(client);
+            else sl_forward(client, guest, ^{});
+        });
+    } else {
+        close(client);
+    }
+}
+
+static int bindLoopback(int family, int type, uint16_t port) {
+    int fd = socket(family, type, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    if (type == SOCK_STREAM) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = port, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    int result = family == AF_INET ? bind(fd, (struct sockaddr *)&v4, sizeof(v4))
+                                   : bind(fd, (struct sockaddr *)&v6, sizeof(v6));
+    if (result || (type == SOCK_STREAM && listen(fd, 256))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void publish(struct sl_request request, VZVirtioSocketConnection *lease, VZVirtioSocketDevice *device) {
+    int family = request.operation == SL_TCP4 ? AF_INET : AF_INET6;
+    int fd = bindLoopback(family, SOCK_STREAM, request.port);
+    char reply = fd < 0;
+    if (write(lease.fileDescriptor, &reply, 1) != 1 || fd < 0) {
+        if (fd >= 0) close(fd);
+        return;
+    }
+    dispatch_source_t source = sl_listen(fd, ^(int client) {
+        [device connectToPort:ntohl(request.service) completionHandler:^(VZVirtioSocketConnection *guest, NSError *error) {
+            if (guest) sl_forward(client, guest, ^{});
+            else close(client);
+        }];
+    });
+    dispatch_source_set_cancel_handler(source, ^{ close(fd); });
+    sl_ready(lease.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{
+        dispatch_source_cancel(source);
+        [lease close];
+    });
+}
+
+static void receive(VZVirtioSocketConnection *guest, VZVirtioSocketDevice *device, NSMutableData *data) {
+    size_t length = sizeof(struct sl_request);
+    uint8_t bytes[sizeof(struct sl_request)];
+    ssize_t n = read(guest.fileDescriptor, bytes, length - data.length);
+    if (n > 0) [data appendBytes:bytes length:n];
+    else if (!n || (errno != EAGAIN && errno != EINTR)) return;
+    if (data.length != length) {
+        sl_ready(guest.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{ receive(guest, device, data); });
+        return;
+    }
+    struct sl_request request;
+    [data getBytes:&request length:length];
+    if (request.version != 1 || !request.port) return;
+    if (request.operation == SL_CONNECT) {
+        connectLoopback(request.port, guest);
+    } else if ((request.operation == SL_TCP4 || request.operation == SL_TCP6) && ntohl(request.service) > 1024) {
+        publish(request, guest, device);
+    }
+}
+
+@implementation SLNetwork
+- (instancetype)initWithDevice:(VZVirtioSocketDevice *)device {
+    if ((self = [super init])) {
+        VZVirtioSocketListener *listener = [VZVirtioSocketListener new];
+        listener.delegate = self;
+        [device setSocketListener:listener forPort:SL_NETWORK];
+    }
+    return self;
+}
+
+- (BOOL)listener:(VZVirtioSocketListener *)listener shouldAcceptNewConnection:(VZVirtioSocketConnection *)guest
+        fromSocketDevice:(VZVirtioSocketDevice *)device {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        int fd = guest.fileDescriptor;
+        if (fd < 0 || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)) return;
+        receive(guest, device, [NSMutableData data]);
+    });
+    return YES;
+}
+@end

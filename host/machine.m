@@ -1,4 +1,4 @@
-#import <Virtualization/Virtualization.h>
+#import "transport.h"
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -9,73 +9,6 @@ int sl_timeout(int fd) {
     return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 }
 
-static void whenReady(int fd, dispatch_source_type_t type, dispatch_block_t action) {
-    dispatch_source_t source = dispatch_source_create(type, fd, 0, dispatch_get_main_queue());
-    dispatch_source_set_event_handler(source, ^{ dispatch_source_cancel(source); });
-    dispatch_source_set_cancel_handler(source, action);
-    dispatch_resume(source);
-}
-
-static void pump(int input, int output, dispatch_group_t group, NSData *pending) {
-    char buffer[65536];
-    const char *bytes = pending.bytes;
-    ssize_t count = pending.length;
-    if (!pending) {
-        bytes = buffer;
-        do count = read(input, buffer, sizeof(buffer)); while (count < 0 && errno == EINTR);
-        if (count < 0 && errno == EAGAIN) {
-            whenReady(input, DISPATCH_SOURCE_TYPE_READ, ^{ pump(input, output, group, nil); });
-            return;
-        }
-    }
-    while (count > 0) {
-        ssize_t sent = write(output, bytes, count);
-        if (sent < 0 && errno == EINTR) continue;
-        if (sent < 0 && errno == EAGAIN) {
-            NSData *rest = [NSData dataWithBytes:bytes length:count];
-            whenReady(output, DISPATCH_SOURCE_TYPE_WRITE, ^{ pump(input, output, group, rest); });
-            return;
-        }
-        if (sent <= 0) { count = -1; break; }
-        bytes += sent;
-        count -= sent;
-        if (!count) {
-            whenReady(input, DISPATCH_SOURCE_TYPE_READ, ^{ pump(input, output, group, nil); });
-            return;
-        }
-    }
-    if (count < 0) shutdown(input, SHUT_RDWR);
-    shutdown(output, count < 0 ? SHUT_RDWR : SHUT_WR);
-    dispatch_group_leave(group);
-}
-
-static void forward(int client, VZVirtioSocketConnection *connection, dispatch_block_t finished) {
-    int guest = connection.fileDescriptor;
-    dispatch_group_t group = dispatch_group_create();
-    dispatch_group_enter(group);
-    dispatch_group_enter(group);
-    fcntl(client, F_SETFL, fcntl(client, F_GETFL) | O_NONBLOCK);
-    fcntl(guest, F_SETFL, fcntl(guest, F_GETFL) | O_NONBLOCK);
-    pump(client, guest, group, nil);
-    pump(guest, client, group, nil);
-    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-        [connection close];
-        close(client);
-        finished();
-    });
-}
-
-static dispatch_source_t listenOn(int listener, void (^receive)(int)) {
-    fcntl(listener, F_SETFL, fcntl(listener, F_GETFL) | O_NONBLOCK);
-    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, listener, 0, dispatch_get_main_queue());
-    dispatch_source_set_event_handler(source, ^{
-        int client = accept(listener, NULL, NULL);
-        if (client >= 0) receive(client);
-    });
-    dispatch_resume(source);
-    return source;
-}
-
 @interface Machine : NSObject <VZVirtualMachineDelegate>
 @property(nonatomic) BOOL failed;
 @property(nonatomic) BOOL sleeping;
@@ -83,6 +16,7 @@ static dispatch_source_t listenOn(int listener, void (^receive)(int)) {
 @property(nonatomic) uint64_t generation;
 @property(nonatomic) uint64_t idle;
 @property(nonatomic) int api;
+@property(nonatomic) SLNetwork *network;
 @property(nonatomic) VZVirtioSocketDevice *device;
 @property(nonatomic) dispatch_source_t listener;
 @property(nonatomic) dispatch_source_t control;
@@ -114,7 +48,7 @@ static dispatch_source_t listenOn(int listener, void (^receive)(int)) {
         [self armTimer];
     };
     [self.device connectToPort:2375 completionHandler:^(VZVirtioSocketConnection *socket, NSError *error) {
-        if (socket) forward(client, socket, finished);
+        if (socket) sl_forward(client, socket, finished);
         else {
             close(client);
             finished();
@@ -124,7 +58,7 @@ static dispatch_source_t listenOn(int listener, void (^receive)(int)) {
 
 - (void)listen {
     __weak Machine *weak = self;
-    self.listener = listenOn(self.api, ^(int client) { [weak accept:client]; });
+    self.listener = sl_listen(self.api, ^(int client) { [weak accept:client]; });
     [self armTimer];
 }
 
@@ -152,7 +86,7 @@ static dispatch_source_t listenOn(int listener, void (^receive)(int)) {
             [self armTimer];
             return;
         }
-        whenReady(socket.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{
+        sl_ready(socket.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{
             char reply;
             BOOL idle = read(socket.fileDescriptor, &reply, 1) == 1 && reply == '1';
             [socket close];
@@ -174,7 +108,7 @@ static dispatch_source_t listenOn(int listener, void (^receive)(int)) {
         }
         [socket close];
         __weak Machine *weak = self;
-        self.control = listenOn(stop, ^(int client) {
+        self.control = sl_listen(stop, ^(int client) {
             close(client);
             [weak shutdown:NO];
         });
@@ -292,6 +226,7 @@ uint8_t sl_run(const uint8_t *path, size_t len, uint64_t cpu, uint64_t mib, bool
                 return;
             }
             delegate.device = (VZVirtioSocketDevice *)vm.socketDevices.firstObject;
+            delegate.network = [[SLNetwork alloc] initWithDevice:delegate.device];
             [delegate waitForRelay:stop];
         }];
         CFRunLoopRun();

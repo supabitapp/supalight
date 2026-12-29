@@ -1,0 +1,200 @@
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <event2/buffer.h>
+#include <event2/bufferevent.h>
+#include <event2/listener.h>
+#include <event2/event.h>
+#include <linux/netfilter_ipv4.h>
+#include <linux/vm_sockets.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "network.h"
+
+static const struct sockaddr_vm host = {
+    .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = SL_NETWORK
+};
+
+struct endpoint {
+    struct bufferevent *io;
+    struct endpoint *peer;
+    int eof;
+};
+
+struct target {
+    struct event_base *loop;
+    struct sockaddr_storage address;
+    socklen_t size;
+};
+
+static void release(struct endpoint *side) {
+    bufferevent_free(side->io);
+    bufferevent_free(side->peer->io);
+    free(side < side->peer ? side : side->peer);
+}
+
+static void transfer(struct bufferevent *io, void *ctx) {
+    struct endpoint *side = ctx;
+    struct evbuffer *out = bufferevent_get_output(side->peer->io);
+    evbuffer_add_buffer(out, bufferevent_get_input(io));
+    if (evbuffer_get_length(out) >= 262144) bufferevent_disable(io, EV_READ);
+}
+
+static void drained(struct bufferevent *io, void *ctx) {
+    struct endpoint *side = ctx;
+    if (!side->peer->eof) {
+        bufferevent_enable(side->peer->io, EV_READ);
+    } else if (!evbuffer_get_length(bufferevent_get_output(io))) {
+        shutdown(bufferevent_getfd(io), SHUT_WR);
+        if (side->eof && !evbuffer_get_length(bufferevent_get_output(side->peer->io))) release(side);
+    }
+}
+
+static void status(struct bufferevent *io, short events, void *ctx) {
+    struct endpoint *side = ctx;
+    if (events & (BEV_EVENT_ERROR | BEV_EVENT_TIMEOUT)) {
+        release(side);
+    } else if (events & BEV_EVENT_EOF) {
+        transfer(io, side);
+        side->eof = 1;
+        bufferevent_disable(io, EV_READ);
+        drained(side->peer->io, side->peer);
+    }
+}
+
+static void accept_stream(struct evconnlistener *listener, int fd, struct sockaddr *address, int size, void *ctx) {
+    (void)listener;
+    (void)address;
+    (void)size;
+    struct target *target = ctx;
+    struct sl_request request = {.version = 1, .operation = SL_CONNECT};
+    if (target->address.ss_family == AF_VSOCK) {
+        struct sockaddr_in dst;
+        socklen_t len = sizeof(dst);
+        if (getsockopt(fd, SOL_IP, SO_ORIGINAL_DST, &dst, &len) ||
+            dst.sin_addr.s_addr != htonl(0xc00002fe)) {
+            close(fd);
+            return;
+        }
+        request.port = dst.sin_port;
+    }
+    struct endpoint *ends = calloc(2, sizeof(*ends));
+    if (!ends) { close(fd); return; }
+    for (int i = 0; i < 2; ++i) {
+        ends[i].peer = &ends[1-i];
+        ends[i].io = bufferevent_socket_new(target->loop, i ? -1 : fd, BEV_OPT_CLOSE_ON_FREE);
+        if (!ends[i].io) {
+            if (i) bufferevent_free(ends[0].io);
+            else close(fd);
+            free(ends);
+            return;
+        }
+        bufferevent_setcb(ends[i].io, transfer, drained, status, &ends[i]);
+        bufferevent_enable(ends[i].io, EV_READ | EV_WRITE);
+    }
+    if (bufferevent_socket_connect(ends[1].io, (struct sockaddr *)&target->address, target->size) ||
+        (request.port && bufferevent_write(ends[1].io, &request, sizeof(request)))) release(ends);
+}
+
+static int gateway(void) {
+    struct target target = {.loop = event_base_new(), .size = sizeof(host)};
+    memcpy(&target.address, &host, sizeof(host));
+    struct sockaddr_in local = {
+        .sin_family = AF_INET, .sin_addr.s_addr = htonl(0xc00002fe), .sin_port = htons(SL_NETWORK)
+    };
+    if (!target.loop || !evconnlistener_new_bind(target.loop, accept_stream, &target,
+            LEV_OPT_REUSEABLE, 256, (struct sockaddr *)&local, sizeof(local))) {
+        perror("host gateway");
+        return 1;
+    }
+    return event_base_dispatch(target.loop);
+}
+
+static int proxy_error(const char *message) {
+    dprintf(3, "1\n%s: %s\n", message, strerror(errno));
+    return 1;
+}
+
+static const char *option(char **args, const char *key) {
+    while (*args) {
+        if (!strcmp(*args, key)) return args[1];
+        ++args;
+    }
+    return NULL;
+}
+
+static void stop(int sig) {
+    (void)sig;
+    _exit(0);
+}
+
+static int publish(char **args) {
+    const char *protocol = option(args, "-proto");
+    const char *ip = option(args, "-container-ip");
+    const char *port = option(args, "-container-port");
+    struct sockaddr_storage bound;
+    socklen_t len = sizeof(bound);
+    if (!protocol || strcmp(protocol, "tcp") || !ip || !port ||
+        getsockname(4, (struct sockaddr *)&bound, &len)) {
+        execv("/usr/bin/docker-proxy", args);
+        return proxy_error("exec docker-proxy");
+    }
+    struct sl_request request = {.version = 1};
+    if (bound.ss_family == AF_INET) {
+        struct sockaddr_in *v4 = (void *)&bound;
+        if (v4->sin_addr.s_addr != INADDR_ANY && v4->sin_addr.s_addr != htonl(INADDR_LOOPBACK))
+            return execv("/usr/bin/docker-proxy", args);
+        request.operation = SL_TCP4;
+        request.port = v4->sin_port;
+    } else {
+        struct sockaddr_in6 *v6 = (void *)&bound;
+        if (!IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr) && !IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr))
+            return execv("/usr/bin/docker-proxy", args);
+        request.operation = SL_TCP6;
+        request.port = v6->sin6_port;
+    }
+    struct target target = {.loop = event_base_new()};
+    int p = atoi(port);
+    if (!target.loop || p <= 0 || p > 65535 || evutil_parse_sockaddr_port(ip, (struct sockaddr *)&target.address,
+            &(int){sizeof(target.address)}) < 0)
+        return proxy_error("invalid container address");
+    if (target.address.ss_family == AF_INET) {
+        ((struct sockaddr_in *)&target.address)->sin_port = htons(p);
+        target.size = sizeof(struct sockaddr_in);
+    } else {
+        ((struct sockaddr_in6 *)&target.address)->sin6_port = htons(p);
+        target.size = sizeof(struct sockaddr_in6);
+    }
+    int vm = socket(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_vm local = {.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_ANY, .svm_port = VMADDR_PORT_ANY};
+    len = sizeof(local);
+    if (vm < 0 || bind(vm, (struct sockaddr *)&local, len) || getsockname(vm, (struct sockaddr *)&local, &len) ||
+        !evconnlistener_new(target.loop, accept_stream, &target, 0, 256, vm) ||
+        evutil_make_socket_nonblocking(4) || !evconnlistener_new(target.loop, accept_stream, &target, 0, 256, 4))
+        return proxy_error("listen for published port");
+    request.service = htonl(local.svm_port);
+    int lease = socket(AF_VSOCK, SOCK_STREAM, 0);
+    struct timeval timeout = {.tv_sec = 5};
+    char reply;
+    if (lease < 0 || setsockopt(lease, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
+        connect(lease, (const struct sockaddr *)&host, sizeof(host)) ||
+        write(lease, &request, sizeof(request)) != sizeof(request) || read(lease, &reply, 1) != 1)
+        return proxy_error("contact Mac port service");
+    if (reply != 0) {
+        errno = EADDRINUSE;
+        return proxy_error("bind Mac loopback");
+    }
+    signal(SIGINT, stop);
+    signal(SIGTERM, stop);
+    if (write(3, "0\n", 2) != 2) return 1;
+    close(3);
+    return event_base_dispatch(target.loop);
+}
+
+int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
+    return argc == 1 ? gateway() : publish(argv);
+}
