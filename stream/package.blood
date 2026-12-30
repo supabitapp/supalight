@@ -1,0 +1,6 @@
+Package {
+    name: "stream"
+    version: "0.1.0"
+    toolchain: "0.0.26"
+    ffi: Ffi { symbols: ["sl_*"] }
+}

@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+cli=${SUPALIGHT_BIN:-.build/supalight}
+SUPALIGHT_HOME=$(mktemp -d /tmp/supalight.XXXXXX)
+export SUPALIGHT_HOME
+unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER SUPALIGHT_CACHE_IMAGES SUPALIGHT_HOST_PORTS SUPALIGHT_SHARE SUPALIGHT_SHARE_MODE SUPALIGHT_SWAP_MIB
+DOCKER_HOST=$("$cli" socket)
+export DOCKER_HOST
+cleanup() {
+    if "$cli" stop; then
+        rm -rf "$SUPALIGHT_HOME"
+    else
+        echo "State left at $SUPALIGHT_HOME" >&2
+    fi
+}
+trap cleanup EXIT
+"$cli" start
+docker run --rm -i --privileged --pid=host alpine:3.23 sh -ec '
+    trap "rm -f /proc/1/root/run/stream-check" EXIT
+    cat >/proc/1/root/run/stream-check
+    chmod 755 /proc/1/root/run/stream-check
+    nsenter -t 1 -m -u -i -n /bin/sh -ec "
+        echo guest: \$(hostname) \$(uname -srm) alpine \$(cat /etc/alpine-release)
+        /run/stream-check"' <.build/stream/linux/check

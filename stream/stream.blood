@@ -1,0 +1,115 @@
+namespace sl
+
+priv const GRANT: u64 = 16384
+priv const WINDOW: u64 = 65536
+priv const OUTPUT: u64 = 16386
+priv const HEADER: u64 = 2
+priv const DATA: u16 = 0x8000
+priv const STOP: u16 = 0xfffe
+priv const ACK: u16 = 0xffff
+
+priv const SHUT_READ: u32 = 0
+
+@repr(C)
+pub struct Stream {
+    wire: i32
+    local: i32
+    sent_fin: bool
+    got_fin: bool
+    local_shutdown: bool
+    wire_shutdown: bool
+    wire_eof: bool
+    stop_pending: bool
+    got_stop: bool
+    outstanding: u64
+    consumed: u64
+    offset: u64
+    length: u64
+    head: u64
+    buffered: u64
+    header: u64
+    remaining: u64
+    frame: [u8; 2]
+    output: [u8; 16386]
+    input: [u8; 65536]
+}
+
+extern service Io {
+    fn read(fd: i32, mut data: [u8]) -> i64 = "sl_io_read"
+    fn write(fd: i32, data: [u8]) -> i64 = "sl_io_write"
+    fn shut(fd: i32, how: u32) = "sl_io_shut"
+}
+
+@derive(Copy, Eq)
+priv enum Frame { Data { length: u64 }, Stop, Ack }
+
+priv fn decode(header: u16) -> Option<Frame> {
+    if header == ACK { return .Some(Frame.Ack) }
+    if header == STOP { return .Some(Frame.Stop) }
+    if header < DATA { return .None }
+    let length = (header - DATA).to_u64()
+    if length > GRANT { return .None }
+    .Some(Frame.Data { length })
+}
+
+priv fn Stream.sound(s: Stream) -> bool {
+    s.head < WINDOW && s.buffered <= WINDOW && s.consumed <= WINDOW && s.remaining <= GRANT &&
+        s.buffered + s.consumed + s.remaining <= WINDOW && s.outstanding <= WINDOW &&
+        s.offset <= OUTPUT && s.length <= OUTPUT - s.offset && s.header < HEADER
+}
+
+priv fn Stream.admit(mut s: Stream, frame: Frame) -> bool {
+    match frame {
+        Frame.Ack => {
+            if s.outstanding < GRANT { return false }
+            s.outstanding = s.outstanding - GRANT
+        },
+        Frame.Stop => {
+            if s.got_stop || s.outstanding == 0 { return false }
+            s.got_stop = true
+        },
+        Frame.Data { length } => {
+            if s.got_fin || s.buffered + s.consumed + length > WINDOW { return false }
+            s.got_fin = length == 0
+            s.remaining = length
+        },
+    }
+    true
+}
+
+priv fn moved(count: i64, limit: u64) -> u64 {
+    assert count <= limit.to_i64()
+    count.to_u64()
+}
+
+priv fn Stream.receive(mut s: Stream) -> i64 needs { Io } {
+    if s.remaining > 0 {
+        let tail = (s.head + s.buffered) % WINDOW
+        let limit = std.num.min(WINDOW - tail, s.remaining)
+        let count = Io.read(s.wire, mut s.input[tail..tail + limit])
+        if count > 0 {
+            let size = moved(count, limit)
+            s.remaining = s.remaining - size
+            s.buffered = s.buffered + size
+        }
+        return count
+    }
+    let count = Io.read(s.wire, mut s.frame[s.header..HEADER])
+    if count == 0 && s.header == 0 {
+        s.wire_eof = true
+        return 1
+    }
+    if count <= 0 { return count }
+    s.header = s.header + moved(count, HEADER - s.header)
+    if s.header < HEADER { return count }
+    s.header = 0
+    let .Some(frame) = decode((s.frame[0].to_u16() << 8) | s.frame[1].to_u16()) else { return 0 }
+    if !s.admit(frame) { return 0 }
+    if frame is .Stop { Io.shut(s.local, SHUT_READ) }
+    count
+}
+
+@export("sl_receive") pub fn receive(mut s: Stream) -> i64 needs { Io } {
+    assert s.sound()
+    s.receive()
+}
