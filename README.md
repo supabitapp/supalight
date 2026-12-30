@@ -4,7 +4,7 @@ Run Docker Engine in a small Linux VM on Apple silicon. Supalight serves a priva
 
 ## Try it
 
-Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.26, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to assemble the guest. Once built, Supalight runs independently. The [benchmarks](bench/README.md) cover macOS 27.0 and 27.2.1.
+Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.26, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to compile the kernel and assemble the guest. Once built, Supalight runs independently. The [benchmarks](bench/README.md) cover macOS 27.0 and 27.2.1.
 
 ```sh
 make
@@ -59,27 +59,6 @@ docker --host "$(.build/supalight socket)" buildx build --builder default \
 ```
 
 BuildKit reads the Dockerfile from the `release` branch and checks out the submodule at the commit that branch records. The files from the final build stage appear in `./out`.
-
-## Try the compact kernel
-
-`make` and `make guest` use Alpine's stock kernel. `make compact` builds a smaller kernel from pinned upstream Linux source in a separate build directory. This example keeps the data disk separate. The smoke test creates its own temporary VM.
-
-```sh
-make compact
-(
-    export SUPALIGHT_HOME="$HOME/.supalight-compact"
-    .build/compact/supalight start
-    docker --host "$(.build/compact/supalight socket)" run --rm alpine:3.23 uname -r
-    .build/compact/supalight stop
-)
-SUPALIGHT_BIN="$PWD/.build/compact/supalight" ./test/smoke
-```
-
-The kernel release should end in `-supalight`. To reuse a disk, stop the instance before switching between `.build/supalight` and `.build/compact/supalight` with the same `SUPALIGHT_HOME`.
-
-The [compact configuration](guest/kernel.config) supports up to 64 CPUs and omits 32-bit ARM, KVM, BTF tracing metadata and some drivers. The build leaves kernel modules unsigned and the kernel accepts them. External modules need a matching build.
-
-Alpine updates do not update this kernel. For security fixes, update the Linux version and checksum in the [guest build](guest/Dockerfile), review the configuration and rerun the compact smoke test.
 
 ## Run a one-shot command
 
@@ -228,7 +207,7 @@ A first `stop --force` also starts a graceful shutdown. Only a later `.build/sup
 
 Blood manages the CLI, instance lock, data disk and sockets. It starts a separate Objective-C worker that boots Linux through Apple's Virtualization framework. Only that worker loads the framework and has the virtualization entitlement. Keep `supalight`, `supalight-vm` and the `guest` directory together when moving a build. Each instance retains its own MAC address and releases its DHCP lease on normal shutdown.
 
-The read-only Alpine system runs stock `dockerd` with [embedded containerd](https://docs.docker.com/engine/daemon/embedded-containerd/) and integrated BuildKit. This experimental Docker feature runs containerd in the daemon process. It keeps the containerd image store and omits the Kubernetes CRI service. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc.
+The guest boots Supalight's [own Linux kernel](#kernel-maintenance). The read-only Alpine system runs stock `dockerd` with [embedded containerd](https://docs.docker.com/engine/daemon/embedded-containerd/) and integrated BuildKit. This experimental Docker feature runs containerd in the daemon process. It keeps the containerd image store and omits the Kubernetes CRI service. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc.
 
 The guest [rebuilds the containerd task shim](guest/shim) with a [Go scheduler backport](https://go.dev/cl/873403) for a race that can stall container starts. The build also disables transparent huge pages for the shim’s Go heap with `disablethp=1`. Containers do not inherit this setting. Remove the backport when Alpine’s Go toolchain includes the [fix](https://go.dev/issue/83882). Before switching to Alpine’s packaged shim, verify it includes the fix and compare heap mappings and memory use with several containers running.
 
@@ -334,7 +313,7 @@ Paging can slow down a job and raise peak memory use. The benefit is a smaller f
 
 A smaller guest can reduce Supalight's footprint on the Mac. Some swap can stay in use after a job exits, and a large job can still run out of memory.
 
-On one Mac, we compared this setup with the default 4 GiB guest without swap. We ran three 1.5 GiB jobs per setup on each kernel, stock and compact. The smaller guest's median Mac footprint was about 1.3 GiB lower, measured 5 to 8 seconds after each job. Reading back and verifying the data took 0.40 to 0.47 seconds longer. The smaller guest's footprint rose by about 50 MiB from the first job to the third.
+On one Mac, we compared this setup with the default 4 GiB guest without swap. We ran three 1.5 GiB jobs per setup on this kernel and on Alpine's packaged kernel, which earlier builds booted. The smaller guest's median Mac footprint was about 1.3 GiB lower, measured 5 to 8 seconds after each job. Reading back and verifying the data took 0.40 to 0.47 seconds longer. The smaller guest's footprint rose by about 50 MiB from the first job to the third.
 
 Run this from the Supalight directory to check the guest totals. The new instance needs registry access to pull `alpine:3.23`.
 
@@ -381,6 +360,23 @@ The guest uses [expedited Linux RCU grace periods](https://docs.kernel.org/admin
 The default [fsync mode](https://developer.apple.com/documentation/virtualization/vzdiskimagesynchronizationmode/fsync) reduces write latency. A sudden power loss can lose data still in the drive cache. Choose [full synchronization](https://developer.apple.com/documentation/virtualization/vzdiskimagesynchronizationmode/full) for stronger durability.
 
 Keep `.build/guest` beside the signed executable. If startup fails, check `machine.log` under the selected home. Use `.build/supalight stop` for a graceful shutdown before moving the disk or replacing the guest.
+
+## Kernel maintenance
+
+Every build boots the same kernel. The [guest build](guest/Dockerfile) compiles it from upstream Linux source with [this configuration](guest/kernel.config), and `make smoke` checks that the release ends in `-supalight`.
+
+| Fact | Value |
+| --- | --- |
+| Source | `linux-7.3.11.tar.xz` from cdn.kernel.org |
+| Source SHA-256 | `8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e` |
+| Release | `7.3.11-supalight` |
+| CPU limit | 64, from `CONFIG_NR_CPUS=64` |
+| BTF | Missing. The kernel has no debug information, so `/sys/kernel/btf` does not exist. |
+| Module signing | The build signs nothing and the kernel has no signing key. It loads unsigned modules and marks itself tainted. |
+
+The kernel also omits 32-bit ARM programs and KVM. The block and ext4 drivers are built in, so the initrd carries no modules. External modules need a build that matches this release and its symbol versions.
+
+Alpine updates do not update this kernel. For a security fix, change the Linux version and checksum in the guest build, review the new configuration defaults and rerun `make smoke`. The build fails if the resolved configuration drops a line of the requested one, and it prints the resolved configuration's SHA-256.
 
 ## Verify
 

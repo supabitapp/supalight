@@ -132,7 +132,7 @@ done
 
 ## M5 Max results
 
-These tests ran on an 18-core M5 Max with 128 GiB and macOS 27.2.1 (26B131). The guest ran Linux 7.3.11, Docker Engine 29.10.2 with embedded containerd, and crun 1.32.
+These tests ran on an 18-core M5 Max with 128 GiB and macOS 27.2.1 (26B131). The guest ran Alpine's packaged Linux 7.3.11 kernel, Docker Engine 29.10.2 with embedded containerd, and crun 1.32. These results predate the [kernel Supalight builds from source](../README.md#kernel-maintenance) and have not been repeated on it.
 
 ### Managed ARM64 containers
 
@@ -226,7 +226,7 @@ The smaller resident limit saved about 597 MiB three seconds after exit. Jobs to
 
 ## M5 Pro results
 
-Measured on an Apple M5 Pro with 18 cores and 48 GiB, macOS 27.0 (26A425). [Supalight dc80a4d](https://github.com/supabitapp/supalight/commit/dc80a4d5809254b0c972a4d767b0937de36af82a) used 4 virtual CPUs, 4 GiB, Linux 7.3.11, Docker Engine 29.10.2 with embedded containerd, crun 1.32 and a persistent ext4 disk with fast commits and `fsync`. The Mac stayed in normal use. Treat small differences as approximate.
+Measured on an Apple M5 Pro with 18 cores and 48 GiB, macOS 27.0 (26A425). [Supalight dc80a4d](https://github.com/supabitapp/supalight/commit/dc80a4d5809254b0c972a4d767b0937de36af82a) used 4 virtual CPUs, 4 GiB, Alpine's packaged Linux 7.3.11 kernel, Docker Engine 29.10.2 with embedded containerd, crun 1.32 and a persistent ext4 disk with fast commits and `fsync`. The Mac stayed in normal use. Treat small differences as approximate. These results also predate the kernel Supalight builds from source.
 
 The allocation test and cold cache sequence ran just before the cache socket was made accessible to non-root containers. They used a native workload and a root process, respectively. Except for the repeat startup test, all times here precede the [fix for slow shutdowns](https://github.com/supabitapp/supalight/commit/581f3bdb1946475978213b9b03e102619a1b0d59). Shutdown timings use an engine with no running containers.
 
