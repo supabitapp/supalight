@@ -93,7 +93,7 @@ One-shot tasks use a private `run.sock` and never appear in `docker ps`. Use the
 
 ## Manage short-lived jobs
 
-Use `.build/supalight jobs` for detached Linux ARM64 containers that can disappear when the VM stops. The Docker CLI can create, start, inspect, list, wait for, stop, kill and remove jobs. The jobs socket has its own container list.
+Point the Docker CLI at the socket printed by `.build/supalight jobs` to run non-interactive Linux ARM64 containers. The Docker CLI can create, start, inspect, list, wait for, stop, kill and remove jobs. The jobs socket has its own container list.
 
 You can ping the jobs API and list jobs without starting Docker. A job starts Docker if it can't [reuse an image](#reuse-an-image-without-docker) prepared by a one-shot task or another job. The first request on the regular Docker socket also starts Docker. Use that socket to pull or build the image first.
 
@@ -101,6 +101,18 @@ You can ping the jobs API and list jobs without starting Docker. A job starts Do
 .build/supalight start
 docker --host "$(.build/supalight socket)" pull --platform linux/arm64 alpine:3.23
 jobs_host=$(.build/supalight jobs)
+docker --host "$jobs_host" run --rm --network=none alpine:3.23 \
+  sh -c 'echo out; echo err >&2; exit 37'
+echo "$?"
+```
+
+In the foreground, the CLI streams `out` to stdout and `err` to stderr. The last command prints `37`, the job's exit code. `--rm` removes the job, its files and its logs on exit.
+
+Use `docker run -a stdout` or `-a stderr` to select one stream. One client can [attach](guest/jobs/attach.go) at startup with `docker run` or `docker start -a`. Disconnecting alone leaves the job running. If the service can't write an output frame within 15 seconds, it closes the stream and reports an error.
+
+To run in the background and read the logs later, use `-d` and omit `--rm`.
+
+```sh
 id=$(docker --host "$jobs_host" run -d alpine:3.23 sh -c 'echo finished; exit 37')
 docker --host "$jobs_host" wait "$id"
 docker --host "$jobs_host" logs "$id"
@@ -111,9 +123,9 @@ Expect `37` from `wait` and `finished` from `logs`. Starting an exited job again
 
 The default network is a private bridge. Use `--network=none` to work offline or `--network=container:ID` to share a running job's network. A full Docker container ID works too, unless the container uses host networking.
 
-Remove jobs when finished. Even an exited job keeps the VM awake. Each job retains up to 1 MiB of recent combined output, and an instance can hold 256 jobs. Explicitly stopping Supalight discards all jobs, their files and their logs.
+After an interrupted start, check `docker ps -a` on the jobs socket for a job left in `created`. Remove unused jobs with `docker rm`. Even an exited job keeps the VM awake. An instance can hold 256 jobs. `docker logs` returns a snapshot of up to 1 MiB of recent combined output. Explicitly stopping Supalight discards all jobs, their files and their logs.
 
-Use `.build/supalight socket` for durable containers, Compose, builds, non-root images, volumes, ports, resource limits, custom environment variables, health checks, attached streams, TTYs and translated images. The jobs socket implements a subset of Docker API v1.48. It never routes a container operation to the full engine.
+Use `.build/supalight socket` for durable containers, Compose, builds, non-root images, volumes, ports, resource limits, custom environment variables, health checks, stdin (`-i`), TTYs (`-t`), attaching to running containers, `docker logs -f` and translated images. The jobs socket implements a subset of Docker API v1.48. It never routes a container operation to the full engine.
 
 ### Reuse an image without Docker
 
@@ -155,7 +167,7 @@ Existing disks keep their format. Disks with fast commits enabled remain at risk
 
 The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
-The first jobs connection starts a [Go service](guest/jobs) inside Linux. It accepts only host connections over vsock, looks up images through containerd and uses the [task launcher](guest/tasks.c) for isolation. While Docker is dormant it reads containerd's store read-only instead. The guest build installs the Go toolchain in a build stage. The Mac needs no Go installation.
+The [guest relay](guest/network.c) accepts jobs connections over vsock only from the host. It forwards requests to a private Unix socket. The first request starts a [Go service](guest/jobs) that looks up images through containerd and uses the [task launcher](guest/tasks.c) for isolation. While Docker is dormant it reads containerd's store read-only instead. The guest build installs the Go toolchain in a build stage. The Mac needs no Go installation.
 
 ## Networking
 
