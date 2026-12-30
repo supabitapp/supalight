@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -33,6 +34,14 @@ struct target {
     struct event_base *loop;
     struct sockaddr_storage address;
     socklen_t size;
+    int lease;
+};
+
+struct pending {
+    struct target *target;
+    struct endpoint *ends;
+    int64_t deadline;
+    int delay;
 };
 
 static void release(struct endpoint *side) {
@@ -74,6 +83,80 @@ static void status(struct bufferevent *io, short events, void *ctx) {
     }
 }
 
+static int64_t microseconds(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
+
+static int quiet(int fd) {
+    char byte;
+    return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && errno == EAGAIN;
+}
+
+static void connect_container(int fd, short events, void *ctx);
+
+static void check_client(int fd, short events, void *ctx) {
+    struct pending *pending = ctx;
+    uint8_t check = SL_TCP_CHECK;
+    if (fd < 0) {
+        int client = bufferevent_getfd(pending->ends[0].io);
+        int64_t left = pending->deadline - microseconds();
+        if (left > 0 && quiet(pending->target->lease) && quiet(client) && write(client, &check, 1) == 1 &&
+            !event_base_once(pending->target->loop, client, EV_READ, check_client, pending,
+                             &(struct timeval){.tv_usec = left})) return;
+    } else if ((events & EV_READ) && read(fd, &check, 1) == 1 && check == SL_TCP_CHECK) {
+        return connect_container(-1, 0, pending);
+    }
+    release(pending->ends);
+    free(pending);
+}
+
+static void connect_container(int fd, short events, void *ctx) {
+    struct pending *pending = ctx;
+    struct target *target = pending->target;
+    struct endpoint *ends = pending->ends;
+    int64_t left = pending->deadline - microseconds();
+    int error = 0;
+    socklen_t size = sizeof(error);
+    int client = bufferevent_getfd(ends[0].io);
+    if (left <= 0 || !quiet(target->lease) || !quiet(client)) goto fail;
+    if (fd < 0) {
+        fd = socket(target->address.ss_family, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (fd < 0) goto fail;
+        if (connect(fd, (struct sockaddr *)&target->address, target->size)) error = errno;
+        if (error == EINPROGRESS) {
+            if (!event_base_once(target->loop, fd, EV_WRITE, connect_container, pending,
+                                 &(struct timeval){.tv_usec = left})) return;
+            goto fail;
+        }
+    } else if ((events & EV_TIMEOUT) || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size)) {
+        goto fail;
+    }
+    if (!error) {
+        if (bufferevent_setfd(ends[1].io, fd)) goto fail;
+        fd = -1;
+        ends[1].connected = 1;
+        uint8_t ready = SL_TCP_READY;
+        if (bufferevent_enable(ends[0].io, EV_READ) || bufferevent_enable(ends[1].io, EV_READ) ||
+            write(client, &ready, 1) != 1) goto fail;
+        free(pending);
+        return;
+    }
+    if (error == ECONNREFUSED && pending->delay < left) {
+        struct timeval wait = {.tv_usec = pending->delay};
+        if (pending->delay < 32000) pending->delay *= 2;
+        if (!event_base_once(target->loop, -1, EV_TIMEOUT, check_client, pending, &wait)) {
+            close(fd);
+            return;
+        }
+    }
+fail:
+    if (fd >= 0) close(fd);
+    release(ends);
+    free(pending);
+}
+
 static void accept_stream(struct evconnlistener *listener, int fd, struct sockaddr *address, int size, void *ctx) {
     (void)listener;
     if (address->sa_family == AF_VSOCK &&
@@ -106,7 +189,13 @@ static void accept_stream(struct evconnlistener *listener, int fd, struct sockad
             return;
         }
         bufferevent_setcb(ends[i].io, transfer, drained, status, &ends[i]);
-        bufferevent_enable(ends[i].io, EV_READ | EV_WRITE);
+        if (address->sa_family != AF_VSOCK) bufferevent_enable(ends[i].io, EV_READ | EV_WRITE);
+    }
+    if (address->sa_family == AF_VSOCK) {
+        struct pending *pending = malloc(sizeof(*pending));
+        if (!pending) return release(ends);
+        *pending = (struct pending){target, ends, microseconds() + SL_TCP_WAIT_MS * 1000, 2000};
+        return check_client(-1, 0, pending);
     }
     if (bufferevent_socket_connect(ends[1].io, (struct sockaddr *)&target->address, target->size) ||
         (request.port && bufferevent_write(ends[1].io, &request, sizeof(request)))) release(ends);
@@ -251,7 +340,7 @@ static int publish(char **args) {
         execv("/usr/bin/docker-proxy", args);
         return proxy_error("exec docker-proxy");
     }
-    struct sl_request request = {.version = 2};
+    struct sl_request request = {.version = udp ? 2 : SL_TCP_VERSION};
     if (bound.ss_family == AF_INET) {
         struct sockaddr_in *v4 = (void *)&bound;
         if (v4->sin_addr.s_addr != INADDR_ANY && v4->sin_addr.s_addr != htonl(INADDR_LOOPBACK))
@@ -300,6 +389,7 @@ static int publish(char **args) {
         errno = EADDRINUSE;
         return proxy_error("bind Mac loopback");
     }
+    target.lease = lease;
     if (udp && sl_datagrams(target.loop, lease, (struct sockaddr *)&target.address, target.size))
         return proxy_error("listen for datagrams");
     signal(SIGINT, stop);

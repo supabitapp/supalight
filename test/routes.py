@@ -69,6 +69,23 @@ def echo(port):
                 raise RuntimeError("TCP stream corrupted or truncated")
 
 
+def half_close(container, host, expected):
+    def port(number):
+        return int(docker("port", container, str(number)).rsplit(":", 1)[1])
+
+    address = (host, port(8080))
+    with socket.create_connection((host, port(8081)), timeout=5) as gate:
+        with gate.makefile("rb") as signal:
+            if signal.readline() != b"armed\n":
+                raise RuntimeError("listener gate failed")
+        with socket.create_connection(address, timeout=5) as client:
+            client.shutdown(socket.SHUT_WR)
+            gate.sendall(b"start\n")
+            with client.makefile("rb") as reply:
+                if reply.read() != expected:
+                    raise RuntimeError(f"early half-close on {host} lost the one-shot response")
+
+
 def early_listener():
     container = docker("run", "-d", "--pull=never", "-p", "127.0.0.1::8080", "-p", "127.0.0.1::8081",
                        IMAGE, "sh", "-ec", """
@@ -76,22 +93,33 @@ def early_listener():
         nc -l -p 8080 -e sh -ec 'cat >/dev/null; echo ready'
     """)
     try:
-        def port(number):
-            return int(docker("port", container, str(number)).rsplit(":", 1)[1])
-
-        address = ("127.0.0.1", port(8080))
-        with socket.create_connection(("127.0.0.1", port(8081)), timeout=5) as gate:
-            with gate.makefile("rb") as signal:
-                if signal.readline() != b"armed\n":
-                    raise RuntimeError("listener gate failed")
-            with socket.create_connection(address, timeout=5) as client:
-                client.shutdown(socket.SHUT_WR)
-                gate.sendall(b"start\n")
-                with client.makefile("rb") as reply:
-                    if reply.read() != b"ready\n":
-                        raise RuntimeError("early half-close lost the one-shot response")
+        half_close(container, "127.0.0.1", b"ready\n")
     finally:
         docker("rm", "-f", container)
+
+
+def bridge_listener():
+    network = docker("network", "create", "--ipv6", "--ipv4=false", f"bridge-{os.getpid()}")
+    try:
+        token = os.urandom(16).hex()
+        container = docker("run", "-d", "--pull=never", "--network", network,
+                           "-p", "[::1]::8080", "-p", "[::1]::8081", "-e", f"TOKEN={token}",
+                           IMAGE, "sh", "-ec", """
+            nc -l -p 8081 -e sh -ec 'echo armed; read start'
+            sleep .02
+            nc -l -p 8080 -e sh -ec 'cat >/dev/null; echo "$TOKEN"'
+            nc -l -p 8080 -e true &
+            sleep .25
+            kill "$!"
+        """)
+        try:
+            half_close(container, "::1", f"{token}\n".encode())
+            if docker("wait", container) != "0":
+                raise RuntimeError("bridge connected to the reused listener")
+        finally:
+            docker("rm", "-f", container)
+    finally:
+        docker("network", "rm", network)
 
 
 def main():
@@ -100,6 +128,7 @@ def main():
         raise RuntimeError("run this test in an isolated Supalight instance")
     lease()
     early_listener()
+    bridge_listener()
     container = docker("run", "-d", "--pull=never", "-p", "127.0.0.1::8080", IMAGE,
                        "nc", "-ll", "-p", "8080", "-e", "/bin/cat")
     try:

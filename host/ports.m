@@ -41,6 +41,34 @@ static int bindLoopback(int family, int type, uint16_t port) {
     return fd;
 }
 
+static void waitForContainer(int client, VZVirtioSocketConnection *guest, VZVirtioSocketConnection *lease) {
+    int fd = guest.fileDescriptor;
+    dispatch_queue_t queue = dispatch_get_main_queue();
+    dispatch_source_t input = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, queue);
+    __block BOOL ready = NO;
+    dispatch_source_set_event_handler(input, ^{
+        uint8_t status;
+        ssize_t length = recv(fd, &status, 1, MSG_DONTWAIT);
+        if (length < 0 && (errno == EINTR || errno == EAGAIN)) return;
+        if (length == 1 && sl_pending(client, lease)) {
+            if (status == SL_TCP_CHECK && send(fd, &status, 1, MSG_DONTWAIT) == 1) return;
+            ready = status == SL_TCP_READY;
+        }
+        dispatch_source_cancel(input);
+    });
+    dispatch_source_set_cancel_handler(input, ^{
+        if (ready && sl_pending(client, lease)) sl_forward(client, guest, ^{});
+        else {
+            [guest close];
+            close(client);
+        }
+    });
+    dispatch_resume(input);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SL_TCP_WAIT_MS * NSEC_PER_MSEC), queue, ^{
+        dispatch_source_cancel(input);
+    });
+}
+
 static void publish(struct sl_request request, VZVirtioSocketConnection *lease, VZVirtioSocketDevice *device, VZMACAddress *mac) {
     BOOL udp = request.operation == SL_UDP4 || request.operation == SL_UDP6;
     int family = request.operation == SL_TCP4 || request.operation == SL_UDP4 ? AF_INET : AF_INET6;
@@ -58,7 +86,7 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
         sl_connect(client, mac, ntohl(request.direct), lease, ^{
             if (!sl_pending(client, lease)) { close(client); return; }
             [device connectToPort:ntohl(request.service) completionHandler:^(VZVirtioSocketConnection *guest, NSError *__unused error) {
-                if (guest && sl_pending(client, lease)) sl_forward(client, guest, ^{});
+                if (guest && sl_pending(client, lease)) waitForContainer(client, guest, lease);
                 else {
                     [guest close];
                     close(client);
@@ -85,11 +113,12 @@ static void receive(VZVirtioSocketConnection *guest, VZVirtioSocketDevice *devic
     }
     struct sl_request request;
     [data getBytes:&request length:length];
-    if (request.version != 2 || !request.port) return;
+    BOOL tcp = request.operation == SL_TCP4 || request.operation == SL_TCP6;
+    if (request.version != (tcp ? SL_TCP_VERSION : 2) || !request.port) return;
     if (request.operation == SL_CONNECT && [allowed containsIndex:ntohs(request.port)]) {
         connectLoopback(request.port, guest);
     } else if (request.operation == SL_UDP4 || request.operation == SL_UDP6 ||
-               ((request.operation == SL_TCP4 || request.operation == SL_TCP6) && ntohl(request.service) > 1024)) {
+               (tcp && ntohl(request.service) > 1024)) {
         publish(request, guest, device, mac);
     }
 }
