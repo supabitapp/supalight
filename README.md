@@ -113,6 +113,8 @@ Existing disks keep their format. Disks with fast commits enabled remain at risk
 
 The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
+For a read-only share, the Mac worker [watches the directory](host/share.m) and sends changed paths to the guest over vsock. A small [Linux module](guest/refresh.c) looks each path up again, drops its cached pages and notifies its watchers.
+
 The [task launcher](guest/tasks.c) accepts one-shot tasks over vsock only from the host and isolates each one. To prepare an image, it asks a [Go service](guest/images) on a Unix socket that never leaves the guest. The first request starts that service. It looks up images through containerd. While Docker is dormant it reads containerd's store read-only instead. The guest build installs the Go toolchain in a build stage. The Mac needs no Go installation.
 
 ## Networking
@@ -147,7 +149,11 @@ docker --host "$(.build/supalight socket)" run --rm \
 
 The share is read-only. Set `SUPALIGHT_SHARE_MODE=rw` at startup to let the VM change files on the Mac. Only share a directory you trust every Docker client to access. A share cannot contain the instance's private state. Restart without the setting to remove the share.
 
-The guest can reuse what it knows about a shared file for about a second. A container that just used a file may read stale or partial data, or fail to open it, right after an edit on the Mac. This includes saves that replace the file. Retry after a moment. Container file watchers can miss Mac edits, so prefer polling on a shared tree.
+On a read-only share, Supalight forwards Mac edits to file watchers in containers. A watcher of the file or its directory gets an `inotify` event, and its next read returns the new content. This covers saves in place, saves that replace the file and replaced directories. In the [share test](test/share.py), `node --watch` restarted once for each save.
+
+The Mac reports edits through its file event service, so a busy Mac can delay an event by seconds. Supalight scans the share again when the Mac drops edits or the connection to the guest restarts. Watchers can then get events for files that did not change. Moving the shared directory on the Mac stops the events until you restart Supalight, and `machine.log` says so.
+
+Supalight does not forward Mac edits on a read-write share, so prefer polling there. While no container watches the share, the guest can reuse what it knows about a shared file for about a second. A container that just used a file may then read stale or partial data, or fail to open it, right after an edit on the Mac. Retry after a moment.
 
 Every open of a shared file crosses to the Mac. Keep `node_modules` and build caches on a named volume to avoid those crossings.
 
@@ -304,7 +310,7 @@ Alpine updates do not update this kernel. For a security fix, change the Linux v
 
 ## Verify
 
-`make test` runs Blood tests, checks ownership and types, and runs the linter. `make guest` runs the Go tests of the [image service](guest/images) while it builds. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, task isolation, both OCI runtimes, a local image build, disk persistence, removals that survive an abrupt stop, sleep and concurrent wake. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
+`make test` runs Blood tests, checks ownership and types, and runs the linter. `make guest` runs the Go tests of the [image service](guest/images) while it builds. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, task isolation, both OCI runtimes, a local image build, disk persistence, removals that survive an abrupt stop, Mac edits reaching watchers on a share, sleep and concurrent wake. The share check pulls the Linux ARM64 `node:22.23.3-bookworm-slim` image. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
 
 `make test` also runs `make stream`. It builds the Blood stream transport in [stream](stream) as a static library, runs its frame fixtures, and replays generated event traces through it and through the C state machine in [guest/stream.h](guest/stream.h). Results, I/O calls and state bytes must match. `make stream-linux` builds the same package for `aarch64-linux-musl`, then links and runs the harness in an Alpine build stage. Its first run downloads a pinned LLVM archiver. `make stream-guest` runs that Linux harness inside a temporary VM.
 
