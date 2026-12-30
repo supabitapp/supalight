@@ -1,0 +1,16 @@
+set -eu -o pipefail
+
+cd "$(go env GOROOT)"
+if echo '40d15ce858cf058cff92606001a29ee1689db88c121a2f0c283163a0d64a7375  src/runtime/proc.go' | sha256sum -cs; then
+    sed '
+        s# // available to preempted threads$##
+        /stealRunnextWake/d
+        /Preempt Ms\/Ps in the scheduler/d
+        /^ [[:space:]]*preemptall()$/s/^ /+/
+    ' /go-81759.diff | git apply --recount --include=src/runtime/proc.go -
+fi
+if ! echo '6549887e59fc7de8aa6ea46df77a7e2c87d85ae8b440120b7387d6a1441738e3  src/runtime/proc.go' | sha256sum -c; then
+    echo 'Go scheduler changed. Review https://go.dev/issue/83882 and remove or refresh the backport.' >&2
+    exit 1
+fi
+sha256sum "$PWD/src/runtime/proc.go" > /go-runtime.sha256

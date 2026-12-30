@@ -42,17 +42,24 @@ RUN cc -O2 -std=c17 -Wall -Wextra -Werror -s /tasks.c /task-network.c -ljson-c -
 
 FROM base AS toolchain
 RUN apk add --no-cache go
+RUN apk add --no-cache git
+ENV GOTOOLCHAIN=local
+ADD --checksum=sha256:14b15ae7280262fa0ba696dd7e7f2173774c6be1cea6a9c5f29331ee60784468 https://github.com/golang/go/commit/e2f51fb91713434620ecb94eb11ab0552f3a70f0.diff /go-81759.diff
+COPY toolchain /patch-toolchain
+RUN sh /patch-toolchain
 
 FROM toolchain AS jobs
 COPY jobs/go.mod jobs/go.sum /src/
 RUN cd /src && go mod download
 COPY jobs/ /src/
-RUN --mount=type=cache,target=/root/.cache/go-build cd /src && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /jobs .
+RUN --mount=type=cache,target=/root/.cache/go-build sha256sum -c /go-runtime.sha256 && cd /src && \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /jobs . && sha256sum /jobs && \
+    install -d /out/usr/share/licenses/supalight-jobs && cd /out/usr/share/licenses/supalight-jobs && \
+    go version -m /jobs > modules && \
+    echo 'Go scheduler backport of https://go.dev/cl/873403 for https://go.dev/issue/83882.' > SOURCE
 
 FROM toolchain AS shim
-RUN apk add --no-cache git
 ADD --checksum=sha256:2b0627201f26aae996f7b38497be1b1468b15f686a1222be3fd9f6cf1e7fe4f0 https://github.com/containerd/containerd/archive/v2.4.4.tar.gz /containerd.tar.gz
-ADD --checksum=sha256:14b15ae7280262fa0ba696dd7e7f2173774c6be1cea6a9c5f29331ee60784468 https://github.com/golang/go/commit/e2f51fb91713434620ecb94eb11ab0552f3a70f0.diff /go-81759.diff
 ADD --checksum=sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad https://raw.githubusercontent.com/golang/go/go1.27.5/LICENSE /go-LICENSE
 COPY shim /build-shim
 RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/root/go/pkg/mod sh /build-shim
@@ -79,6 +86,7 @@ COPY --from=network /network /sbin/network
 COPY --from=tasks /task.bpf /etc/task.bpf
 COPY --from=tasks /tasks /sbin/tasks
 COPY --from=jobs /jobs /sbin/jobs
+COPY --from=jobs /out/ /
 COPY inittab rosetta.json /etc/
 COPY --chmod=755 boot shutdown lease idle cache-runtime task-image task-bridge /sbin/
 
