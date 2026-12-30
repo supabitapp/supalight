@@ -5,7 +5,8 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t tmpfs tmpfs /run
-mount -t tmpfs tmpfs /tmp
+mkdir /run/tmp
+export TMPDIR=/run/tmp
 mount -t tmpfs tmpfs /var/log
 mount -t tmpfs tmpfs /opt
 if [ ! -e /dev/stdin ] && [ ! -L /dev/stdin ]; then
@@ -24,7 +25,7 @@ ip link set lo up
 ip link set eth0 up
 udhcpc -i eth0 -s /sbin/lease -t 4 -T 1 -b -R -p /run/udhcpc.pid &
 lease=$!
-modprobe -a vmw_vsock_virtio_transport overlay bridge br_netfilter veth &
+modprobe -a vmw_vsock_virtio_transport overlay bridge br_netfilter veth virtiofs &
 modules=$!
 events=false
 marker=supalight-empty-v1
@@ -34,15 +35,20 @@ if printf %s "$marker" | cmp -s -n "${#marker}" /dev/vdb -; then
 fi
 mount -o noatime -t ext4 /dev/vdb /var/lib
 trap 'echo "Guest boot failed on line $LINENO" >&2; exec /sbin/shutdown' EXIT
+wait "$modules"
+for root in Users Volumes private; do
+    mount -t virtiofs -o nosuid,nodev "$root" "/$root"
+done
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
-        supalight.share=ro|supalight.share=rw)
-            modprobe virtiofs
-            mount -t virtiofs -o "${arg#*=},nosuid,nodev" workspace /mnt/share
-            [ "$arg" = supalight.share=rw ] || events=true
+        supalight.home=*)
+            home=$(printf "$(printf %s "${arg#*=}" | sed 's/../\\x&/g')")
+            if [ -d "$home" ]; then mount -t tmpfs -o ro,nosuid,nodev,noexec,size=4k,mode=0 tmpfs "$home"; fi
             ;;
     esac
 done
+mount --rbind /private/tmp /tmp
+mount --rbind /private/var/folders /var/folders
 if grep -qw supalight.rosetta /proc/cmdline; then
     modprobe -a virtiofs binfmt_misc
     mount -t virtiofs -o ro rosetta /rosetta
@@ -67,7 +73,6 @@ if grep -qw supalight.rosetta /proc/cmdline; then
         done
     fi
 fi
-wait "$modules"
 insmod /lib/flow.ko || echo "Using standard TCP segmentation" >&2
 iptables -w -P FORWARD DROP
 echo 1 >/proc/sys/net/ipv4/ip_forward

@@ -90,7 +90,6 @@ Existing disks keep their format. Disks with fast commits enabled remain at risk
 
 The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
-For a read-only share, the Mac worker [watches the directory](host/share.m) and sends changed paths to the guest over vsock. A small [Linux module](guest/refresh.c) looks each path up again, drops its cached pages and notifies its watchers. The module also lists the watched paths, which the guest sends back every second for the Mac to check.
 
 ## Networking
 
@@ -117,26 +116,25 @@ Use `host.docker.internal` for a TCP callback to Mac localhost. The guest DNS se
 SUPALIGHT_HOST_PORTS=3000,8080 .build/supalight start
 ```
 
-## Share a Mac directory
+## Bind mount Mac folders
 
-Bind mounts use guest paths. To share one Mac directory over virtiofs, select it before startup and use `/mnt/share` as the source in Docker. No Mac workspace is shared by default.
+Bind mounts take Mac paths. `/Users`, `/Volumes`, `/private`, `/tmp` and `/var/folders` are shared with the VM at the same paths, writable, on every start. There is nothing to configure.
 
 ```sh
-.build/supalight stop
-SUPALIGHT_SHARE="$PWD" .build/supalight start
-docker --host "$(.build/supalight socket)" run --rm \
-  --mount type=bind,source=/mnt/share,target=/work alpine:3.23 ls /work
+docker --host "$(.build/supalight socket)" run --rm -v "$PWD":/app -w /app alpine:3.23 ls
 ```
 
-The share is read-only. Set `SUPALIGHT_SHARE_MODE=rw` at startup to let the VM change files on the Mac. Only share a directory you trust every Docker client to access. A share cannot contain the instance's private state. Restart without the setting to remove the share.
+A Compose file with a relative bind works the same way. For a `-v` bind, Docker creates a missing source directory on the Mac. A source outside those five folders is a path inside the VM.
 
-On a read-only share, Supalight forwards Mac edits to file watchers in containers. A watcher of the file or its directory gets an `inotify` event, and its next read returns the new content. This covers saves in place, saves that replace the file and replaced directories. In the [share test](test/share.py), `node --watch` restarted once for each save.
+**Every Docker client on the socket can read and change every file your Mac account can under those folders.** Keep the socket private. macOS may ask before `supalight-vm` first reads a protected folder such as Documents or a removable disk.
 
-A save reaches a watcher within two seconds. The Mac's file event service usually reports it in milliseconds, but that service can run seconds late, drop an edit, or stay silent while a program keeps the file open. So once a second the guest also sends the Mac the files and directories that containers watch, and the Mac compares each one, and each entry of a watched directory, with what it last reported. In a test of 25 saves the event service never reported, the slowest event took 0.99 seconds. The check costs one `lstat` per watched path each second.
+Files a container creates belong to your Mac account. The Mac checks access as your account, so a container user's ID does not restrict it. Inside a container, a shared file appears to belong to whichever user last asked the Mac about it, and the VM keeps that answer for about a second. `root` sees `root` and user 1000 sees user 1000, but a user who looks within a second of another can see the other's IDs. `chown` succeeds and changes nothing. `chmod` changes the mode on the Mac. Set-user-ID bits and device files on a share have no effect.
 
-A watcher that starts less than a second before a save can miss it when the event service also stays silent. Supalight scans the share again when the Mac drops edits or the connection to the guest restarts. Watchers can then get events for files that did not change. Moving the shared directory on the Mac stops the events until you restart Supalight, and `machine.log` says so.
+The instance directory holds the data disk and the sockets. The VM mounts an empty read-only directory over it, so a bind mount of it, or of a folder above it, shows nothing there. That stops a container from reading or damaging the disk by accident. It does not stop a Docker client that asks for it. A privileged container can unmount the cover or mount the share again, and a bind with `bind-recursive=disabled` skips the cover.
 
-Supalight does not forward Mac edits on a read-write share, so prefer polling there. While no container watches the share, the guest can reuse what it knows about a shared file for about a second. A container that just used a file may then read stale or partial data, or fail to open it, right after an edit on the Mac. Retry after a moment.
+macOS cannot eject a disk under `/Volumes` after a container has opened files on it. Run `supalight stop` first, or wait for the VM to sleep.
+
+Mac edits do not reach file watchers in containers yet, so prefer polling. The VM can reuse what it knows about a shared file for about a second. A container that just used a file may then read stale or partial data, or fail to open it, right after an edit on the Mac. Retry after a moment.
 
 Every open of a shared file crosses to the Mac. Keep `node_modules` and build caches on a named volume to avoid those crossings.
 
@@ -207,6 +205,8 @@ Review isolation before you move a script to the Docker socket. A job or a `supa
 
 `SUPALIGHT_SWAP_MIB` and the Mac-backed swap pool no longer exist. `supalight start` exits with status 2 while the variable is set. Unset it and give the VM the memory its jobs need with `SUPALIGHT_MEMORY_MIB`. The VM returns its memory to the Mac when it sleeps.
 
+`SUPALIGHT_SHARE` and `SUPALIGHT_SHARE_MODE` no longer exist, and neither does `/mnt/share`. `supalight start` exits with status 2 while either variable is set. Unset them and use the Mac path as the bind source, as shown in [Bind mount Mac folders](#bind-mount-mac-folders). The folders are always writable. Add `:ro` to a bind that must not change Mac files.
+
 A repeated `supalight start` with different [settings](#settings) fails instead of reporting success. Stop the instance first to change them.
 
 Jobs held their files and logs in guest memory. On an instance started by an earlier build, read the logs you need from the jobs socket with that build before you run `supalight stop`. Images stay on the data disk. The first boot of this build removes the read-only views `supalight run` kept of them and leaves Docker's data as it was.
@@ -217,14 +217,12 @@ Set these before starting a stopped VM. Use the same home for each command that 
 
 `supalight start` on an instance that is running or asleep compares these settings with the ones the instance started with. If any value differs, `start` exits with status 1, names each difference and leaves the instance unchanged. It does not wake a sleeping VM. Run `supalight stop`, then `supalight start` to apply a change. An unset variable requests its default.
 
-`supalight status` prints the host callback ports and the shared directory in effect below the state line. It reads them from the instance directory, so a sleeping VM stays asleep.
+`supalight status` prints the host callback ports in effect below the state line. It reads them from the instance directory, so a sleeping VM stays asleep.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SUPALIGHT_HOME` | `~/.supalight` | Private absolute directory for the disk, sockets, locks, and `machine.log`. Supalight creates it with mode 0700. |
 | `SUPALIGHT_HOST_PORTS` | `all` | Mac loopback TCP ports allowed through the gateway. Use `none` or a comma-separated list to restrict callbacks. |
-| `SUPALIGHT_SHARE` | Empty | Absolute path to one Mac directory mounted at `/mnt/share` in the guest. |
-| `SUPALIGHT_SHARE_MODE` | `ro` | Use `rw` for read and write access. |
 | `SUPALIGHT_CPUS` | `4` | Virtual CPU count |
 | `SUPALIGHT_MEMORY_MIB` | `4096` | Guest memory limit in MiB |
 | `SUPALIGHT_IDLE_SECONDS` | `60` | Seconds to wait before checking for idle. Use `0` to keep the VM running. |
@@ -255,7 +253,7 @@ Alpine updates do not update this kernel. For a security fix, change the Linux v
 
 ## Verify
 
-`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, both OCI runtimes, a local image build, disk persistence, disk space returning to the Mac, Mac edits reaching watchers on a share, sleep and concurrent wake. The share check pulls the Linux ARM64 `node:22.23.3-bookworm-slim` image. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
+`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, both OCI runtimes, a local image build, disk persistence, disk space returning to the Mac, bind mounts of Mac folders, sleep and concurrent wake. The datagram check loads the Linux ARM64 `node:22.23.3-bookworm-slim` image. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
 
 `make test` also runs `make stream`. It builds the [stream package](stream) as a static library, runs its frame fixtures, and replays 4,152 generated event traces against a scripted peer. The harness checks every payload byte and every buffer address, then compares one digest of all I/O calls, results and state with the value pinned in [the harness](stream/test/check.c). A deliberate protocol change updates the pin for both targets in the same commit. `make stream-linux` builds the package for `aarch64-linux-musl`, then links and runs the harness in an Alpine build stage. `make stream-guest` runs that Linux harness inside a temporary VM. The build fails if the generated [C header](stream/stream_abi.h) differs from the committed copy.
 

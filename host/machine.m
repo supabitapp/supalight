@@ -307,15 +307,6 @@ static int statusSocket(NSString *home, int backlog) {
     return -1;
 }
 
-static NSString *watchedShare(VZVirtualMachineConfiguration *config) {
-    for (VZVirtioFileSystemDeviceConfiguration *device in config.directorySharingDevices) {
-        if (![device.tag isEqualToString:@"workspace"]) continue;
-        VZSharedDirectory *directory = ((VZSingleDirectoryShare *)device.share).directory;
-        return directory.isReadOnly ? directory.URL.path : nil;
-    }
-    return nil;
-}
-
 bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api, int stop,
             const uint8_t *homePath, size_t homeSize, const uint8_t *hostPorts, size_t hostPortsSize) {
     NSString *home = sl_text(homePath, homeSize), *policy = sl_text(hostPorts, hostPortsSize);
@@ -337,8 +328,6 @@ bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api
         }
         delegate.device = (VZVirtioSocketDevice *)vm.socketDevices.firstObject;
         delegate.network = [[SLNetwork alloc] initWithDevice:delegate.device hostPorts:policy mac:config.networkDevices.firstObject.MACAddress];
-        NSString *watched = watchedShare(config);
-        if (watched) sl_watch(delegate.device, watched);
         [delegate waitForRelay:stop];
     }];
     CFRunLoopRun();

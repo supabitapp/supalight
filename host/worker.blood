@@ -25,9 +25,9 @@ priv extern service Virtualization {
     @objc("setCPUCount:") fn set_cpus(config: Configuration, count: u64)
     @objc("setMemorySize:") fn set_memory(config: Configuration, bytes: u64)
     fn release(config: Configuration) = "objc_release"
-    fn encloses(directory: [u8], item: [u8]) -> bool = "sl_encloses"
     fn add_rosetta(config: Configuration) -> bool = "sl_rosetta"
-    fn add_share(config: Configuration, directory: [u8], writable: bool) = "sl_share"
+    fn add_shares(config: Configuration) = "sl_shares"
+    fn real_path(path: [u8], mut text: [u8]) -> u64 = "sl_real_path"
     fn add_disk(config: Configuration, image: [u8], writable: bool, full_sync: bool) -> bool = "sl_disk"
     fn random_address(mut text: [u8]) -> u64 = "sl_address"
     fn add_network(config: Configuration, address: [u8]) -> bool = "sl_network"
@@ -42,8 +42,6 @@ priv struct Settings {
     full_sync: bool
     idle: u32
     host_ports: str
-    share: str
-    writable: bool
 }
 
 priv fn number(text: str) -> u64 {
@@ -55,7 +53,7 @@ priv fn memory_bytes(mib: u64) -> u64 {
 }
 
 priv fn settings(args: [str]) -> Option<Settings> {
-    if args.len() != 10 { return .None }
+    if args.len() != 8 { return .None }
     .Some(Settings {
         home: args[0].clone(),
         cpus: number(args[1]),
@@ -63,15 +61,13 @@ priv fn settings(args: [str]) -> Option<Settings> {
         full_sync: args[3] == "full",
         idle: number(args[4]).to_u32(),
         host_ports: args[5].clone(),
-        share: args[6].clone(),
-        writable: args[7] == "rw",
     })
 }
 
-priv fn command_line(settings: Settings, rosetta: bool) -> str {
+priv fn command_line(rosetta: bool, home: [u8]) -> str {
     let line = BOOT.clone()
     if rosetta { line.push(" supalight.cache supalight.rosetta") }
-    if !settings.share.is_empty() { line.push(if settings.writable { " supalight.share=rw" } else { " supalight.share=ro" }) }
+    if !home.is_empty() { line.push(" supalight.home=${std.enc.hex_str(home)}") }
     line
 }
 
@@ -88,7 +84,7 @@ priv fn configure(config: Configuration, settings: Settings, guest: str) -> bool
     Virtualization.set_memory(config, memory_bytes(settings.memory_mib))
     let rosetta = Virtualization.rosetta_availability(Virtualization.rosetta_class()) == ROSETTA_INSTALLED
     if rosetta && !Virtualization.add_rosetta(config) { return false }
-    if !settings.share.is_empty() { Virtualization.add_share(config, settings.share, settings.writable) }
+    Virtualization.add_shares(config)
     if !Virtualization.add_disk(config, "$guest/system.ext4", false, false) { return false }
     if !Virtualization.add_disk(config, "${settings.home}/data.raw", true, settings.full_sync) { return false }
     let path = "${settings.home}/mac-address"
@@ -102,7 +98,9 @@ priv fn configure(config: Configuration, settings: Settings, guest: str) -> bool
         std.sys.Stdio.eprintln("VM configuration: Invalid MAC address in $path")
         return false
     }
-    Virtualization.boot_linux(config, "$guest/Image", command_line(settings, rosetta))
+    let home: [u8; 1024] = [0; 1024]
+    let size = Virtualization.real_path(settings.home, mut home)
+    Virtualization.boot_linux(config, "$guest/Image", command_line(rosetta, home[0..size]))
     Virtualization.validate(config)
 }
 
@@ -123,11 +121,7 @@ priv fn sockets(args: [str]) -> Option<Vec<i32>> needs { Adapter, std.sys.Stdio 
 priv fn work(args: [str]) -> u8 needs { Virtualization, Adapter, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(settings) = settings(args) else { return 2 }
     std.sys.Process.ignore_sigpipe()
-    let .Some(fds) = sockets(args[8..10]) else { return 2 }
-    if !settings.share.is_empty() && Virtualization.encloses(settings.share, settings.home) {
-        std.sys.Stdio.eprintln("Cannot share a directory containing Supalight's private state")
-        return 1
-    }
+    let .Some(fds) = sockets(args[6..8]) else { return 2 }
     let guest = std.path.join(std.path.parent(std.sys.Process.self_path() ?? "") ?? "", "guest")
     let config = Virtualization.configuration(Virtualization.configuration_class())
     defer Virtualization.release(config)
@@ -148,15 +142,14 @@ pub fn main() -> u8 {
     }
 }
 
-test "the worker takes eight settings and two sockets" {
-    let args: Vec<str> = ["/state", "6", "8192", "full", "30", "none", "/work", "rw", "7", "8"]
+test "the worker takes six settings and two sockets" {
+    let args: Vec<str> = ["/state", "6", "8192", "full", "30", "none", "7", "8"]
     let .Some(parsed) = settings(args) else { fail std.Malformed { at: 0 } }
     assert parsed.home == "/state" && parsed.cpus == 6 && parsed.memory_mib == 8192 && parsed.full_sync
     assert parsed.idle == 30 && parsed.host_ports == "none"
-    assert parsed.share == "/work" && parsed.writable
     args.push("extra")
     assert settings(args).is_none()
-    assert settings(args[0..9]).is_none()
+    assert settings(args[0..7]).is_none()
 }
 
 test "a malformed number configures nothing" {
@@ -175,14 +168,7 @@ test "a memory size too large for the host stays too large" {
 }
 
 test "the kernel command line names each enabled feature once" {
-    let args: Vec<str> = ["/state", "4", "4096", "fsync", "60", "all", "", "ro", "7", "8"]
-    let .Some(plain) = settings(args) else { fail std.Malformed { at: 0 } }
-    assert command_line(plain, false) == BOOT
-    assert command_line(plain, true) == "$BOOT supalight.cache supalight.rosetta"
-    args[6] = "/work"
-    let .Some(full) = settings(args) else { fail std.Malformed { at: 0 } }
-    assert command_line(full, true) == "$BOOT supalight.cache supalight.rosetta supalight.share=ro"
-    args[7] = "rw"
-    let .Some(writable) = settings(args) else { fail std.Malformed { at: 0 } }
-    assert command_line(writable, false) == "$BOOT supalight.share=rw"
+    assert command_line(false, "") == BOOT
+    assert command_line(true, "") == "$BOOT supalight.cache supalight.rosetta"
+    assert command_line(true, "/a b") == "$BOOT supalight.cache supalight.rosetta supalight.home=2f612062"
 }

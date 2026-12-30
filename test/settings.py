@@ -2,7 +2,6 @@ import os
 import struct
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 from idle import wait_for_sleep
@@ -54,16 +53,16 @@ def host_ports():
         callback(blocked, allowed=False, host="192.0.2.254")
         restart(SUPALIGHT_HOST_PORTS="none")
         callback(permitted, allowed=False)
-        if status()[1:] != ["Host callback ports: none", "Shared directory: none"]:
+        if status()[1:] != ["Host callback ports: none"]:
             raise RuntimeError(f"status hid the callback restriction: {status()}")
 
 
 def repeated_start():
     restart()
-    grants = ["Host callback ports: all", "Shared directory: none"]
-    with tempfile.TemporaryDirectory(prefix="supalight grant ") as folder, listen() as service:
-        changes = [{"SUPALIGHT_HOST_PORTS": "none"}, {"SUPALIGHT_SHARE": folder},
-                   {"SUPALIGHT_SHARE": folder, "SUPALIGHT_SHARE_MODE": "rw"}, {"SUPALIGHT_CPUS": "2"}]
+    grants = ["Host callback ports: all"]
+    with listen() as service:
+        changes = [{"SUPALIGHT_HOST_PORTS": "none"}, {"SUPALIGHT_CPUS": "2"},
+                   {"SUPALIGHT_CPUS": "2", "SUPALIGHT_MEMORY_MIB": "2048"}]
         for change in changes:
             refused({}, **change)
         if start().returncode or status() != ["Running at " + os.environ["DOCKER_HOST"], *grants]:
@@ -84,7 +83,8 @@ def repeated_start():
 
 def retired():
     subprocess.run([sys.argv[1], "stop"], check=True, timeout=35)
-    moved = {"SUPALIGHT_CACHE_IMAGES": "--device=supalight.dev/rosetta=cached", "SUPALIGHT_SWAP_MIB": "SUPALIGHT_MEMORY_MIB"}
+    moved = {"SUPALIGHT_CACHE_IMAGES": "--device=supalight.dev/rosetta=cached", "SUPALIGHT_SWAP_MIB": "SUPALIGHT_MEMORY_MIB",
+             "SUPALIGHT_SHARE": "Mac path as the bind source", "SUPALIGHT_SHARE_MODE": "Mac path as the bind source"}
     for active in (False, True):
         for name, instead in moved.items():
             result = start(**{name: "1024"})
@@ -98,35 +98,8 @@ def retired():
             subprocess.run([sys.argv[1], "start"], check=True, timeout=35, stdout=subprocess.DEVNULL)
 
 
-def sharing():
-    mount = ["--mount", "type=bind,source=/mnt/share,target=/work"]
-    with tempfile.TemporaryDirectory(prefix="supalight files ") as folder:
-        source = Path(folder) / "source"
-        source.write_text("host")
-        restart(SUPALIGHT_SHARE=folder)
-        docker("run", "--rm", *mount, IMAGE, "sh", "-ec", """
-            test "$(cat /work/source)" = host
-            if touch /work/unexpected 2>/dev/null; then exit 1; fi
-        """)
-        if (Path(folder) / "unexpected").exists():
-            raise RuntimeError("read-only share accepted a write")
-        restart(SUPALIGHT_SHARE=folder, SUPALIGHT_SHARE_MODE="rw")
-        docker("run", "--rm", *mount, IMAGE, "sh", "-ec", "echo guest > /work/destination")
-        if (Path(folder) / "destination").read_text() != "guest\n":
-            raise RuntimeError("guest update missing on Mac")
-        restart()
-        docker("run", "--rm", *mount, IMAGE, "test", "!", "-e", "/work/source")
-        subprocess.run([sys.argv[1], "stop"], check=True, timeout=35)
-        state = os.environ["SUPALIGHT_HOME"]
-        result = subprocess.run([sys.argv[1], "start"], capture_output=True, timeout=35,
-                                env={**os.environ, "SUPALIGHT_SHARE": state})
-        if not result.returncode:
-            raise RuntimeError("shared directory exposed the VM state")
-
-
 if __name__ == "__main__":
     fresh_disk()
     retired()
     repeated_start()
     host_ports()
-    sharing()

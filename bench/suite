@@ -4,13 +4,12 @@ cd "$(dirname "$0")/.."
 cli=${SUPALIGHT_BIN:-.build/supalight}
 out=$PWD/.build/bench/$(date -u +%Y%m%dT%H%M%SZ)
 SUPALIGHT_HOME=$(mktemp -d /tmp/supalight.XXXXXX)
-SUPALIGHT_SHARE=$(mktemp -d /tmp/supalight-share.XXXXXX)
-export SUPALIGHT_HOME SUPALIGHT_SHARE SUPALIGHT_SHARE_MODE=rw
+export SUPALIGHT_HOME
 export SUPALIGHT_CPUS="${SUPALIGHT_CPUS:-2}" SUPALIGHT_MEMORY_MIB="${SUPALIGHT_MEMORY_MIB:-8192}"
-unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER SUPALIGHT_HOST_PORTS SUPALIGHT_SWAP_MIB
+unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER SUPALIGHT_HOST_PORTS SUPALIGHT_SHARE SUPALIGHT_SHARE_MODE SUPALIGHT_SWAP_MIB
 cleanup() {
     if "$cli" stop; then
-        rm -rf "$SUPALIGHT_HOME" "$SUPALIGHT_SHARE"
+        rm -rf "$SUPALIGHT_HOME"
     else
         echo "State left at $SUPALIGHT_HOME" >&2
     fi
@@ -19,6 +18,6 @@ trap cleanup EXIT
 "$cli" start
 mkdir -p "$(dirname "$out")"
 status=0
-python3 bench/suite.py run "Supalight=$("$cli" socket)" --bind "$SUPALIGHT_SHARE=/mnt/share" --out "$out" "$@" || status=$?
+python3 bench/suite.py run "Supalight=$("$cli" socket)" --out "$out" "$@" || status=$?
 cat "$out/report.md"
 exit "$status"

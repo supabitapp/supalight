@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Derived from kiri-bench 1.1.0, https://github.com/libracoder/kiri-bench, revision a4e471c.
 # Licensed under the Apache License, Version 2.0. See bench/suite.LICENSE.
-# Modified for Supalight: engines are named Unix sockets, bind mounts can map a Mac directory
-# to an engine path and are checked on the Mac, and the engine's CPU and memory are recorded.
+# Modified for Supalight: engines are named Unix sockets, bind mounts are checked on the Mac,
+# and the engine's CPU and memory are recorded.
 
 import argparse
 import concurrent.futures
@@ -251,20 +251,18 @@ def storage(run):
     def read(mount):
         run.docker("run", "--rm", "-v", f"{mount}:/d", IMAGE, "dd", "if=/d/f", "of=/dev/null", "bs=1M", timeout=300)
 
-    mac, _, engine = (run.args.bind or "").partition("=")
-    with tempfile.TemporaryDirectory(prefix="bench-bind-", dir=mac or None) as directory:
+    with tempfile.TemporaryDirectory(prefix="bench-bind-") as directory:
         os.chmod(directory, 0o777)
-        mount = f"{engine}/{Path(directory).name}" if engine else directory
 
         def shared(_):
             written = Path(directory, "f")
             before = written.stat().st_mtime_ns if written.exists() else None
-            write(mount)
+            write(directory)
             if not written.exists() or written.stat().st_size != size << 20 or written.stat().st_mtime_ns == before:
                 raise RuntimeError(f"the Mac does not see a new {size} MiB file at {written}")
 
         run.measure("storage.bind.write", shared, run.args.io_runs, "MB/s", size)
-        run.measure("storage.bind.read", lambda _: read(mount), run.args.io_runs, "MB/s", size)
+        run.measure("storage.bind.read", lambda _: read(directory), run.args.io_runs, "MB/s", size)
     volume = run.own("volume", f"bench-{run.id}-volume")
     run.docker("volume", "create", volume)
     run.measure("storage.volume.write", lambda _: write(volume), run.args.io_runs, "MB/s", size)
@@ -419,7 +417,6 @@ def main():
     run.add_argument("--out", required=True, help="new directory for summary.json, report.md and raw samples")
     run.add_argument("--label", default="unlabeled")
     run.add_argument("--suite", default=",".join(SUITES), help=f"comma-separated: {','.join(SUITES)}")
-    run.add_argument("--bind", metavar="MAC_DIR=ENGINE_DIR", help="where the engine sees a shared Mac directory")
     run.add_argument("--quick", action="store_true")
     run.add_argument("--warmup", type=int, default=3)
     run.add_argument("--runs", type=int, default=30)

@@ -27,6 +27,7 @@ python3 test/network.py
 ./test/pull linux/arm64 node:22.23.3-bookworm-slim
 python3 test/datagrams.py node:22.23.3-bookworm-slim linux/arm64
 python3 test/routes.py
+python3 test/binds.py
 test "$(docker run --rm alpine:3.23 uname -m)" = aarch64
 docker run --rm alpine:3.23 uname -r | grep -q -- '-supalight$'
 test "$(docker run --rm --pid=host alpine:3.23 cat /proc/1/comm)" = init
@@ -83,7 +84,6 @@ if [ "${SUPALIGHT_TEST_AMD64:-0}" = 1 ]; then
 fi
 "$cli" stop
 python3 test/settings.py "$cli"
-python3 test/share.py "$cli"
 "$cli" stop
 python3 test/idle.py "$cli"
 

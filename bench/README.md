@@ -12,7 +12,7 @@ python3 bench/cycles.py "Supalight=$host" --rounds 20 > cycles.csv
 
 ## The whole engine in one run
 
-`make bench` builds Supalight, boots a new instance with two CPUs, 8 GiB and a writable shared directory, runs the [suite](suite.py) against it and stops the instance. It prints a report and keeps the samples in `.build/bench/TIMESTAMP`. Use it before and after a change.
+`make bench` builds Supalight, boots a new instance with two CPUs and 8 GiB, runs the [suite](suite.py) against it and stops the instance. It prints a report and keeps the samples in `.build/bench/TIMESTAMP`. Use it before and after a change.
 
 ```sh
 make bench
@@ -33,7 +33,7 @@ The suite measures five areas through the Docker CLI and the Docker API socket.
 
 A full run takes three warmups, then 30 samples of each latency test and five of each transfer test. `--quick` takes a few samples of smaller transfers. Times are medians of the samples. Rates are the median of each sample's own rate. The command exits with status 1 when any sample fails. Without `iperf3` on the Mac, the throughput tests are skipped and the report says so.
 
-The bind mount test fails unless the Mac sees the file the container wrote. Supalight shares one directory at `/mnt/share`, so the wrapper passes `--bind MAC_DIR=/mnt/share`. For an engine that shows Mac paths unchanged, omit `--bind`.
+The bind mount test uses a new directory under the Mac's temporary directory and fails unless the Mac sees the file the container wrote.
 
 To measure another engine with the same workload, give its socket a name. Run one engine at a time on a quiet Mac, with the same CPU and memory. Each report records the engine's CPU count, memory, kernel and the Mac's load average, so a comparison shows whether the two runs matched.
 

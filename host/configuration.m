@@ -1,12 +1,9 @@
 #import "native.h"
 #import <Virtualization/Virtualization.h>
+#include "../guest/share.h"
 
 static NSURL *file(const uint8_t *path, size_t size) {
     return [NSURL fileURLWithPath:sl_text(path, size)];
-}
-
-static NSURL *directory(const uint8_t *path, size_t size) {
-    return [NSURL fileURLWithPath:sl_text(path, size) isDirectory:YES].URLByResolvingSymlinksInPath;
 }
 
 static bool rejected(NSError *error) {
@@ -20,13 +17,6 @@ static void share(VZVirtualMachineConfiguration *config, NSString *tag, VZDirect
     config.directorySharingDevices = [config.directorySharingDevices arrayByAddingObject:device];
 }
 
-bool sl_encloses(const uint8_t *path, size_t size, const uint8_t *item, size_t itemSize) {
-    NSURLRelationship relation;
-    return ![NSFileManager.defaultManager getRelationship:&relation ofDirectoryAtURL:directory(path, size)
-                                               toItemAtURL:directory(item, itemSize) error:NULL]
-        || relation != NSURLRelationshipOther;
-}
-
 bool sl_rosetta(VZVirtualMachineConfiguration *config) {
     NSError *error;
     VZLinuxRosettaDirectoryShare *rosetta = [[VZLinuxRosettaDirectoryShare alloc] initWithError:&error];
@@ -36,9 +26,20 @@ bool sl_rosetta(VZVirtualMachineConfiguration *config) {
     return true;
 }
 
-void sl_share(VZVirtualMachineConfiguration *config, const uint8_t *path, size_t size, bool writable) {
-    VZSharedDirectory *shared = [[VZSharedDirectory alloc] initWithURL:directory(path, size) readOnly:!writable];
-    share(config, @"workspace", [[VZSingleDirectoryShare alloc] initWithDirectory:shared]);
+void sl_shares(VZVirtualMachineConfiguration *config) {
+    static const char *const roots[] = {SL_SHARE_ROOTS};
+    for (size_t i = 0; i < sizeof(roots) / sizeof(*roots); i++) {
+        NSURL *root = [NSURL fileURLWithPath:@(roots[i]) isDirectory:YES];
+        VZSharedDirectory *shared = [[VZSharedDirectory alloc] initWithURL:root readOnly:NO];
+        share(config, @(roots[i] + 1), [[VZSingleDirectoryShare alloc] initWithDirectory:shared]);
+    }
+}
+
+size_t sl_real_path(const uint8_t *path, size_t size, uint8_t *text, size_t capacity) {
+    char real[PATH_MAX];
+    if (!realpath(sl_text(path, size).fileSystemRepresentation, real) || strlen(real) > capacity) return 0;
+    memcpy(text, real, strlen(real));
+    return strlen(real);
 }
 
 bool sl_disk(VZVirtualMachineConfiguration *config, const uint8_t *path, size_t size, bool writable, bool fullSync) {
