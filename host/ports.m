@@ -25,17 +25,22 @@ static void connectLoopback(uint16_t port, VZVirtioSocketConnection *guest) {
     }
 }
 
-static int bindLoopback(int family, int type, uint16_t port) {
+static int bindPort(struct sl_request request, int family, int type) {
     int fd = socket(family, type, 0);
     if (fd < 0) return -1;
     int yes = 1;
     if (type == SOCK_STREAM) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = port, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    if (family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
+    struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = request.port};
+    struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = request.port};
+    memcpy(&v4.sin_addr, request.address, sizeof(v4.sin_addr));
+    memcpy(&v6.sin6_addr, request.address, sizeof(v6.sin6_addr));
     int result = family == AF_INET ? bind(fd, (struct sockaddr *)&v4, sizeof(v4))
                                    : bind(fd, (struct sockaddr *)&v6, sizeof(v6));
     if (result || (type == SOCK_STREAM && listen(fd, 256))) {
+        int error = errno;
         close(fd);
+        errno = error;
         return -1;
     }
     return fd;
@@ -72,14 +77,14 @@ static void waitForContainer(int client, VZVirtioSocketConnection *guest, VZVirt
 static void publish(struct sl_request request, VZVirtioSocketConnection *lease, VZVirtioSocketDevice *device, VZMACAddress *mac) {
     BOOL udp = request.operation == SL_UDP4 || request.operation == SL_UDP6;
     int family = request.operation == SL_TCP4 || request.operation == SL_UDP4 ? AF_INET : AF_INET6;
-    int fd = bindLoopback(family, udp ? SOCK_DGRAM : SOCK_STREAM, request.port);
-    char reply = fd < 0;
+    int fd = bindPort(request, family, udp ? SOCK_DGRAM : SOCK_STREAM);
+    char reply = fd < 0 ? errno : 0;
     if (write(lease.fileDescriptor, &reply, 1) != 1 || fd < 0) {
         if (fd >= 0) close(fd);
         return;
     }
     if (udp) {
-        sl_udp(fd, family, lease);
+        sl_udp(fd, lease);
         return;
     }
     dispatch_source_t source = sl_listen(fd, ^(int client) {
@@ -114,7 +119,7 @@ static void receive(VZVirtioSocketConnection *guest, VZVirtioSocketDevice *devic
     struct sl_request request;
     [data getBytes:&request length:length];
     BOOL tcp = request.operation == SL_TCP4 || request.operation == SL_TCP6;
-    if (request.version != (tcp ? SL_TCP_VERSION : 2) || !request.port) return;
+    if (request.version != SL_VERSION || !request.port) return;
     if (request.operation == SL_CONNECT && [allowed containsIndex:ntohs(request.port)]) {
         connectLoopback(request.port, guest);
     } else if (request.operation == SL_UDP4 || request.operation == SL_UDP6 ||

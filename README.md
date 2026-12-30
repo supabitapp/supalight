@@ -94,13 +94,17 @@ For a read-only share, the Mac worker [watches the directory](host/share.m) and 
 
 ## Networking
 
-Docker publishes TCP and UDP ports on Mac loopback. Both fixed and dynamically allocated ports work. Try `docker run --rm -p 127.0.0.1:8080:80 nginx:alpine` with the instance's Docker socket selected. A Mac port conflict fails container startup. An explicit guest interface address keeps the mapping inside Linux.
+Docker publishes TCP and UDP ports on the Mac at the address you give. `-p 8080:80` listens on every Mac interface over IPv4 and IPv6, so other machines on your network can reach it. `-p 127.0.0.1:8080:80` and `-p [::1]:8080:80` listen on loopback only. Any other Mac address listens on that address alone. Both fixed and dynamically allocated ports work. Try `docker run --rm -p 127.0.0.1:8080:80 nginx:alpine` with the instance's Docker socket selected.
+
+A port already in use, or an address the Mac does not have, fails container startup. The error names the address and port, as in `bind 127.0.0.1:8080 on the Mac: Address in use`. macOS lets another program hold a port on one address while Supalight takes the same port on every interface. The more specific listener then receives the traffic for its address.
+
+Ports below 1024 work on every interface, as in `-p 80:80`. macOS refuses them on one specific address without root, so `-p 127.0.0.1:80:80` fails with `Permission denied`. Supalight has no privileged helper. With the macOS firewall on, macOS decides whether `supalight-vm` may accept connections from other machines. We have not tested that prompt.
 
 For TCP, the Mac looks up this VM's DHCP lease and opens a connection on the matching virtual bridge. Linux routes that connection to the published container through Docker's firewall. The route accepts traffic only from the Mac gateway and disappears when the port closes. If the lease or route is unavailable, or a burst exceeds the direct connection budget, Supalight uses virtio sockets. Applications may see different source addresses on the two paths.
 
 The build includes a small [Linux module](guest/flow.c) that restores segmentation information on large TCP packets from the virtual network. The guest keeps the bridge MTU and firewall in place. If the guest cannot load the module, Linux uses its usual packet processing. The module runs only in the VM.
 
-UDP forwarding keeps up to 512 peers per mapping and expires idle peers after 90 seconds. Packets can drop under load. The Mac only sends replies to local clients that contacted the published port.
+UDP forwarding keeps up to 512 peers per mapping and expires idle peers after 90 seconds. Packets can drop under load. The Mac only sends replies to clients that contacted the published port. On a Mac with several interfaces, a reply to a port published on every interface leaves from the address macOS routes it through.
 
 Use `host.docker.internal` for a TCP callback to Mac localhost. The guest DNS server resolves it to `192.0.2.254` on default and named bridges. A container with custom DNS can use `--add-host=host.docker.internal:host-gateway`.
 

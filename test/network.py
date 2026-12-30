@@ -31,42 +31,91 @@ def expect_ready(address, port):
         time.sleep(0.05)
 
 
-def published():
-    container = docker("run", "-d", "--pull=never", "-p", "8080", IMAGE, *SERVER)
+def lan():
+    with socket.socket(type=socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))
+        return probe.getsockname()[0]
+
+
+def expect_refused(address, port):
     try:
-        mapping = docker("port", container, "8080/tcp").splitlines()
-        port = int(next(row for row in mapping if row.startswith("0.0.0.0:")).split(":")[1])
-        for address in ("127.0.0.1", "::1"):
+        socket.create_connection((address, port), timeout=2).close()
+    except ConnectionRefusedError:
+        return
+    raise RuntimeError(f"{address} accepted a connection on {port}")
+
+
+def serve(mapping):
+    container = docker("run", "-d", "--pull=never", "-p", mapping, IMAGE, *SERVER)
+    return container, int(docker("port", container, "8080/tcp").splitlines()[0].rsplit(":", 1)[1])
+
+
+def published():
+    container, port = serve("8080")
+    try:
+        for address in ("127.0.0.1", "::1", lan()):
             expect_ready(address, port)
     finally:
         docker("rm", "-f", container)
     with socket.socket() as released:
-        released.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        released.bind(("127.0.0.1", port))
+        released.bind(("0.0.0.0", port))
 
 
-def conflict(protocol):
+def scoped():
+    for bound, closed in (("127.0.0.1", lan()), (lan(), "127.0.0.1"), ("[::1]", "127.0.0.1")):
+        container, port = serve(f"{bound}::8080")
+        try:
+            expect_ready(bound.strip("[]"), port)
+            expect_refused(closed, port)
+        finally:
+            docker("rm", "-f", container)
+
+
+def refused(mapping, reason):
+    result = subprocess.run(["docker", "run", "--rm", "--pull=never", "-p", mapping, IMAGE, "true"],
+                            capture_output=True, timeout=30)
+    if not result.returncode or reason.encode() not in result.stderr:
+        raise RuntimeError(f"expected {reason} for {mapping}: {result.stderr!r}")
+
+
+def privileged():
+    for port in range(1023, 900, -1):
+        with socket.socket() as free:
+            try:
+                free.bind(("0.0.0.0", port))
+            except OSError:
+                continue
+        break
+    container, _ = serve(f"{port}:8080")
+    try:
+        expect_ready(lan(), port)
+    finally:
+        docker("rm", "-f", container)
+    refused(f"127.0.0.1:{port}:8080", f"bind 127.0.0.1:{port} on the Mac: Permission denied")
+
+
+def conflict(protocol, address):
     kind = socket.SOCK_DGRAM if protocol == "udp" else socket.SOCK_STREAM
     with socket.socket(type=kind) as busy:
-        busy.bind(("127.0.0.1", 0))
+        busy.bind((address, 0))
         if protocol == "tcp":
             busy.listen()
         port = busy.getsockname()[1]
-        mapping = f"127.0.0.1:{port}:8080/{protocol}"
+        mapping = f"{address}:{port}:8080/{protocol}"
         container = docker("create", "--pull=never", "-p", mapping, IMAGE, *SERVER)
         try:
             result = subprocess.run(["docker", "start", container], capture_output=True, timeout=10)
-            if not result.returncode or b"bind Mac loopback" not in result.stderr:
+            if not result.returncode or f"bind {address}:{port} on the Mac: Address in use".encode() not in result.stderr:
                 raise RuntimeError(f"expected Mac port conflict: {result.stderr!r}")
             busy.close()
             docker("start", container)
             for _ in range(2):
                 if protocol == "tcp":
-                    expect_ready("127.0.0.1", port)
+                    expect_ready(lan() if address == "0.0.0.0" else address, port)
                 else:
                     with socket.socket(type=kind) as other:
                         try:
-                            other.bind(("127.0.0.1", port))
+                            other.bind((address, port))
                         except OSError:
                             pass
                         else:
@@ -76,8 +125,8 @@ def conflict(protocol):
             docker("rm", "-f", container)
 
 
-def datagram(address, family):
-    container = docker("run", "-d", "--pull=never", "-p", "9000/udp", IMAGE,
+def datagram(address, family, bound="", reachable=True):
+    container = docker("run", "-d", "--pull=never", "-p", f"{bound}9000/udp", IMAGE,
                        "nc", "-ul", "-p", "9000", "-e", "/bin/cat")
     try:
         mapping = docker("port", container, "9000/udp")
@@ -86,19 +135,22 @@ def datagram(address, family):
             client.settimeout(0.25)
             client.connect((address, port))
             message = bytes(range(256)) * 4
-            for _ in range(12):
-                client.send(message)
+            for _ in range(12 if reachable else 4):
                 try:
+                    client.send(message)
                     if client.recv(2048) == message:
                         break
                 except (ConnectionRefusedError, socket.timeout):
                     continue
             else:
-                raise RuntimeError(f"No datagram reply on {address}")
+                reachable = not reachable
+            if not reachable:
+                raise RuntimeError(f"Unexpected datagram outcome on {address} for {bound or 'every address'}")
     finally:
         docker("rm", "-f", container)
-    with socket.socket(family, socket.SOCK_DGRAM) as released:
-        released.bind((address, port))
+    if not bound:
+        with socket.socket(family, socket.SOCK_DGRAM) as released:
+            released.bind((address, port))
 
 
 def git_context():
@@ -162,11 +214,18 @@ def callback(server, *flags, allowed=True, host="host.docker.internal"):
 
 if __name__ == "__main__":
     published()
+    scoped()
+    privileged()
+    refused("192.0.2.77:8080:8080", "bind 192.0.2.77:8080 on the Mac: Address not available")
     git_context()
-    conflict("tcp")
-    conflict("udp")
+    for address in ("127.0.0.1", "0.0.0.0"):
+        conflict("tcp", address)
+        conflict("udp", address)
     datagram("127.0.0.1", socket.AF_INET)
     datagram("::1", socket.AF_INET6)
+    datagram(lan(), socket.AF_INET)
+    datagram(lan(), socket.AF_INET, "127.0.0.1::", reachable=False)
+    datagram("127.0.0.1", socket.AF_INET, "127.0.0.1::")
     with listen() as server:
         callback(server)
         callback(server, "--add-host=host.docker.internal:host-gateway")

@@ -50,7 +50,8 @@ static void reply(int fd, short flags, void *context) {
     }
     struct evbuffer *output = bufferevent_get_output(server.channel);
     if (evbuffer_get_length(output) >= SL_UDP_QUEUE) return;
-    struct sl_datagram header = {((struct sockaddr_in *)&peer->source)->sin_port, htons(size)};
+    struct sl_datagram header = {.length = htons(size)};
+    memcpy(header.peer, &peer->source, sizeof(header.peer));
     if (evbuffer_add(output, &header, sizeof(header)) || evbuffer_add(output, data, size)) _exit(1);
 }
 
@@ -62,7 +63,7 @@ static struct peer *lookup(const struct sockaddr_storage *source, socklen_t size
         if (peer->activity < oldest->activity) oldest = peer;
         ++count;
     }
-    if (count >= 512) discard(oldest);
+    if (count >= SL_UDP_PEERS) discard(oldest);
     int fd = socket(server.target->sa_family, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     if (fd < 0) return NULL;
     struct peer *peer = calloc(1, sizeof(*peer));
@@ -106,10 +107,10 @@ static void from_host(struct bufferevent *io, void *context) {
         if (evbuffer_get_length(input) < sizeof(header) + length) return;
         evbuffer_drain(input, sizeof(header));
         struct sockaddr_storage source = {0};
-        ((struct sockaddr_in *)&source)->sin_port = header.port;
+        memcpy(&source, header.peer, sizeof(header.peer));
         unsigned char data[UINT16_MAX];
         if (evbuffer_remove(input, data, length) != (int)length) _exit(1);
-        if (header.port) forward(&source, 0, data, length);
+        forward(&source, 0, data, length);
     }
 }
 

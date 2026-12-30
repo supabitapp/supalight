@@ -172,7 +172,7 @@ static void accept_stream(struct evconnlistener *listener, int fd, struct sockad
         return;
     }
     struct target *target = ctx;
-    struct sl_request request = {.version = 2, .operation = SL_CONNECT};
+    struct sl_request request = {.version = SL_VERSION, .operation = SL_CONNECT};
     if (target->address.ss_family == AF_VSOCK) {
         struct sockaddr_in dst;
         socklen_t len = sizeof(dst);
@@ -505,19 +505,17 @@ static int publish(char **args) {
         execv("/usr/bin/docker-proxy", args);
         return proxy_error("exec docker-proxy");
     }
-    struct sl_request request = {.version = udp ? 2 : SL_TCP_VERSION};
+    struct sl_request request = {.version = SL_VERSION};
     if (bound.ss_family == AF_INET) {
         struct sockaddr_in *v4 = (void *)&bound;
-        if (v4->sin_addr.s_addr != INADDR_ANY && v4->sin_addr.s_addr != htonl(INADDR_LOOPBACK))
-            return execv("/usr/bin/docker-proxy", args);
         request.operation = udp ? SL_UDP4 : SL_TCP4;
         request.port = v4->sin_port;
+        memcpy(request.address, &v4->sin_addr, sizeof(v4->sin_addr));
     } else {
         struct sockaddr_in6 *v6 = (void *)&bound;
-        if (!IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr) && !IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr))
-            return execv("/usr/bin/docker-proxy", args);
         request.operation = udp ? SL_UDP6 : SL_TCP6;
         request.port = v6->sin6_port;
+        memcpy(request.address, &v6->sin6_addr, sizeof(v6->sin6_addr));
     }
     struct target target = {.loop = event_base_new()};
     int p = atoi(port);
@@ -551,8 +549,12 @@ static int publish(char **args) {
         write(lease, &request, sizeof(request)) != sizeof(request) || read(lease, &reply, 1) != 1)
         return proxy_error("contact Mac port service");
     if (reply != 0) {
-        errno = EADDRINUSE;
-        return proxy_error("bind Mac loopback");
+        char message[96], name[INET6_ADDRSTRLEN];
+        inet_ntop(bound.ss_family, request.address, name, sizeof(name));
+        snprintf(message, sizeof(message), bound.ss_family == AF_INET ? "bind %s:%u on the Mac" : "bind [%s]:%u on the Mac",
+                 name, ntohs(request.port));
+        errno = reply == 48 ? EADDRINUSE : reply == 49 ? EADDRNOTAVAIL : reply == 13 ? EACCES : EIO;
+        return proxy_error(message);
     }
     target.lease = lease;
     if (udp && sl_datagrams(target.loop, lease, (struct sockaddr *)&target.address, target.size))
