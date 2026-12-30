@@ -2,22 +2,57 @@ namespace supalight.vm
 
 @derive(Copy)
 @repr(transparent)
+priv struct Pool { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
 priv struct Class { priv raw: u64 }
 
 @derive(Copy)
 @repr(transparent)
 priv struct Configuration { priv raw: u64 }
 
+priv const ROSETTA_INSTALLED: i64 = 2
+priv const BOOT: str = "console=hvc0 loglevel=4 panic=-1 swiotlb=512 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1"
+
 priv extern service Virtualization {
+    fn pool() -> Pool = "objc_autoreleasePoolPush"
+    fn drain(pool: Pool) = "objc_autoreleasePoolPop"
     @objc_class("VZVirtualMachineConfiguration") fn configuration_class() -> Class
+    @objc_class("VZLinuxRosettaDirectoryShare") fn rosetta_class() -> Class
     @objc("new") fn configuration(class: Class) -> Configuration
+    @objc("availability") fn rosetta_availability(class: Class) -> i64
     @objc("setCPUCount:") fn set_cpus(config: Configuration, count: u64)
     @objc("setMemorySize:") fn set_memory(config: Configuration, bytes: u64)
     fn release(config: Configuration) = "objc_release"
+    fn encloses(directory: [u8], item: [u8]) -> bool = "sl_encloses"
+    fn add_rosetta(config: Configuration) -> bool = "sl_rosetta"
+    fn add_share(config: Configuration, directory: [u8], writable: bool) = "sl_share"
+    fn add_disk(config: Configuration, image: [u8], writable: bool, full_sync: bool) -> bool = "sl_disk"
+    fn random_address(mut text: [u8]) -> u64 = "sl_address"
+    fn add_network(config: Configuration, address: [u8]) -> bool = "sl_network"
+    fn add_swap(config: Configuration, bytes: u64) -> bool = "sl_swap"
+    fn boot_linux(config: Configuration, kernel: [u8], initrd: [u8], command_line: [u8]) = "sl_linux"
+    fn validate(config: Configuration) -> bool = "sl_validate"
 }
 
-priv extern service Worker {
-    fn run(config: Configuration) -> i32 = "sl_worker"
+priv extern service Machine {
+    fn unix_socket(fd: i32) -> bool = "sl_unix_socket"
+    fn run(config: Configuration, api: i32, stop: i32, tasks: i32, jobs: i32, idle: u32, home: [u8], host_ports: [u8]) -> i32 = "sl_run"
+}
+
+priv struct Settings {
+    home: str
+    cpus: u64
+    memory_mib: u64
+    full_sync: bool
+    idle: u32
+    images: str
+    host_ports: str
+    share: str
+    writable: bool
+    swap_mib: u64
+    eager: bool
 }
 
 priv fn number(text: str) -> u64 {
@@ -28,17 +63,132 @@ priv fn memory_bytes(mib: u64) -> u64 {
     if mib > std.u64.MAX >> 20 { std.u64.MAX } else { mib << 20 }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, Virtualization, Worker } {
-        let args = std.os.args()
-        if args.len() != 14 && !(args.len() == 15 && args[14] == "--eager") { return 2 }
-        std.sys.Process.ignore_sigpipe()
-        let config = Virtualization.configuration(Virtualization.configuration_class())
-        defer Virtualization.release(config)
-        Virtualization.set_cpus(config, number(args[1]))
-        Virtualization.set_memory(config, memory_bytes(number(args[2])))
-        Worker.run(config).to_u8()
+priv fn settings(args: [str]) -> Option<Settings> {
+    let eager = args.len() == 15 && args[14] == "--eager"
+    if args.len() != 14 && !eager { return .None }
+    .Some(Settings {
+        home: args[0].clone(),
+        cpus: number(args[1]),
+        memory_mib: number(args[2]),
+        full_sync: args[3] == "full",
+        idle: number(args[4]).to_u32(),
+        images: args[5].clone(),
+        host_ports: args[6].clone(),
+        share: args[7].clone(),
+        writable: args[8] == "rw",
+        swap_mib: number(args[9]),
+        eager,
+    })
+}
+
+priv fn command_line(settings: Settings, rosetta: bool) -> str {
+    let line = BOOT.clone()
+    if rosetta { line.push(" supalight.cache supalight.rosetta") }
+    if !settings.share.is_empty() { line.push(if settings.writable { " supalight.share=rw" } else { " supalight.share=ro" }) }
+    if !settings.images.is_empty() { line.push(" supalight.images=${settings.images}") }
+    if settings.eager { line.push(" supalight.eager") }
+    if settings.swap_mib != 0 { line.push(" supalight.swap") }
+    line
+}
+
+priv fn network_address(path: str) -> Vec<u8> needs { Virtualization, std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return std.sys.Fs.read(path)? }
+    let text: [u8; 17] = [0; 17]
+    let size = Virtualization.random_address(mut text)
+    std.sys.Fs.write_atomic(path, text[0..size])?
+    text[0..size].to_vec()
+}
+
+priv fn configure(config: Configuration, settings: Settings, guest: str) -> bool needs { Virtualization, std.sys.Fs, std.sys.Stdio } {
+    Virtualization.set_cpus(config, settings.cpus)
+    Virtualization.set_memory(config, memory_bytes(settings.memory_mib))
+    let rosetta = Virtualization.rosetta_availability(Virtualization.rosetta_class()) == ROSETTA_INSTALLED
+    if rosetta && !Virtualization.add_rosetta(config) { return false }
+    if !settings.share.is_empty() { Virtualization.add_share(config, settings.share, settings.writable) }
+    if !Virtualization.add_disk(config, "$guest/system.ext4", false, false) { return false }
+    if !Virtualization.add_disk(config, "${settings.home}/data.raw", true, settings.full_sync) { return false }
+    let path = "${settings.home}/mac-address"
+    let address = network_address(path) catch {
+        e => {
+            std.sys.Stdio.eprintln("VM configuration: $path: ${e.kind.message()}")
+            return false
+        },
     }
+    if !Virtualization.add_network(config, address) {
+        std.sys.Stdio.eprintln("VM configuration: Invalid MAC address in $path")
+        return false
+    }
+    if settings.swap_mib != 0 && !Virtualization.add_swap(config, settings.swap_mib << 20) {
+        std.sys.Stdio.eprintln("Host-backed swap requires macOS 27 and its SDK")
+        return false
+    }
+    Virtualization.boot_linux(config, "$guest/Image", "$guest/initrd", command_line(settings, rosetta))
+    Virtualization.validate(config)
+}
+
+priv fn sockets(args: [str]) -> Option<Vec<i32>> needs { Machine, std.sys.Stdio } {
+    let fds: Vec<i32> = []
+    for text in args {
+        let fd = std.num.parse_i32(text) ?? -1
+        if fd < 3 || !Machine.unix_socket(fd) {
+            std.sys.Stdio.eprintln("Expected four listening Unix sockets")
+            return .None
+        }
+        if fds.contains(fd) { return .None }
+        fds.push(fd)
+    }
+    .Some(fds)
+}
+
+priv fn work(args: [str]) -> u8 needs { Virtualization, Machine, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(settings) = settings(args) else { return 2 }
+    std.sys.Process.ignore_sigpipe()
+    let .Some(fds) = sockets(args[10..14]) else { return 2 }
+    if !settings.share.is_empty() && Virtualization.encloses(settings.share, settings.home) {
+        std.sys.Stdio.eprintln("Cannot share a directory containing Supalight's private state")
+        return 1
+    }
+    let guest = std.path.join(std.path.parent(std.sys.Process.self_path() ?? "") ?? "", "guest")
+    let config = Virtualization.configuration(Virtualization.configuration_class())
+    defer Virtualization.release(config)
+    if !configure(config, settings, guest) { return 1 }
+    let code = Machine.run(config, fds[0], fds[1], fds[2], fds[3], settings.idle, settings.home, settings.host_ports)
+    if code < 0 {
+        std.sys.Stdio.eprintln("Cannot listen at ${settings.home}/probe.sock")
+        return 1
+    }
+    code.to_u8()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Virtualization, Machine } {
+        let pool = Virtualization.pool()
+        defer Virtualization.drain(pool)
+        work(std.os.args())
+    }
+}
+
+test "the worker takes ten settings, four sockets and an optional eager flag" {
+    let args: Vec<str> = ["/state", "6", "8192", "full", "30", "sha256:a", "none", "/work", "rw", "512", "7", "8", "9", "10"]
+    let .Some(parsed) = settings(args) else { fail std.Malformed { at: 0 } }
+    assert parsed.home == "/state" && parsed.cpus == 6 && parsed.memory_mib == 8192 && parsed.full_sync
+    assert parsed.idle == 30 && parsed.images == "sha256:a" && parsed.host_ports == "none"
+    assert parsed.share == "/work" && parsed.writable && parsed.swap_mib == 512 && !parsed.eager
+    args.push("--eager")
+    assert (settings(args) ?? parsed).eager
+    args.push("extra")
+    assert settings(args).is_none()
+    assert settings(args[0..13]).is_none()
+    args[14] = "--lazy"
+    assert settings(args[0..15]).is_none()
+}
+
+test "a malformed number configures nothing" {
+    assert number("4") == 4
+    assert number("") == 0
+    assert number("4x") == 0
+    assert number("-1") == 0
+    assert number("99999999999999999999") == 0
 }
 
 test "a memory size too large for the host stays too large" {
@@ -48,10 +198,18 @@ test "a memory size too large for the host stays too large" {
     assert memory_bytes(std.u64.MAX) == std.u64.MAX
 }
 
-test "a malformed number configures nothing" {
-    assert number("4") == 4
-    assert number("") == 0
-    assert number("4x") == 0
-    assert number("-1") == 0
-    assert number("99999999999999999999") == 0
+test "the kernel command line names each enabled feature once" {
+    let args: Vec<str> = ["/state", "4", "4096", "fsync", "60", "", "all", "", "ro", "0", "7", "8", "9", "10"]
+    let .Some(plain) = settings(args) else { fail std.Malformed { at: 0 } }
+    assert command_line(plain, false) == BOOT
+    assert command_line(plain, true) == "$BOOT supalight.cache supalight.rosetta"
+    args[5] = "sha256:a,sha256:b"
+    args[7] = "/work"
+    args[9] = "512"
+    args.push("--eager")
+    let .Some(full) = settings(args) else { fail std.Malformed { at: 0 } }
+    assert command_line(full, true) == "$BOOT supalight.cache supalight.rosetta supalight.share=ro supalight.images=sha256:a,sha256:b supalight.eager supalight.swap"
+    args[8] = "rw"
+    let .Some(writable) = settings(args) else { fail std.Malformed { at: 0 } }
+    assert command_line(writable, false) == "$BOOT supalight.share=rw supalight.images=sha256:a,sha256:b supalight.eager supalight.swap"
 }

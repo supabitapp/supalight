@@ -1,5 +1,6 @@
-#import "swap.h"
+#import <Virtualization/Virtualization.h>
 #include "../guest/swap.h"
+#include <objc/runtime.h>
 #include <sys/mman.h>
 
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
@@ -110,10 +111,10 @@ static VZVirtioDeviceSpecificConfiguration *state(uint8_t value) API_AVAILABLE(m
 @end
 #endif
 
-id sl_swap(VZVirtualMachineConfiguration *config, uint64_t bytes) {
+bool sl_swap(VZVirtualMachineConfiguration *config, uint64_t bytes) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
     if (@available(macOS 27.0, *)) {
-        if (!bytes || bytes % SL_SWAP_CHUNK || bytes / SL_SWAP_CHUNK > SL_SWAP_MAX_CHUNKS) return nil;
+        if (!bytes || bytes % SL_SWAP_CHUNK || bytes / SL_SWAP_CHUNK > SL_SWAP_MAX_CHUNKS) return false;
         SLSwap *swap = [SLSwap new];
         VZCustomVirtioDeviceConfiguration *device = [VZCustomVirtioDeviceConfiguration new];
         device.deviceID = SL_SWAP_DEVICE;
@@ -124,8 +125,9 @@ id sl_swap(VZVirtualMachineConfiguration *config, uint64_t bytes) {
         device.sharedMemoryRegions = @[[[VZVirtioSharedMemoryRegionConfiguration alloc] initWithRegionID:0 size:bytes]];
         device.provider = [[VZCustomVirtioDeviceDelegateProvider alloc] initWithDeviceQueue:dispatch_queue_create("swap", DISPATCH_QUEUE_SERIAL) delegate:swap];
         config.customVirtioDevices = @[device];
-        return swap;
+        objc_setAssociatedObject(config, @selector(customVirtioDevices), swap, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return true;
     }
 #endif
-    return nil;
+    return false;
 }

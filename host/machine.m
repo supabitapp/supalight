@@ -1,7 +1,6 @@
 #import "transport.h"
-#import "swap.h"
+#import "native.h"
 #include <fcntl.h>
-#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -63,7 +62,6 @@ static NSUInteger answerEnd(NSData *reply) {
 @property(nonatomic) dispatch_source_t manager;
 @property(nonatomic) dispatch_source_t runner;
 @property(nonatomic) SLNetwork *network;
-@property(nonatomic) id swap;
 @property(nonatomic) VZVirtioSocketDevice *device;
 @property(nonatomic) dispatch_source_t listener;
 @property(nonatomic) dispatch_source_t control;
@@ -320,78 +318,7 @@ static NSUInteger answerEnd(NSData *reply) {
 }
 @end
 
-static VZMACAddress *networkAddress(NSString *home, NSError **error) {
-    NSString *path = [home stringByAppendingPathComponent:@"mac-address"];
-    if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
-        VZMACAddress *address = [VZMACAddress randomLocallyAdministeredAddress];
-        return [address.string writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:error] ? address : nil;
-    }
-    NSString *value = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:error];
-    if (!value) return nil;
-    VZMACAddress *address = [[VZMACAddress alloc] initWithString:value];
-    if (address.isLocallyAdministeredAddress && address.isUnicastAddress) return address;
-    *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL
-        userInfo:@{NSLocalizedDescriptionKey: [@"Invalid MAC address in " stringByAppendingString:path]}];
-    return nil;
-}
-
-static bool configure(VZVirtualMachineConfiguration *config, NSString *home, bool full, NSString *images, VZSharedDirectory *directory, NSError **error) {
-    NSURL *guest = [NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"guest"];
-    VZLinuxBootLoader *loader = [[VZLinuxBootLoader alloc] initWithKernelURL:[guest URLByAppendingPathComponent:@"Image"]];
-    loader.initialRamdiskURL = [guest URLByAppendingPathComponent:@"initrd"];
-    NSMutableString *args = [@"console=hvc0 loglevel=4 panic=-1 swiotlb=512 rcupdate.rcu_expedited=1 "
-                               "rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1" mutableCopy];
-    if (VZLinuxRosettaDirectoryShare.availability == VZLinuxRosettaAvailabilityInstalled) {
-        VZVirtioFileSystemDeviceConfiguration *share = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:@"rosetta"];
-        VZLinuxRosettaDirectoryShare *rosetta = [[VZLinuxRosettaDirectoryShare alloc] initWithError:error];
-        if (!rosetta) return false;
-        if (@available(macOS 14.0, *)) {
-            rosetta.options = [[VZLinuxRosettaUnixSocketCachingOptions alloc] init];
-            [args appendString:@" supalight.cache"];
-        }
-        share.share = rosetta;
-        config.directorySharingDevices = @[share];
-        [args appendString:@" supalight.rosetta"];
-    }
-    if (directory) {
-        VZVirtioFileSystemDeviceConfiguration *share = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:@"workspace"];
-        share.share = [[VZSingleDirectoryShare alloc] initWithDirectory:directory];
-        config.directorySharingDevices = [config.directorySharingDevices arrayByAddingObject:share];
-        [args appendString:directory.isReadOnly ? @" supalight.share=ro" : @" supalight.share=rw"];
-    }
-    if (images.length) [args appendFormat:@" supalight.images=%@", images];
-    loader.commandLine = args;
-    config.bootLoader = loader;
-    NSURL *root = [guest URLByAppendingPathComponent:@"system.ext4"];
-    NSURL *data = [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"data.raw"]];
-    VZDiskImageStorageDeviceAttachment *systemDisk = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:root
-        readOnly:YES cachingMode:VZDiskImageCachingModeCached
-        synchronizationMode:VZDiskImageSynchronizationModeFsync error:error];
-    if (!systemDisk) return false;
-    VZDiskImageStorageDeviceAttachment *dataDisk = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:data
-        readOnly:NO cachingMode:VZDiskImageCachingModeCached
-        synchronizationMode:full ? VZDiskImageSynchronizationModeFull : VZDiskImageSynchronizationModeFsync
-        error:error];
-    if (!dataDisk) return false;
-    config.storageDevices = @[
-        [[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:systemDisk],
-        [[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:dataDisk],
-    ];
-    VZVirtioNetworkDeviceConfiguration *net = [[VZVirtioNetworkDeviceConfiguration alloc] init];
-    VZMACAddress *address = networkAddress(home, error);
-    if (!address) return false;
-    net.MACAddress = address;
-    net.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
-    config.networkDevices = @[net];
-    config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
-    config.entropyDevices = @[[[VZVirtioEntropyDeviceConfiguration alloc] init]];
-    VZVirtioConsoleDeviceSerialPortConfiguration *serial = [[VZVirtioConsoleDeviceSerialPortConfiguration alloc] init];
-    serial.attachment = [[VZFileHandleSerialPortAttachment alloc] initWithFileHandleForReading:nil fileHandleForWriting:NSFileHandle.fileHandleWithStandardOutput];
-    config.serialPorts = @[serial];
-    return true;
-}
-
-static bool isUnixSocket(int fd) {
+bool sl_unix_socket(int fd) {
     struct sockaddr_un address;
     socklen_t size = sizeof(address);
     return getsockname(fd, (struct sockaddr *)&address, &size) == 0 && address.sun_family == AF_UNIX;
@@ -415,91 +342,38 @@ static int statusSocket(NSString *home, int backlog) {
     return -1;
 }
 
-int sl_worker(VZVirtualMachineConfiguration *config) {
-    @autoreleasepool {
-        NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
-        bool eager = args.count == 16;
-        NSString *home = args[1];
-        BOOL full = [args[4] isEqualToString:@"full"];
-        uint32_t idle = (uint32_t)args[5].longLongValue;
-        NSString *images = args[6], *policy = args[7], *path = args[8];
-        BOOL writable = [args[9] isEqualToString:@"rw"];
-        uint64_t swap = args[10].longLongValue;
-        int sockets[4];
-        for (int i = 0; i < 4; i++) {
-            int fd = args[i + 11].intValue;
-            if (fd < 3 || !isUnixSocket(fd)) {
-                fprintf(stderr, "Expected four listening Unix sockets\n");
-                return 2;
-            }
-            for (int j = 0; j < i; j++) if (sockets[j] == fd) return 2;
-            sockets[i] = fd;
+int sl_run(VZVirtualMachineConfiguration *config, int api, int stop, int tasks, int jobs, uint32_t idle,
+           const uint8_t *homePath, size_t homeSize, const uint8_t *hostPorts, size_t hostPortsSize) {
+    NSString *home = sl_text(homePath, homeSize), *policy = sl_text(hostPorts, hostPortsSize);
+    NSString *endpoint = [home stringByAppendingPathComponent:@"probe.sock"];
+    int status = statusSocket(home, SL_QUEUE);
+    NSNumber *owned = socketNode(endpoint);
+    if (status < 0 || !owned) return -1;
+    Machine *delegate = [Machine new];
+    VZVirtualMachine *vm = [[VZVirtualMachine alloc] initWithConfiguration:config];
+    vm.delegate = delegate;
+    delegate.api = api;
+    delegate.tasks = tasks;
+    delegate.jobs = jobs;
+    delegate.status = status;
+    delegate.home = home;
+    delegate.idle = idle;
+    [vm startWithCompletionHandler:^(NSError *failure) {
+        if (failure) {
+            [delegate virtualMachine:vm didStopWithError:failure];
+            return;
         }
-        int api = sockets[0], stop = sockets[1], tasks = sockets[2], jobs = sockets[3];
-        NSError *error = nil;
-        VZSharedDirectory *directory = nil;
-        if (path.length) {
-            NSURL *url = [NSURL fileURLWithPath:path isDirectory:YES].URLByResolvingSymlinksInPath;
-            NSURL *state = [NSURL fileURLWithPath:home isDirectory:YES].URLByResolvingSymlinksInPath;
-            NSURLRelationship relation;
-            if (![NSFileManager.defaultManager getRelationship:&relation ofDirectoryAtURL:url toItemAtURL:state error:&error]
-                || relation != NSURLRelationshipOther) {
-                fprintf(stderr, "Cannot share a directory containing Supalight's private state\n");
-                return 1;
-            }
-            directory = [[VZSharedDirectory alloc] initWithURL:url readOnly:!writable];
-        }
-        bool configured = configure(config, home, full, images, directory, &error);
-        Machine *delegate = [Machine new];
-        if (configured && eager) {
-            VZLinuxBootLoader *loader = (VZLinuxBootLoader *)config.bootLoader;
-            loader.commandLine = [loader.commandLine stringByAppendingString:@" supalight.eager"];
-        }
-        if (configured && swap) {
-            delegate.swap = sl_swap(config, swap << 20);
-            if (!delegate.swap) {
-                fprintf(stderr, "Host-backed swap requires macOS 27 and its SDK\n");
-                return 1;
-            }
-            VZLinuxBootLoader *loader = (VZLinuxBootLoader *)config.bootLoader;
-            loader.commandLine = [loader.commandLine stringByAppendingString:@" supalight.swap"];
-        }
-        if (!configured || ![config validateWithError:&error]) {
-            fprintf(stderr, "VM configuration: %s\n", error.localizedDescription.UTF8String);
-            return 1;
-        }
-        NSString *endpoint = [home stringByAppendingPathComponent:@"probe.sock"];
-        int status = statusSocket(home, SL_QUEUE);
-        NSNumber *owned = socketNode(endpoint);
-        if (status < 0 || !owned) {
-            fprintf(stderr, "Cannot listen at %s\n", endpoint.fileSystemRepresentation);
-            return 1;
-        }
-        VZVirtualMachine *vm = [[VZVirtualMachine alloc] initWithConfiguration:config];
-        vm.delegate = delegate;
-        delegate.api = api;
-        delegate.tasks = tasks;
-        delegate.jobs = jobs;
-        delegate.status = status;
-        delegate.home = home;
-        delegate.idle = idle;
-        [vm startWithCompletionHandler:^(NSError *failure) {
-            if (failure) {
-                [delegate virtualMachine:vm didStopWithError:failure];
-                return;
-            }
-            delegate.device = (VZVirtioSocketDevice *)vm.socketDevices.firstObject;
-            delegate.network = [[SLNetwork alloc] initWithDevice:delegate.device hostPorts:policy mac:config.networkDevices.firstObject.MACAddress];
-            [delegate waitForRelay:stop];
-        }];
-        CFRunLoopRun();
-        int code = delegate.failed ? 1 : delegate.sleeping ? 2 : 0;
-        BOOL published = [socketNode(endpoint) isEqual:owned];
-        int retired = published && code == 2 ? statusSocket(home, 0) : -1;
-        if (retired >= 0) close(retired);
-        if (published && code != 2) unlink(endpoint.fileSystemRepresentation);
-        [delegate finish];
-        vm.delegate = nil;
-        return code;
-    }
+        delegate.device = (VZVirtioSocketDevice *)vm.socketDevices.firstObject;
+        delegate.network = [[SLNetwork alloc] initWithDevice:delegate.device hostPorts:policy mac:config.networkDevices.firstObject.MACAddress];
+        [delegate waitForRelay:stop];
+    }];
+    CFRunLoopRun();
+    int code = delegate.failed ? 1 : delegate.sleeping ? 2 : 0;
+    BOOL published = [socketNode(endpoint) isEqual:owned];
+    int retired = published && code == 2 ? statusSocket(home, 0) : -1;
+    if (retired >= 0) close(retired);
+    if (published && code != 2) unlink(endpoint.fileSystemRepresentation);
+    [delegate finish];
+    vm.delegate = nil;
+    return code;
 }
