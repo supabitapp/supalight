@@ -18,8 +18,10 @@ RUN make -s M=/src modules && strip --strip-debug /src/*.ko
 
 FROM base AS network
 RUN apk add --no-cache gcc musl-dev linux-headers libevent-dev nftables-dev json-c-dev
-COPY network.c network.h stream.h datagram.c routes.c /
-RUN cc -Os -std=c17 -Wall -Wextra -Werror -s /network.c /datagram.c /routes.c -levent_core -lnftables -ljson-c -o /network
+COPY --from=stream stream.h stream_abi.h io.c /
+COPY --from=blood libstream.a /
+COPY network.c network.h datagram.c routes.c /
+RUN cc -Os -std=c17 -Wall -Wextra -Werror -s /network.c /datagram.c /routes.c /io.c /libstream.a -levent_core -lnftables -ljson-c -o /network
 COPY share.c share.h /
 RUN cc -Os -std=c17 -Wall -Wextra -Werror -s /share.c -o /share
 

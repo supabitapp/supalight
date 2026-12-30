@@ -1,6 +1,11 @@
 Package {
     name: "stream"
     version: "0.1.0"
-    toolchain: "0.0.26"
-    ffi: Ffi { symbols: ["sl_*"] }
+    ffi: Ffi {
+        symbols: ["sl_*"]
+        macos: Link {
+            c_sources: ["io.c"]
+            c_flags: ["-O2", "-std=c17", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
 }

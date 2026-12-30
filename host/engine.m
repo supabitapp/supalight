@@ -1,12 +1,12 @@
 #import "transport.h"
-#include "../guest/stream.h"
+#include "../stream/stream.h"
 #include <sys/event.h>
 #include <sys/ioctl.h>
 
 static int ended;
 
 @interface SLEngineStream : NSObject {
-    struct sl_stream _stream;
+    sl_Stream _stream;
     dispatch_source_t _events[SL_EVENTS];
     unsigned _enabled;
     BOOL _watching;

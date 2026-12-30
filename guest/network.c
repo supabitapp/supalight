@@ -245,7 +245,7 @@ static int bind_service(struct event_base *loop, unsigned port, evconnlistener_c
 }
 
 struct engine_stream {
-    struct sl_stream stream;
+    sl_Stream stream;
     struct event *events[SL_EVENTS];
     unsigned enabled;
     const struct sockaddr_un *target;
@@ -263,10 +263,10 @@ static void engine_update(int fd, short flags, void *context) {
     (void)fd;
     (void)flags;
     struct engine_stream *client = context;
-    struct sl_stream *s = &client->stream;
+    sl_Stream *s = &client->stream;
     if (client->target) {
-        ssize_t n = sl_receive(s);
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        int64_t n = sl_receive(s);
+        if (n == SL_IO_AGAIN || n == SL_IO_INTERRUPTED) return;
         if (n <= 0 || s->wire_eof || s->got_fin) return close_engine(client);
         if (!s->buffered) return;
         if (connect(s->local, (const struct sockaddr *)client->target, sizeof(*client->target))) return close_engine(client);

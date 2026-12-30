@@ -4,7 +4,7 @@ Run Docker Engine in a small Linux VM on Apple silicon. Supalight serves a priva
 
 ## Try it
 
-Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.26, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to compile the kernel and assemble the guest. Once built, Supalight runs independently. The [benchmarks](bench/README.md) cover macOS 27.0 and 27.2.1.
+Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.26, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to compile the kernel and assemble the guest. It also downloads a pinned LLVM archiver, about 52 MB, to package the stream library for the guest. Once built, Supalight runs independently. The [benchmarks](bench/README.md) cover macOS 27.0 and 27.2.1.
 
 ```sh
 make
@@ -100,6 +100,8 @@ A first `stop --force` also starts a graceful shutdown. Only a later `.build/sup
 ## What runs where
 
 Blood manages the CLI, instance lock, data disk and sockets. It starts a separate worker that boots Linux through Apple's Virtualization framework. The worker is also a Blood program. Blood parses its settings, assembles the VM configuration and decides when the VM listens, sleeps and stops. Objective-C sources compiled into the worker keep Apple's objects, delegates and completion handlers. Only that worker loads the framework and has the virtualization entitlement. Keep `supalight`, `supalight-vm` and the `guest` directory together when moving a build. Each instance retains its own MAC address and releases its DHCP lease on normal shutdown.
+
+Docker API connections cross between the Mac and the guest over one framed stream each. The [stream package](stream) decides framing, credit, flow control and close ordering for both ends. It is Blood. The worker takes it as a package dependency. The [guest relay](guest/network.c) links the same package as a static library built for `aarch64-linux-musl`. Native code on each side keeps the sockets, the event loop and shutdown.
 
 The guest boots Supalight's [own Linux kernel](#kernel-maintenance). The read-only Alpine system runs `dockerd` with [embedded containerd](https://docs.docker.com/engine/daemon/embedded-containerd/) and integrated BuildKit. This experimental Docker feature runs containerd in the daemon process. It keeps the containerd image store and omits the Kubernetes CRI service. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc.
 
@@ -312,6 +314,6 @@ Alpine updates do not update this kernel. For a security fix, change the Linux v
 
 `make test` runs Blood tests, checks ownership and types, and runs the linter. `make guest` runs the Go tests of the [image service](guest/images) while it builds. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, task isolation, both OCI runtimes, a local image build, disk persistence, removals that survive an abrupt stop, Mac edits reaching watchers on a share, sleep and concurrent wake. The share check pulls the Linux ARM64 `node:22.23.3-bookworm-slim` image. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
 
-`make test` also runs `make stream`. It builds the Blood stream transport in [stream](stream) as a static library, runs its frame fixtures, and replays generated event traces through it and through the C state machine in [guest/stream.h](guest/stream.h). Results, I/O calls and state bytes must match. `make stream-linux` builds the same package for `aarch64-linux-musl`, then links and runs the harness in an Alpine build stage. Its first run downloads a pinned LLVM archiver. `make stream-guest` runs that Linux harness inside a temporary VM.
+`make test` also runs `make stream`. It builds the [stream package](stream) as a static library, runs its frame fixtures, and replays 4,152 generated event traces against a scripted peer. The harness checks every payload byte and every buffer address, then compares one digest of all I/O calls, results and state with the value pinned in [the harness](stream/test/check.c). A deliberate protocol change updates the pin for both targets in the same commit. `make stream-linux` builds the package for `aarch64-linux-musl`, then links and runs the harness in an Alpine build stage. `make stream-guest` runs that Linux harness inside a temporary VM. The build fails if the generated [C header](stream/stream_abi.h) differs from the committed copy.
 
 See the [benchmark instructions and measurements](bench/README.md) for the timed workloads.
