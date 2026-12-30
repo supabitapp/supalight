@@ -77,6 +77,24 @@ python3 bench/tasks.py "$host" --cli .build/supalight --rounds 30 > commands.csv
 
 The socket test resolves image IDs before timing. The CLI test times the full command, including process startup and tag resolution. Both include a second workload that checks for a clean filesystem, writes and reads the round number, then exits with code 37. Add `--node` after pulling the ARM64 Node image. Pass additional Docker sockets as `NAME=unix:///absolute/path` after the instance socket. Use the same CPU and memory limits for each VM and omit round zero from warm statistics.
 
+## Where one Docker cycle goes
+
+One command boots a disposable instance in a new home under `/tmp`, measures an Alpine `/bin/true` cycle three ways and stops the instance. It needs registry access for `alpine:3.23` and `python:3.14-alpine`, the default four CPUs and 4 GiB, and about 30 seconds after the pulls.
+
+```sh
+python3 bench/latency.py /absolute/path/for/samples
+```
+
+The script copies a [driver](latency_guest.py) into a privileged container that joins the guest's own namespaces. The driver talks to `/run/docker.sock` directly and reads the guest's monotonic clock, which is also the trace clock.
+
+1. Phase trace. Twenty bridge and twenty shared cycles alternate with kernel tracing on. Process starts and exits are matched to each container ID. Netlink messages, RCU barriers, `iptables` runs and `fsync` calls are assigned to the phase in which they begin. Tracing slows the cycle, so use this stage for shares and the next two for totals.
+2. Relay bound. Ninety untraced rounds alternate the Mac socket with the guest socket on the same daemon, in both orders. Each side uses its own clock. The paired difference bounds what the relay adds.
+3. Direct runtime. 180 untraced rounds alternate a full Docker cycle with crun driven directly, in both orders. The direct route reuses the OCI configuration Docker generated for the same image. Every cycle gets a new overlay layer, hostname files, cgroup, network namespace and a veth on a private bridge with an address and a default route. It deletes the link, unmounts and removes the layer before the timer stops. An inventory of interfaces, namespaces, mounts, cgroups, layers, bundles, runtime states, snapshots, container records, firewall rules and child processes must match before and after.
+
+The direct route leaves out the Engine API, the container record and its `fsync` calls, containerd metadata and snapshot records, the shim with its log, attach and exec streams, exit events, address management, the libnetwork endpoint records, the per-container `iptables` rule and published ports. It measures the kernel and runtime work alone. It is a diagnostic and no substitute for Docker.
+
+The output directory receives `trace.txt`, `trace.json`, `relay.csv`, `direct.csv`, `leaks.json` and `summary.md`. Add `--summarize` to rebuild the summary from existing samples.
+
 ## Published TCP ports
 
 Start one ARM64 Node server per socket. The client alternates engines over Mac loopback, times each complete HTTP response, and checks the result. The first two cases use a 32-byte response on a new or reused connection. The last two reuse the connection for an 8 MiB download and upload. The client compares every downloaded byte and checks the server's reported upload length. Server startup and cleanup fall outside the timer. The smoke test separately echoes random bytes through both forwarding paths.
