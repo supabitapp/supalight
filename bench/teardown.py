@@ -3,6 +3,7 @@ import collections
 import concurrent.futures
 import contextlib
 import csv
+import os
 import statistics
 import subprocess
 import time
@@ -15,20 +16,17 @@ ORDER = ["control", "candidate", "candidate", "control"]
 COLUMNS = ["Control", "Control p95", "Candidate", "Candidate p95", "Paired difference"]
 
 
-def provision(docker, archive):
-    if archive.exists():
-        subprocess.run([*docker, "load", "--quiet", "--input", str(archive)], check=True)
-        return
-    for image in (ALPINE, PYTHON):
-        subprocess.run([*docker, "pull", "--quiet", "--platform", "linux/arm64", image], check=True)
-    subprocess.run([*docker, "save", "--output", str(archive), ALPINE, PYTHON], check=True)
-
-
 def boot(cli, out, args):
     out.mkdir()
     with instance(cli) as url, contextlib.ExitStack() as stack:
         docker = ["docker", "--host", url]
-        provision(docker, args.out / "images.tar")
+        archive = str(args.out / "images.tar")
+        if os.path.exists(archive):
+            subprocess.run([*docker, "load", "--quiet", "--input", archive], check=True)
+        else:
+            for image in (ALPINE, PYTHON):
+                subprocess.run([*docker, "pull", "--quiet", "--platform", "linux/arm64", image], check=True)
+            subprocess.run([*docker, "save", "--output", archive, ALPINE, PYTHON], check=True)
         guest = Guest(docker)
         stack.callback(guest.close)
         guest.trace(out, args.trace_cycles, {"bridge": "bridge"})
@@ -71,7 +69,7 @@ def summarize(out):
         for row in csv.DictReader(file):
             boots[int(row["boot"])] = row["arm"]
             for phase in [*PHASES, "total"]:
-                requests[phase][row["arm"], int(row["boot"])].append(float(row[phase + "_ms"]))
+                requests[phase][int(row["boot"])].append(float(row[phase + "_ms"]))
     with open(out / "throughput.csv") as file:
         for row in csv.DictReader(file):
             rates[row["arm"]].append(float(row["cycles_per_second"]))
@@ -82,8 +80,7 @@ def summarize(out):
             ordered[boots[number]].append(lists[number])
         return ordered
 
-    request_rows = {phase: compared(by_arm({number: lists[arm, number] for number, arm in boots.items()}))
-                    for phase, lists in requests.items()}
+    request_rows = {phase: compared(by_arm(lists)) for phase, lists in requests.items()}
     traces = {number: measure(out / f"boot-{number}") for number in boots}
     phase_rows = [[label, *compared(by_arm({number: traces[number][0][label]["bridge"] for number in boots}))]
                   for label, _, _, _ in STAGES]
@@ -99,7 +96,7 @@ def summarize(out):
                 operations.append([label, name, control, candidate, candidate - control])
 
     total = request_rows["total"]
-    count = sum(len(rows) for (arm, _), rows in requests["total"].items() if arm == "control")
+    count = sum(len(rows) for number, rows in requests["total"].items() if boots[number] == "control")
     text = "## Requests, untraced, guest clock\n\n"
     text += (f"{count} bridge cycles per arm over {len(boots)} boots in the order control, candidate, candidate, "
              "control. Each cycle is paired with the cycle of the same index in the neighbouring boot of the other "

@@ -39,8 +39,8 @@ STAGES = [
     ("OCI create exit to OCI start exec", "create exit", "start", "dockerd, libnetwork, kernel, shim"),
     ("OCI start exec to first instruction", "start", "first instruction", "crun, kernel"),
     ("first instruction to exit", "first instruction", "exit", "workload, kernel"),
-    ("exit to shim delete exit", "exit", "shim delete exit", "containerd shim, crun, dockerd"),
-    ("shim delete exit to wait response", "shim delete exit", "waited", "dockerd, libnetwork, kernel"),
+    ("exit to OCI delete exit", "exit", "delete exit", "containerd shim, crun"),
+    ("OCI delete exit to wait response", "delete exit", "waited", "dockerd, containerd, libnetwork, kernel"),
     ("wait response to remove response", "waited", "removed", "dockerd, containerd metadata, snapshotter"),
     ("remove response to confirmed absence", "removed", "confirmed", "dockerd"),
 ]
@@ -242,8 +242,6 @@ def measure(out):
                 continue
             if program == SHIM and role == "start":
                 marks["shim"] = stamp
-            elif program == SHIM and role == "delete":
-                marks["shim delete exit"] = exits[process]
             elif program == "crun" and "--force" not in words:
                 marks[role], marks[role + " exit"] = stamp, exits[process]
         workload = [(stamp, process) for stamp, process in workloads if marks["created"] <= stamp <= marks["waited"]]
