@@ -40,6 +40,7 @@ http.createServer((request, response) => {
 MODULE = 'module.exports = "%s";\n'
 SHARED = "type=bind,source=/mnt/share,target=/share,readonly"
 PATIENCE = 12
+BOUND = 2
 
 
 def token(index):
@@ -91,9 +92,9 @@ class Watcher:
             self.run(f"printf %s {content} | dd of=/volume/saves/{name} conv=notrunc status=none")
 
     def settle(self):
-        time.sleep(1)
-        while not self.lines.empty():
-            self.lines.get()
+        with contextlib.suppress(queue.Empty):
+            while True:
+                self.lines.get(timeout=BOUND)
 
     def callbacks(self, path, quiet=0.3):
         found = []
@@ -128,7 +129,22 @@ def check_saves(watcher, count):
                 check(len(found) == 1, f"{len(found)} callbacks for {kind} {index}")
                 check(found[0][1] == [content], f"First read after {kind} {index} returned {found[0][1]}")
                 delays.append((found[0][0] - saved) * 1000)
+                check(delays[-1] <= BOUND * 1000, f"Callback for {kind} {index} took {delays[-1]:.0f} ms")
             print(f"{kind}: {count} saves, median {statistics.median(delays):.1f} ms from save to callback")
+
+
+def check_unreported(watcher):
+    target = watcher.share / "saves" / "held"
+    replace(target, token(0))
+    watcher.settle()
+    check(watcher.run("cat /share/saves/held") == target.read_text(), "Missing shared file before a program held it open")
+    content = token(1)
+    with open(target, "r+b", buffering=0) as held:
+        saved = time.monotonic()
+        held.write(content.encode())
+        found = watcher.callbacks("/share/saves/held")
+    check([read for _, read in found] == [[content]], f"A save to a file held open left {found}")
+    check(found[0][0] - saved <= BOUND, f"A save to a file held open took {found[0][0] - saved:.1f} s")
 
 
 def check_ancestor(watcher):
@@ -212,6 +228,7 @@ class Service:
         (share / "reload").mkdir()
         for name in names:
             (share / "reload" / f"m-{name}.cjs").write_text(MODULE % token(0))
+        self.held = open(share / "reload" / "m-held.cjs", "r+b", buffering=0)
         (share / "reload" / "app.cjs").write_text(APP)
         seed = "mkdir /volume/reload; " + "; ".join(
             f"""printf 'module.exports = "%s";\\n' {token(0)} >/volume/reload/m-{name}.cjs""" for name in names)
@@ -224,6 +241,7 @@ class Service:
                                 "--mount", SHARED, "--mount", volume, NODE, "node", "--watch", "/share/reload/app.cjs")
 
     def close(self):
+        self.held.close()
         docker("rm", "-f", self.container)
         docker("volume", "rm", "reload")
 
@@ -249,6 +267,9 @@ class Service:
         return self.get("/prime")
 
     def write(self, place, name, contents, replaced):
+        if place == "held":
+            os.pwrite(self.held.fileno(), (MODULE % contents[0]).encode(), 0)
+            return
         if place == "share":
             for content in contents:
                 (replace if replaced else overwrite)(self.share / "reload" / f"m-{name}.cjs", MODULE % content)
@@ -265,7 +286,8 @@ class Service:
         for name, contents in saves.items():
             self.write(place, name, contents, replaced)
         saved = time.monotonic()
-        final = {f"/{place}/reload/m-{name}.cjs": contents[-1] for name, contents in saves.items()}
+        root = "volume" if place == "volume" else "share"
+        final = {f"/{root}/reload/m-{name}.cjs": contents[-1] for name, contents in saves.items()}
         good, boots, steady = None, before["boots"], True
         while time.monotonic() < (good + 1 if good else saved + PATIENCE):
             reply = self.get()
@@ -298,6 +320,8 @@ def check_reloads(service, singles, bursts, repeats):
             check(all(result["boots"] <= 1 and result["steady"] for result in results), f"Repeated {kind}: {results}")
             served[place, replaced] = sum(result["good"] for result in results)
             print(f"{kind}: {singles} single saves restarted once each, {served[place, replaced]}/{repeats} repeated saves reloaded")
+    result = service.trial("held", {"held": [token(1)]}, False)
+    check(result == {"boots": 1, "good": True, "steady": True}, f"A save to a module held open: {result}")
     check(served["share", False] == repeats, "Repeated writes on the share missed a reload")
     check(served["share", True] >= served["volume", True], "Repeated replacements reloaded less often on the share than on a volume")
 
@@ -306,7 +330,7 @@ def reload_names(singles, bursts):
     names = [f"single-{kind}-{index}" for kind in (0, 1) for index in range(singles)]
     names += [f"burst-{index}" for index in range(bursts)]
     names += [f"burst-{index}-{part}" for index in range(bursts) for part in range(3)]
-    return names + ["again-0", "again-1"]
+    return names + ["again-0", "again-1", "held"]
 
 
 def check_moved(share):
@@ -351,6 +375,7 @@ def main(cli, saves, singles):
         with contextlib.ExitStack() as cleanup:
             watcher = Watcher(share)
             cleanup.callback(watcher.close)
+            check_unreported(watcher)
             check_saves(watcher, saves)
             check_ancestor(watcher)
             check_bursts(watcher)
