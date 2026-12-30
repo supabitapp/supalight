@@ -35,10 +35,6 @@ def address(container, device="eth0"):
     return docker("exec", container, "ip", "-4", "-o", "addr", "show", device).split()[3]
 
 
-def port(container):
-    return int(docker("port", container, "8080/tcp").splitlines()[0].rsplit(":", 1)[1])
-
-
 def state():
     leases = {network: docker("run", "--rm", "--pull=never", "--network", network, IMAGE,
                               "ip", "-4", "-o", "addr", "show", "eth0").split()[3] for network in (NETWORK, "bridge")}
@@ -66,7 +62,7 @@ def settled(baseline, step):
     changed = {key: (baseline[key], found[key]) for key in baseline if baseline[key] != found[key]}
     check(not changed, f"{step} changed {json.dumps(changed, indent=1)}")
     for name in WITNESSES:
-        expect_ready("127.0.0.1", port(name))
+        expect_ready("127.0.0.1", int(docker("port", name, "8080/tcp").splitlines()[0].rsplit(":", 1)[1]))
 
 
 def cycle(engine, name, network, kind):
@@ -141,6 +137,21 @@ def shared(baseline):
     settled(baseline, "shared namespace")
 
 
+def shim_death(baseline):
+    container = docker("run", "-d", "--pull=never", "--name", "teardown-orphan", "--network", NETWORK, IMAGE, "sleep", "611")
+    try:
+        docker("exec", MONITOR, "pkill", "-KILL", "-f", f"moby -id {container}")
+        deadline = time.monotonic() + 10
+        while docker("inspect", "--format", "{{.State.Status}}", container) != "exited":
+            check(time.monotonic() < deadline, "a killed shim left its container marked as running")
+            time.sleep(0.1)
+        orphan = subprocess.run(["docker", "exec", MONITOR, "pgrep", "-f", "sleep 611"], capture_output=True)
+        check(orphan.returncode, "a killed shim left its container's process running")
+    finally:
+        docker("rm", "-f", container)
+    settled(baseline, "shim death")
+
+
 def restart(baseline):
     for name in WITNESSES:
         docker("restart", "-t", "0", name)
@@ -181,11 +192,12 @@ def main():
         resolve()
         reconnect(baseline)
         shared(baseline)
+        shim_death(baseline)
         restart(baseline)
         resolve()
         failed_start(baseline)
-        print(f"{cycles} concurrent cycles with reused names, then connect, disconnect, a held namespace, restart, DNS "
-              "and failed starts left no interface, namespace, endpoint, rule or address behind")
+        print(f"{cycles} concurrent cycles with reused names, then connect, disconnect, a held namespace, a killed shim, restart, "
+              "DNS and failed starts left no interface, namespace, endpoint, rule or address behind")
 
 
 if __name__ == "__main__":
