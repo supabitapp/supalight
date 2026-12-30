@@ -248,7 +248,7 @@ struct engine_stream {
     struct sl_stream stream;
     struct event *events[SL_EVENTS];
     unsigned enabled;
-    bool connected;
+    const struct sockaddr_un *target;
 };
 
 static void close_engine(struct engine_stream *client) {
@@ -264,13 +264,13 @@ static void engine_update(int fd, short flags, void *context) {
     (void)flags;
     struct engine_stream *client = context;
     struct sl_stream *s = &client->stream;
-    if (!client->connected) {
+    if (client->target) {
         ssize_t n = sl_receive(s);
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
         if (n <= 0 || s->wire_eof || s->got_fin) return close_engine(client);
         if (!s->buffered) return;
-        if (connect(s->local, (const struct sockaddr *)&engine, sizeof(engine))) return close_engine(client);
-        client->connected = true;
+        if (connect(s->local, (const struct sockaddr *)client->target, sizeof(*client->target))) return close_engine(client);
+        client->target = NULL;
     }
     unsigned next = sl_pump(s);
     if (!next) return close_engine(client);
@@ -285,20 +285,21 @@ static void engine_update(int fd, short flags, void *context) {
 }
 
 static void accept_engine(struct evconnlistener *listener, int fd, struct sockaddr *addr, int size, void *ctx) {
-    (void)listener;
     if (size != sizeof(struct sockaddr_vm) || ((struct sockaddr_vm *)addr)->svm_cid != VMADDR_CID_HOST) {
         close(fd);
         return;
     }
     struct engine_stream *client = calloc(1, sizeof(*client));
     if (!client) { close(fd); return; }
+    struct event_base *loop = evconnlistener_get_base(listener);
+    client->target = ctx;
     client->stream.wire = fd;
     client->stream.local = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (client->stream.local < 0) return close_engine(client);
     for (unsigned i = 0; i < SL_EVENTS; ++i) {
         int target = i < SL_LOCAL_READ ? fd : client->stream.local;
         short mask = i % 2 ? EV_WRITE : EV_READ;
-        client->events[i] = event_new(ctx, target, mask | EV_PERSIST, engine_update, client);
+        client->events[i] = event_new(loop, target, mask | EV_PERSIST, engine_update, client);
         if (!client->events[i]) return close_engine(client);
     }
     client->enabled = 1 << SL_WIRE_READ;
@@ -526,8 +527,10 @@ static int relay(char **args, int aborting) {
         if (aborting) return finish(&s);
         s.phase = RUNNING;
     }
+    struct sockaddr_un jobs = {.sun_family = AF_UNIX, .sun_path = SL_JOBS_SOCKET};
     if (s.phase != FAILED && bind_service(s.loop, 2376, control, &s) &&
-        bind_service(s.loop, 2377, control, NULL) && bind_service(s.loop, 2375, accept_engine, s.loop)) {
+        bind_service(s.loop, 2377, control, NULL) && bind_service(s.loop, 2380, accept_engine, &jobs) &&
+        bind_service(s.loop, 2375, accept_engine, (void *)&engine)) {
         if (event_base_dispatch(s.loop)) s.phase = FAILED;
     } else {
         s.phase = FAILED;

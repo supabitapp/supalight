@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"strings"
@@ -27,11 +28,15 @@ type output struct {
 type stream struct {
 	out     *output
 	channel byte
+	live    *attachment
 }
 
 func (s stream) Write(data []byte) (int, error) {
+	if s.live != nil {
+		s.live.mu.Lock()
+		defer s.live.mu.Unlock()
+	}
 	s.out.Lock()
-	defer s.out.Unlock()
 	b := &s.out.data
 	for b.Len() > 0 && b.Len()+len(data)+8 > 1<<20 {
 		b.Next(8 + int(binary.BigEndian.Uint32(b.Bytes()[4:8])))
@@ -39,7 +44,12 @@ func (s stream) Write(data []byte) (int, error) {
 	header := [8]byte{s.channel}
 	binary.BigEndian.PutUint32(header[4:], uint32(len(data)))
 	b.Write(header[:])
-	return b.Write(data)
+	b.Write(data)
+	s.out.Unlock()
+	if s.live != nil && s.live.channels[s.channel] {
+		s.live.send(header[:], data)
+	}
+	return len(data), nil
 }
 
 func (o *output) logs(stdout, stderr bool) []byte {
@@ -59,6 +69,7 @@ func (o *output) logs(stdout, stderr bool) []byte {
 type attempt struct {
 	done chan struct{}
 	code int
+	err  error
 }
 
 func pending() *attempt { return &attempt{done: make(chan struct{}), code: -1} }
@@ -70,7 +81,9 @@ type job struct {
 	output                     output
 	mu                         sync.Mutex
 	state                      string
-	current, next              *attempt
+	current, next, removed     *attempt
+	autoRemove                 bool
+	live                       *attachment
 	init                       *os.Process
 	started, finished          time.Time
 }
@@ -138,7 +151,7 @@ func create(name string, cfg config, image string, args []string) (*job, error) 
 	}
 	j := &job{
 		id: id, name: name, ref: cfg.Image, image: image, args: args, mode: cfg.HostConfig.NetworkMode,
-		created: time.Now().UTC(), state: "created", next: pending(),
+		created: time.Now().UTC(), state: "created", next: pending(), removed: pending(), autoRemove: cfg.HostConfig.AutoRemove,
 	}
 	registry.jobs[id] = j
 	return j, nil
@@ -185,18 +198,38 @@ func (j *job) network() (*os.File, error) {
 
 func (j *job) start() error {
 	netns, err := j.network()
-	if err != nil {
-		return err
-	}
-	mode := j.mode
 	if netns != nil {
 		defer netns.Close()
-		mode = "inherited"
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.state != "created" && j.state != "exited" {
 		return errors.New("job is running or removed")
+	}
+	if err == nil {
+		err = j.launch(netns)
+	}
+	if err != nil {
+		j.failedStart(err)
+	}
+	return err
+}
+
+func (j *job) failedStart(err error) {
+	j.detach()
+	j.next.code, j.next.err = 125, err
+	if j.autoRemove {
+		j.discard()
+		return
+	}
+	close(j.next.done)
+	j.next = pending()
+}
+
+func (j *job) launch(netns *os.File) error {
+	mode := j.mode
+	if netns != nil {
+		mode = "inherited"
 	}
 	group, err := os.Open(groups + j.id)
 	if err != nil {
@@ -211,8 +244,8 @@ func (j *job) start() error {
 	args := append([]string{j.id, j.image, mode}, j.args...)
 	cmd := exec.Command("/sbin/tasks", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(group.Fd())}
-	cmd.Stdout = stream{&j.output, 1}
-	cmd.Stderr = stream{&j.output, 2}
+	cmd.Stdout = stream{&j.output, 1, j.live}
+	cmd.Stderr = stream{&j.output, 2, j.live}
 	cmd.ExtraFiles = []*os.File{w}
 	if netns != nil {
 		cmd.ExtraFiles = append(cmd.ExtraFiles, netns)
@@ -263,6 +296,10 @@ func (j *job) reap(cmd *exec.Cmd) {
 	if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 		j.current.code = 128 + int(status.Signal())
 	}
+	j.current.err = j.detach()
+	if j.autoRemove {
+		j.discard()
+	}
 	close(j.current.done)
 }
 
@@ -306,25 +343,63 @@ func (j *job) stop(timeout time.Duration) error {
 
 func (j *job) remove(force bool) error {
 	if force {
+		j.mu.Lock()
+		if j.state == "running" && j.live != nil {
+			j.live.conn.Close()
+		}
+		j.mu.Unlock()
 		if err := j.stop(0); err != nil {
 			return err
 		}
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.state == "running" || j.state == "removed" {
-		return errors.New("job is running or removed")
+	return j.removeLocked()
+}
+
+func (j *job) discard() {
+	if err := j.removeLocked(); err != nil {
+		log.Printf("cannot remove job %s: %v", j.id, err)
 	}
-	if err := os.RemoveAll(jobsRoot + j.id); err != nil {
-		return err
+}
+
+func (j *job) removeLocked() error {
+	if j.state == "removed" {
+		return nil
 	}
-	if err := os.Remove(groups + j.id); err != nil {
+	if j.state == "running" {
+		return errors.New("job is running")
+	}
+	j.state = "removing"
+	j.detach()
+	err := os.RemoveAll(jobsRoot + j.id)
+	if err == nil {
+		for i := 0; ; i++ {
+			err = os.Remove(groups + j.id)
+			if !errors.Is(err, syscall.EBUSY) || i == 100 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if err != nil && !os.IsNotExist(err) {
+		j.removed.err = err
+		close(j.removed.done)
+		j.removed = pending()
 		return err
 	}
 	j.state = "removed"
-	close(j.next.done)
 	registry.Lock()
 	delete(registry.jobs, j.id)
 	registry.Unlock()
+	j.removed.code = 0
+	if j.current != nil {
+		j.removed.code = j.current.code
+		j.removed.err = j.current.err
+	} else if j.next.err != nil {
+		j.removed.code, j.removed.err = j.next.code, j.next.err
+	}
+	close(j.next.done)
+	close(j.removed.done)
 	return nil
 }

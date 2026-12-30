@@ -24,6 +24,8 @@ struct sl_datagram {
 
 _Static_assert(sizeof(struct sl_datagram) == 4, "datagram header size");
 
+#define SL_JOBS_SOCKET "/run/listeners/jobs.sock"
+
 #ifdef __linux__
 #include <sys/socket.h>
 struct event_base;

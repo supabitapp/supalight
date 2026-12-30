@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
-	"github.com/mdlayher/vsock"
+	"golang.org/x/sys/unix"
 )
 
 type object = map[string]any
@@ -80,7 +80,7 @@ func (j *job) inspect() object {
 	return object{
 		"Id": j.id, "Image": j.image, "Name": "/" + j.name, "Path": j.args[0], "Args": j.args[1:], "Created": j.created,
 		"Config":          object{"Image": j.ref, "Cmd": j.args, "Tty": false},
-		"HostConfig":      object{"NetworkMode": j.mode},
+		"HostConfig":      object{"NetworkMode": j.mode, "AutoRemove": j.autoRemove},
 		"State":           object{"Status": j.state, "Running": j.state == "running", "ExitCode": code, "Pid": pid, "StartedAt": j.started, "FinishedAt": j.finished},
 		"NetworkSettings": object{"Networks": object{}},
 	}
@@ -126,6 +126,8 @@ func (j *job) wait(w http.ResponseWriter, r *http.Request) {
 		if j.state != "running" {
 			run = j.next
 		}
+	case "removed":
+		run = j.removed
 	default:
 		j.mu.Unlock()
 		fail(w, 400, "unsupported wait condition")
@@ -138,15 +140,38 @@ func (j *job) wait(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
-	if condition == "next-exit" {
+	if condition == "next-exit" || condition == "removed" {
 		w.(http.Flusher).Flush()
 	}
 	select {
 	case <-r.Context().Done():
 		return
 	case <-run.done:
-		json.NewEncoder(w).Encode(object{"StatusCode": run.code})
+		result := object{"StatusCode": run.code}
+		if run.err != nil {
+			result["Error"] = object{"Message": run.err.Error()}
+		}
+		json.NewEncoder(w).Encode(result)
 	}
+}
+
+func jobSignal(raw string) syscall.Signal {
+	if raw == "" {
+		return syscall.SIGKILL
+	}
+	if n, err := strconv.ParseUint(raw, 10, 8); err == nil && n <= 64 {
+		return syscall.Signal(n)
+	}
+	name := strings.TrimPrefix(strings.ToUpper(raw), "SIG")
+	switch name {
+	case "IOT":
+		return syscall.SIGABRT
+	case "CLD":
+		return syscall.SIGCHLD
+	case "POLL":
+		return syscall.SIGIO
+	}
+	return unix.SignalNum("SIG" + name)
 }
 
 func action(w http.ResponseWriter, r *http.Request) {
@@ -175,6 +200,9 @@ func action(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/vnd.docker.multiplexed-stream")
 		w.Write(j.output.logs(yes(r, "stdout"), yes(r, "stderr")))
 		return
+	case "POST attach":
+		j.attach(w, r)
+		return
 	case "POST start":
 		if r.ContentLength != 0 || len(query) != 0 {
 			fail(w, 400, "set job options at creation")
@@ -199,14 +227,8 @@ func action(w http.ResponseWriter, r *http.Request) {
 		}
 		err = j.stop(time.Duration(timeout) * time.Second)
 	case "POST kill":
-		sig := syscall.SIGKILL
-		switch query.Get("signal") {
-		case "", "SIGKILL", "KILL", "9":
-		case "SIGTERM", "TERM", "15":
-			sig = syscall.SIGTERM
-		case "SIGINT", "INT", "2":
-			sig = syscall.SIGINT
-		default:
+		sig := jobSignal(query.Get("signal"))
+		if sig == 0 {
 			fail(w, 400, "unsupported signal")
 			return
 		}
@@ -233,21 +255,6 @@ func action(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(204)
-}
-
-type hostOnly struct{ *vsock.Listener }
-
-func (l hostOnly) Accept() (net.Conn, error) {
-	for {
-		conn, err := l.Listener.Accept()
-		if err != nil {
-			return nil, err
-		}
-		if peer, ok := conn.RemoteAddr().(*vsock.Addr); ok && peer.ContextID == vsock.Host {
-			return conn, nil
-		}
-		conn.Close()
-	}
 }
 
 func main() {
@@ -285,7 +292,7 @@ func main() {
 		}
 		return
 	}
-	listener, err := vsock.FileListener(os.Stdin)
+	listener, err := net.FileListener(os.Stdin)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -317,5 +324,5 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 	}
-	log.Fatal(server.Serve(hostOnly{listener}))
+	log.Fatal(server.Serve(listener))
 }

@@ -14,7 +14,10 @@ type config struct {
 	Image      string
 	Cmd        []string
 	Entrypoint []string
-	HostConfig struct{ NetworkMode string }
+	HostConfig struct {
+		NetworkMode string
+		AutoRemove  bool
+	}
 }
 
 var namePattern = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
@@ -53,7 +56,7 @@ func defaults(v any) bool {
 
 func allowedHostOption(key string, val any) bool {
 	switch key {
-	case "NetworkMode":
+	case "NetworkMode", "AutoRemove":
 		return true
 	case "RestartPolicy":
 		if policy, ok := val.(map[string]any); ok && policy["Name"] == "no" {
@@ -63,9 +66,17 @@ func allowedHostOption(key string, val any) bool {
 	case "LogConfig":
 		return defaults(val)
 	case "ConsoleSize":
-		if a, ok := val.([]any); ok && len(a) == 2 {
-			return empty(a[0]) && empty(a[1])
+		size, ok := val.([]any)
+		if !ok || len(size) != 2 {
+			return false
 		}
+		for _, value := range size {
+			n, ok := value.(float64)
+			if !ok || n != float64(uint16(n)) {
+				return false
+			}
+		}
+		return true
 	case "MemorySwappiness":
 		return val == nil || val == float64(-1)
 	case "MaskedPaths", "ReadonlyPaths":

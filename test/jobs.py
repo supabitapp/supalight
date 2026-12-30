@@ -1,8 +1,13 @@
 import concurrent.futures
 import contextlib
+import fcntl
 import os
+import select
+import signal
+import struct
 import subprocess
 import sys
+import termios
 import time
 from pathlib import Path
 
@@ -65,6 +70,50 @@ def check_state():
         fields = "{{.State.Status}} {{.State.ExitCode}}"
         check(jobs("inspect", "-f", fields, identifier) == "exited 37", "wrong inspect state")
     rejected("start", "probe")
+
+
+def check_foreground():
+    run = [*cli, "run", "--rm", "--network=none", "--name", "foreground"]
+    command = r"printf 'out\000'; printf 'err\377' >&2; exit 37"
+    for _ in range(8):
+        result = subprocess.run([*run, IMAGE, "sh", "-ec", command], capture_output=True, timeout=10)
+        check((result.returncode, result.stdout, result.stderr) == (37, b"out\x00", b"err\xff"),
+              f"wrong fast foreground result: {result!r}")
+    result = subprocess.run([*run, "-a", "stdout", IMAGE, "sh", "-ec", command], capture_output=True, timeout=10)
+    check((result.returncode, result.stdout, result.stderr) == (37, b"out\x00", b""), "wrong attach channels")
+    command = "echo ready; head -c 16777233 /dev/zero; head -c 1048585 /dev/zero >&2; exit 37"
+    with subprocess.Popen([*run, IMAGE, "sh", "-ec", command], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, bufsize=0) as process:
+        try:
+            check(select.select([process.stdout], [], [], 5)[0] and process.stdout.readline() == b"ready\n",
+                  "missing live foreground output")
+            time.sleep(.2)
+            check(jobs("inspect", "-f", "{{.State.Running}}", "foreground") == "true",
+                  "stalled reader failed to apply backpressure")
+            out, err = process.communicate(timeout=20)
+            check(process.returncode == 37 and out == bytes(16777233) and err == bytes(1048585),
+                  "truncated foreground output")
+        finally:
+            if process.poll() is None:
+                process.kill()
+    master, slave = os.openpty()
+    with os.fdopen(master, "rb", buffering=0) as reader, os.fdopen(slave, "wb") as terminal:
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 91, 0, 0))
+        for sig in (signal.SIGINT, signal.SIGUSR1):
+            command = f"test ! -t 1; trap 'exit 37' {sig.name[3:]}; echo ready; while :; do sleep .05; done"
+            with subprocess.Popen([*run, "--detach-keys=ctrl-a,a", IMAGE, "sh", "-ec", command],
+                                  stdout=terminal, stderr=subprocess.PIPE) as process:
+                try:
+                    check(select.select([reader], [], [], 5)[0] and reader.readline().strip() == b"ready",
+                          "failed to attach from a terminal")
+                    process.send_signal(sig)
+                    _, err = process.communicate(timeout=5)
+                    check(process.returncode == 37 and not err, f"missed {sig.name}")
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+    rejected("run", "--rm", "--network=container:missing", IMAGE, "true")
+    check(not jobs("ps", "-aq"), "foreground job survived removal")
 
 
 def check_callback():
@@ -133,7 +182,7 @@ def check_images():
         subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=20)
     for image in ("local/nonroot", "local/volume"):
         rejected("create", image, "true")
-    for flag in ("--privileged", "--net=host", "--memory=128m", "--volume=/tmp", "-t", "--env=X=1"):
+    for flag in ("--privileged", "--net=host", "--memory=128m", "--volume=/tmp", "-t", "-i", "--env=X=1"):
         rejected("create", flag, IMAGE, "true")
 
 
@@ -162,6 +211,7 @@ def main():
     check(url == "unix://" + str(path) and path.stat().st_mode & 0o777 == 0o600, "job socket must be private")
     before = docker("ps", "-aq")
     check_state()
+    check_foreground()
     check_network()
     check_callback()
     check_images()

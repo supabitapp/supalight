@@ -14,8 +14,10 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "network.h"
 #include "tasks.h"
 
 enum { MAX_ARGS = 1024, MAX_ENV = 512, MAX_BYTES = 65536 };
@@ -223,14 +225,23 @@ static int listen_tasks(unsigned port, const char *ready) {
 }
 
 static int jobs(void) {
-    int fd = listen_tasks(2380, "/run/listeners/jobs");
-    if (fd < 0) return 1;
+    struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_path = SL_JOBS_SOCKET};
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    mode_t mask = umask(0177);
+    int bound = fd >= 0 && !bind(fd, (struct sockaddr *)&address, sizeof(address));
+    umask(mask);
+    if (!bound || listen(fd, 256) || mkdir("/run/listeners/jobs", 0700)) {
+        perror("jobs listener");
+        return 1;
+    }
     struct pollfd ready = {fd, POLLIN, 0};
     while (poll(&ready, 1, -1) < 0) {
         if (errno != EINTR) return 1;
     }
-    if (dup2(fd, STDIN_FILENO) < 0) return 1;
+    if (!(ready.revents & POLLIN) || dup2(fd, STDIN_FILENO) < 0) return 1;
+    if (fd != STDIN_FILENO) close(fd);
     execl("/sbin/jobs", "jobs", NULL);
+    perror("start jobs");
     return 1;
 }
 
@@ -241,6 +252,7 @@ int main(int argc, char **argv) {
             strncmp(argv[2], "sha256:", 7) || !hex_id(argv[2] + 7)) return 125;
         char config[128];
         snprintf(config, sizeof(config), "/run/tasks/%s/config", argv[2]);
+        if (signal(SIGINT, SIG_DFL) == SIG_ERR) return 125;
         return sandbox(argv + 2, config, argv[1]);
     }
     int listener = listen_tasks(2379, "/run/listeners/tasks");
