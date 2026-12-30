@@ -1,0 +1,36 @@
+--- a/daemon/delete.go
++++ b/daemon/delete.go
+@@ -5,6 +5,7 @@
+ 	"fmt"
+ 	"os"
+ 	"path"
++	"path/filepath"
+ 	"strings"
+ 	"time"
+ 
+@@ -160,6 +161,9 @@
+ 	// TODO(thaJeztah): should this be moved to the "container" itself, or possibly be delegated to the graphdriver or snapshotter?
+ 	ctr.Lock()
+ 	err := containerfs.EnsureRemoveAll(ctr.Root)
++	if err == nil {
++		err = syncDir(filepath.Dir(ctr.Root))
++	}
+ 	ctr.Unlock()
+ 	if err != nil {
+ 		err = errors.Wrap(err, "unable to remove filesystem")
+@@ -185,3 +189,15 @@
+ 	daemon.LogContainerEvent(ctr, events.ActionDestroy)
+ 	return nil
+ }
++
++func syncDir(dir string) error {
++	parent, err := os.Open(dir)
++	if err != nil {
++		return err
++	}
++	err = parent.Sync()
++	if closeErr := parent.Close(); err == nil {
++		err = closeErr
++	}
++	return err
++}

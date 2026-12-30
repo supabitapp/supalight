@@ -101,7 +101,9 @@ A first `stop --force` also starts a graceful shutdown. Only a later `.build/sup
 
 Blood manages the CLI, instance lock, data disk and sockets. It starts a separate worker that boots Linux through Apple's Virtualization framework. The worker is also a Blood program. Blood parses its settings, assembles the VM configuration and decides when the VM listens, sleeps and stops. Objective-C sources compiled into the worker keep Apple's objects, delegates and completion handlers. Only that worker loads the framework and has the virtualization entitlement. Keep `supalight`, `supalight-vm` and the `guest` directory together when moving a build. Each instance retains its own MAC address and releases its DHCP lease on normal shutdown.
 
-The guest boots Supalight's [own Linux kernel](#kernel-maintenance). The read-only Alpine system runs stock `dockerd` with [embedded containerd](https://docs.docker.com/engine/daemon/embedded-containerd/) and integrated BuildKit. This experimental Docker feature runs containerd in the daemon process. It keeps the containerd image store and omits the Kubernetes CRI service. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc.
+The guest boots Supalight's [own Linux kernel](#kernel-maintenance). The read-only Alpine system runs `dockerd` with [embedded containerd](https://docs.docker.com/engine/daemon/embedded-containerd/) and integrated BuildKit. This experimental Docker feature runs containerd in the daemon process. It keeps the containerd image store and omits the Kubernetes CRI service. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc.
+
+The guest builds `dockerd` from the Docker Engine 29.10.2 source that Alpine packages, with [one change](guest/engine.patch). Docker syncs the containers directory before it acknowledges a removal. If the sync fails, the removal fails and you can retry it. When Alpine updates Docker, the build stops until you refresh the source checksum and the patch.
 
 The guest [rebuilds the containerd task shim](guest/shim) with a [Go scheduler backport](https://go.dev/cl/873403) for a race that can stall container starts. The build also disables transparent huge pages for the shim’s Go heap with `disablethp=1`. Containers do not inherit this setting. Remove the backport when Alpine’s Go toolchain includes the [fix](https://go.dev/issue/83882). Before switching to Alpine’s packaged shim, verify it includes the fix and compare heap mappings and memory use with several containers running.
 
@@ -230,7 +232,9 @@ Expect `MemTotal` just under 1 GiB and `SwapTotal` near 3 GiB. The shell request
 
 ## Current limits
 
-Use only disposable development data and [shut down the VM gracefully](#stop-the-vm). On two earlier builds, Docker listed a deleted container again after an abrupt VM stop and reported that its writable layer was missing. We don't know whether this still happens in the current release or, if so, how often.
+[Shut down the VM gracefully](#stop-the-vm) and keep backups of data you can't recreate. An abrupt VM stop can lose unfinished writes.
+
+A container stays removed once Docker has acknowledged the removal, even if the VM stops abruptly right afterwards. The [durability test](test/durability.py) kills the VM after `docker rm`, a forced removal, an automatic removal and concurrent removals, then checks copies of the recovered disk. A removal interrupted before Docker answers can leave a container that fails to start. Remove it again.
 
 ## Breaking changes
 
@@ -300,7 +304,7 @@ Alpine updates do not update this kernel. For a security fix, change the Linux v
 
 ## Verify
 
-`make test` runs Blood tests, checks ownership and types, and runs the linter. `make guest` runs the Go tests of the [image service](guest/images) while it builds. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, task isolation, both OCI runtimes, a local image build, disk persistence, sleep and concurrent wake. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
+`make test` runs Blood tests, checks ownership and types, and runs the linter. `make guest` runs the Go tests of the [image service](guest/images) while it builds. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, task isolation, both OCI runtimes, a local image build, disk persistence, removals that survive an abrupt stop, sleep and concurrent wake. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
 
 `make test` also runs `make stream`. It builds the Blood stream transport in [stream](stream) as a static library, runs its frame fixtures, and replays generated event traces through it and through the C state machine in [guest/stream.h](guest/stream.h). Results, I/O calls and state bytes must match. `make stream-linux` builds the same package for `aarch64-linux-musl`, then links and runs the harness in an Alpine build stage. Its first run downloads a pinned LLVM archiver. `make stream-guest` runs that Linux harness inside a temporary VM.
 

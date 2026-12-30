@@ -57,6 +57,19 @@ ADD --checksum=sha256:911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467
 COPY shim /build-shim
 RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/root/go/pkg/mod sh /build-shim
 
+FROM base AS engine
+RUN apk add --no-cache go bash coreutils gcc musl-dev linux-headers libseccomp-dev btrfs-progs-dev nftables-dev patch
+ENV GOTOOLCHAIN=local
+ADD --checksum=sha256:caf374d29b3436b06a77c6878d305df061aab2c5fbac493f28ca4a5b257f5e5b https://github.com/moby/moby/archive/refs/tags/docker-v29.10.2.tar.gz /moby.tar.gz
+COPY engine.patch /engine.patch
+RUN --mount=type=cache,target=/root/.cache/go-build mkdir /src && cd /src && \
+    tar xzf /moby.tar.gz --strip-components=1 && patch -p1 </engine.patch && \
+    VERSION=29.10.2 DOCKER_GITCOMMIT=d47b4722349508a1cdad9fe684a649feedec33de DOCKER_BUILDTAGS=seccomp \
+    DISABLE_WARN_OUTSIDE_CONTAINER=1 SOURCE_DATE_EPOCH=1797984000 hack/make.sh dynbinary-daemon && \
+    install -Dm755 bundles/dynbinary-daemon/dockerd /out/usr/bin/dockerd && sha256sum /out/usr/bin/dockerd && \
+    notices=/out/usr/share/licenses/dockerd && install -Dm644 -t "$notices" LICENSE NOTICE /engine.patch && \
+    echo 'Docker Engine 29.10.2 with engine.patch, which syncs the containers directory before a removal is acknowledged.' > "$notices/SOURCE"
+
 FROM base AS system
 RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
@@ -72,6 +85,9 @@ RUN echo '277d3c58f6d26b3eeaa0e24e600a3f8c972326d5e53545f7bdefbde78ff8117b  /usr
     { echo 'Alpine shim changed. Verify https://go.dev/issue/83882 and remove or refresh the shim build.' >&2; exit 1; }
 COPY --from=shim /shim /usr/bin/containerd-shim-runc-v2
 COPY --from=shim /out/ /
+RUN dockerd --version | grep -qF 'version 29.10.2,' || \
+    { echo 'Alpine Docker changed. Refresh the engine source, its checksum and guest/engine.patch.' >&2; exit 1; }
+COPY --from=engine /out/ /
 COPY --from=kernel /boot/ /boot/
 COPY --from=kernel /lib/modules/ /lib/modules/
 COPY --from=kernel /src/flow.ko /src/swap.ko /lib/
