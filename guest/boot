@@ -138,7 +138,7 @@ can_defer() {
 
 eligible=/var/lib/supalight/engine-idle
 if [ -f "$eligible" ] && [ ! -L "$eligible" ]; then
-    if cmp -s "$eligible" /run/previous-mount && can_defer; then defer=true; fi
+    if ! "$eager" && cmp -s "$eligible" /run/previous-mount && can_defer; then defer=true; fi
     rm "$eligible"
     sync -f /var/lib
 fi
