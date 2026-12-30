@@ -168,7 +168,7 @@ static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu
     config.memorySize = mib * 1024 * 1024;
     VZLinuxBootLoader *loader = [[VZLinuxBootLoader alloc] initWithKernelURL:[guest URLByAppendingPathComponent:@"Image"]];
     loader.initialRamdiskURL = [guest URLByAppendingPathComponent:@"initrd"];
-    NSMutableString *args = [@"console=hvc0 loglevel=4 panic=-1 swiotlb=4096 rcupdate.rcu_expedited=1 "
+    NSMutableString *args = [@"console=hvc0 loglevel=4 panic=-1 swiotlb=512 rcupdate.rcu_expedited=1 "
                                "rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1" mutableCopy];
     if (VZLinuxRosettaDirectoryShare.availability == VZLinuxRosettaAvailabilityInstalled) {
         VZVirtioFileSystemDeviceConfiguration *share = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:@"rosetta"];
