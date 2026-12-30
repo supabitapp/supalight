@@ -34,6 +34,7 @@ if grep -qw supalight.swap /proc/cmdline; then
 fi
 defer=false
 eager=false
+events=false
 marker=supalight-empty-v1
 if printf %s "$marker" | cmp -s -n "${#marker}" /dev/vdb -; then
     defer=true
@@ -59,6 +60,7 @@ for arg in $(cat /proc/cmdline); do
         supalight.share=ro|supalight.share=rw)
             modprobe virtiofs
             mount -t virtiofs -o "${arg#*=},nosuid,nodev" workspace /mnt/share
+            [ "$arg" = supalight.share=rw ] || events=true
             ;;
     esac
 done
@@ -100,6 +102,9 @@ for iface in docker+ br-+; do
     iptables -t nat -A PREROUTING -i "$iface" -p tcp -d 192.0.2.254 -j DNAT --to-destination 192.0.2.254:2378
 done
 iptables -t nat -A OUTPUT -p tcp -d 192.0.2.254 -j DNAT --to-destination 192.0.2.254:2378
+if "$events" && insmod /lib/refresh.ko; then
+    while :; do /sbin/share || :; sleep 1; done &
+fi
 /sbin/network &
 echo '+memory +pids' >/sys/fs/cgroup/cgroup.subtree_control
 mkdir /sys/fs/cgroup/engine

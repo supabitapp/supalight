@@ -1,1 +1,1 @@
-obj-m := flow.o swap.o
+obj-m := flow.o swap.o refresh.o

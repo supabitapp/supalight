@@ -13,13 +13,15 @@ RUN tar -xJf /linux.tar.xz --strip-components=1 && \
     sha256sum .config && make -s -j"$KERNEL_JOBS" Image modules && \
     make -s INSTALL_MOD_STRIP=1 modules_install && \
     rm /lib/modules/*/build && install -Dm644 arch/arm64/boot/Image /boot/Image
-COPY Kbuild flow.c swap.c swap.h /src/
+COPY Kbuild flow.c swap.c swap.h refresh.c share.h /src/
 RUN make -s M=/src modules && strip --strip-debug /src/*.ko
 
 FROM base AS network
 RUN apk add --no-cache gcc musl-dev linux-headers libevent-dev nftables-dev json-c-dev
 COPY network.c network.h stream.h datagram.c routes.c /
 RUN cc -Os -std=c17 -Wall -Wextra -Werror -s /network.c /datagram.c /routes.c -levent_core -lnftables -ljson-c -o /network
+COPY share.c share.h /
+RUN cc -Os -std=c17 -Wall -Wextra -Werror -s /share.c -o /share
 
 FROM network AS tasks
 RUN apk add --no-cache libseccomp-dev jq libmnl-dev
@@ -90,8 +92,9 @@ RUN dockerd --version | grep -qF 'version 29.10.2,' || \
 COPY --from=engine /out/ /
 COPY --from=kernel /boot/ /boot/
 COPY --from=kernel /lib/modules/ /lib/modules/
-COPY --from=kernel /src/flow.ko /src/swap.ko /lib/
+COPY --from=kernel /src/flow.ko /src/swap.ko /src/refresh.ko /lib/
 COPY --from=network /network /sbin/network
+COPY --from=network /share /sbin/share
 COPY --from=tasks /task.bpf /etc/task.bpf
 COPY --from=tasks /tasks /sbin/tasks
 COPY --from=images /images /sbin/images

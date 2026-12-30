@@ -11,6 +11,7 @@ void sl_udp(int fd, int family, VZVirtioSocketConnection *lease);
 void sl_engine(int client, VZVirtioSocketConnection *socket, dispatch_block_t finished);
 void sl_forward(int client, VZVirtioSocketConnection *connection, dispatch_block_t finished);
 dispatch_source_t sl_listen(int listener, void (^receive)(int));
+void sl_watch(VZVirtioSocketDevice *device, NSString *path);
 
 @interface SLNetwork : NSObject <VZVirtioSocketListenerDelegate>
 - (instancetype)initWithDevice:(VZVirtioSocketDevice *)device hostPorts:(NSString *)ports mac:(VZMACAddress *)mac;

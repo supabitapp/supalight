@@ -27,11 +27,12 @@ Package {
                 "machine.m",
                 "ports.m",
                 "route.m",
+                "share.m",
                 "swap.m",
                 "transport.m",
             ]
             c_flags: ["-O2", "-std=c17", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"]
-            frameworks: ["CoreFoundation", "Foundation", "Virtualization"]
+            frameworks: ["CoreFoundation", "CoreServices", "Foundation", "Virtualization"]
         }
     }
 }
