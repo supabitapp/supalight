@@ -24,8 +24,17 @@ type processOptions struct {
 	custom     bool
 }
 
+type attachOptions struct {
+	AttachStdin  bool
+	AttachStdout bool
+	AttachStderr bool
+}
+
 type config struct {
 	processOptions
+	attachOptions
+	OpenStdin  bool
+	StdinOnce  bool
 	user       *userLaunch
 	User       string
 	Image      string
@@ -135,7 +144,8 @@ func decode(r io.Reader) (config, error) {
 	}
 	for key, v := range fields {
 		switch key {
-		case "Image", "Cmd", "Entrypoint", "Env", "WorkingDir", "User", "AttachStdout", "AttachStderr":
+		case "Image", "Cmd", "Entrypoint", "Env", "WorkingDir", "User",
+			"AttachStdout", "AttachStderr", "AttachStdin", "OpenStdin", "StdinOnce":
 			continue
 		case "NetworkingConfig":
 			if defaultEndpoints(cfg.HostConfig.NetworkMode, v) {
@@ -152,6 +162,12 @@ func decode(r io.Reader) (config, error) {
 		}
 		if !empty(v) {
 			return cfg, fmt.Errorf("unsupported option %s", key)
+		}
+	}
+	if cfg.OpenStdin || cfg.AttachStdin || cfg.StdinOnce {
+		if !cfg.OpenStdin || !cfg.AttachStdin || !cfg.StdinOnce || !cfg.HostConfig.AutoRemove ||
+			(!cfg.AttachStdout && !cfg.AttachStderr) || !defaultUser(cfg.User) {
+			return cfg, errors.New("job stdin requires --rm -i, the default root user and attached stdout or stderr")
 		}
 	}
 	mode := cfg.HostConfig.NetworkMode

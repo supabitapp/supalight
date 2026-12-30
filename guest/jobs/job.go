@@ -87,6 +87,7 @@ type job struct {
 	state                      string
 	current, next, removed     *attempt
 	autoRemove                 bool
+	streams                    attachOptions
 	live                       *attachment
 	init                       *os.Process
 	started, finished          time.Time
@@ -172,7 +173,7 @@ func create(ctx context.Context, name string, cfg config, image string, args []s
 	}
 	j := &job{
 		id: id, name: name, ref: cfg.Image, image: image, args: args, mode: cfg.HostConfig.NetworkMode,
-		options: cfg.processOptions, user: cfg.User, extraHosts: cfg.HostConfig.ExtraHosts,
+		options: cfg.processOptions, user: cfg.User, extraHosts: cfg.HostConfig.ExtraHosts, streams: cfg.attachOptions,
 		created: time.Now().UTC(), state: "created", next: pending(), removed: pending(), autoRemove: cfg.HostConfig.AutoRemove,
 	}
 	registry.jobs[id] = j
@@ -249,6 +250,23 @@ func (j *job) failedStart(err error) {
 	close(failed.done)
 }
 
+func (j *job) startProcess(cmd *exec.Cmd) error {
+	a := j.live
+	if j.streams.AttachStdin {
+		if a == nil {
+			return errors.New("attach stdin before starting the job")
+		}
+		w, err := cmd.StdinPipe()
+		if err != nil {
+			return err
+		}
+		a.stdin = w
+	}
+	cmd.Stdout = stream{&j.output, 1, a}
+	cmd.Stderr = stream{&j.output, 2, a}
+	return cmd.Start()
+}
+
 func (j *job) launch(netns *os.File, hosts []string) error {
 	if len(hosts) > 0 {
 		if err := os.WriteFile(jobsRoot+j.id+"/hosts", hostsFile(hosts), 0644); err != nil {
@@ -280,13 +298,11 @@ func (j *job) launch(netns *os.File, hosts []string) error {
 	args = append(args, j.args...)
 	cmd := exec.Command("/sbin/tasks", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(group.Fd())}
-	cmd.Stdout = stream{&j.output, 1, j.live}
-	cmd.Stderr = stream{&j.output, 2, j.live}
 	cmd.ExtraFiles = []*os.File{w}
 	if netns != nil {
 		cmd.ExtraFiles = append(cmd.ExtraFiles, netns)
 	}
-	err = cmd.Start()
+	err = j.startProcess(cmd)
 	w.Close()
 	if err != nil {
 		return err
@@ -296,6 +312,9 @@ func (j *job) launch(netns *os.File, hosts []string) error {
 	}
 	r.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if err := json.NewDecoder(r).Decode(&info); err != nil {
+		if j.streams.AttachStdin {
+			j.live.stdin.Close()
+		}
 		cmd.Process.Kill()
 		cmd.Wait()
 		return errors.New("sandbox did not start, check job logs")
@@ -320,6 +339,9 @@ func (j *job) launch(netns *os.File, hosts []string) error {
 }
 
 func (j *job) reap(cmd *exec.Cmd) {
+	if a := j.live; a != nil && a.stdin != nil {
+		a.inputDone.Go(a.copyInput)
+	}
 	cmd.Wait()
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -383,7 +405,7 @@ func (j *job) remove(force bool) error {
 	if force {
 		j.mu.Lock()
 		if j.state == "running" && j.live != nil {
-			j.live.conn.Close()
+			j.live.close()
 		}
 		j.mu.Unlock()
 		if err := j.stop(0); err != nil {

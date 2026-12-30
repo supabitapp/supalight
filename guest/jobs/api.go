@@ -101,9 +101,14 @@ func (j *job) inspect() object {
 	if j.init != nil {
 		pid = j.init.Pid
 	}
+	cfg := object{"Image": j.ref, "Cmd": j.args, "Env": j.options.Env, "WorkingDir": j.options.WorkingDir, "User": j.user, "Tty": false}
+	if j.streams.AttachStdin {
+		cfg["OpenStdin"], cfg["AttachStdin"], cfg["StdinOnce"] = true, true, true
+		cfg["AttachStdout"], cfg["AttachStderr"] = j.streams.AttachStdout, j.streams.AttachStderr
+	}
 	return object{
 		"Id": j.id, "Image": j.image, "Name": "/" + j.name, "Path": j.args[0], "Args": j.args[1:], "Created": j.created,
-		"Config":          object{"Image": j.ref, "Cmd": j.args, "Env": j.options.Env, "WorkingDir": j.options.WorkingDir, "User": j.user, "Tty": false},
+		"Config":          cfg,
 		"HostConfig":      object{"NetworkMode": j.mode, "AutoRemove": j.autoRemove, "ExtraHosts": j.extraHosts},
 		"State":           object{"Status": j.state, "Running": j.state == "running", "ExitCode": code, "Pid": pid, "StartedAt": j.started, "FinishedAt": j.finished},
 		"NetworkSettings": object{"Networks": object{}},

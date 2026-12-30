@@ -104,7 +104,7 @@ One-shot tasks use a private `run.sock` and never appear in `docker ps`. Use the
 
 ## Manage short-lived jobs
 
-Point the Docker CLI at the socket printed by `.build/supalight jobs` to run non-interactive Linux ARM64 containers. The Docker CLI can create, start, inspect, list, wait for, stop, kill and remove jobs. The jobs socket has its own container list.
+Point the Docker CLI at the socket printed by `.build/supalight jobs` to run short-lived Linux ARM64 containers. The Docker CLI can create, start, inspect, list, wait for, stop, kill and remove jobs. The jobs socket has its own container list.
 
 You can ping the jobs API and list jobs without starting Docker. A job starts Docker if it can't [reuse an image](#reuse-an-image-without-docker) prepared by a one-shot task or another job. The first request on the regular Docker socket also starts Docker. Use that socket to pull or build the image first.
 
@@ -119,7 +119,22 @@ echo "$?"
 
 In the foreground, the CLI streams `out` to stdout and `err` to stderr. The last command prints `37`, the job's exit code. `--rm` removes the job, its files and its logs on exit.
 
-Use `docker run -a stdout` or `-a stderr` to select one stream. One client can [attach](guest/jobs/attach.go) at startup with `docker run` or `docker start -a`. Disconnecting alone leaves the job running. If the service can't write an output frame within 15 seconds, it closes the stream and reports an error.
+Use `docker run -a stdout` or `-a stderr` to select one output stream. One client can [attach](guest/jobs/attach.go) at startup with `docker run` or, for output only, `docker start -a`.
+
+To pipe input to a foreground job, use `docker run --rm -i` as the default root user. Keep at least one output stream attached. The Docker CLI attaches both stdout and stderr by default.
+
+With the Linux ARM64 Node image stored in this instance, this command prints `arm64`.
+
+```sh
+printf '%s\n' 'console.log(process.arch)' |
+  docker --host "$jobs_host" run --rm -i --pull=never --network=none node:22.23.3-bookworm-slim node -
+```
+
+Closing stdin still lets the job send output. Disconnecting does not cancel the job. If a write to the client fails or exceeds the 15-second deadline per output frame, the service closes the attachment and stdin.
+
+A disconnect or output failure can leave the program with only part of the input followed by a normal end of file. `docker run` may report an error or return the program's exit code. If you need the entire input, have the program check its expected length or checksum.
+
+Use the regular Docker socket for a TTY (`-t`) or a second attachment. You also need it for stdin with `-d`, without `--rm` or as a non-root user.
 
 To run in the background and read the logs later, use `-d` and omit `--rm`.
 
@@ -162,7 +177,7 @@ Jobs accept up to 64 extra host entries. Jobs with entries mount a read-only `/e
 
 The jobs socket does not support a symbolic link at `/etc/hosts` when a job supplies or inherits host entries, even if it runs as root. Use the full Docker socket in that case. Without host entries, Supalight leaves `/etc/hosts` in place, so it can remain a symbolic link.
 
-Use `--user` to run a job without root. Give a name from the image's `/etc/passwd` or a numeric ID, such as `--user node` or `--user 1000`. To choose the group, append a colon and a group name from the image's `/etc/group` or a numeric ID, as in `--user 1000:1000`. Numeric IDs need no entry in either file. Without a group in the request, the job gets the group of its passwd entry. An ID without an entry gets group 0, as in Docker. The job runs with that kernel user ID, that single group ID and no capabilities. `--user root`, `--user 0`, `--user 0:0` and `--user root:root` run the job as root, the same as without `--user`.
+For jobs without stdin, use `--user` to run without root. Give a name from the image's `/etc/passwd` or a numeric ID, such as `--user node` or `--user 1000`. To choose the group, append a colon and a group name from the image's `/etc/group` or a numeric ID, as in `--user 1000:1000`. Numeric IDs need no entry in either file. Without a group in the request, the job gets the group of its passwd entry. An ID without an entry gets group 0, as in Docker. The job runs with that kernel user ID, that single group ID and no capabilities. `--user root`, `--user 0`, `--user 0:0` and `--user root:root` run the job as root, the same as without `--user`.
 
 A job with a non-root user is the exception to the `HOME` rule above. Its `HOME` comes from the passwd entry unless the job or image sets a non-empty value. An ID without an entry, or an entry with an empty home, gets `HOME=/`.
 
@@ -179,7 +194,7 @@ Creation refuses a user who belongs to additional groups unless you name one gro
 
 After an interrupted start, check `docker ps -a` on the jobs socket for a job left in `created`. Remove unused jobs with `docker rm`. Even an exited job keeps the VM awake. An instance can hold 256 jobs. `docker logs` returns a snapshot of up to 1 MiB of recent combined output. Explicitly stopping Supalight discards all jobs, their files and their logs.
 
-Use `.build/supalight socket` for durable containers, Compose, builds, non-root images, volumes, ports, resource limits, health checks, stdin (`-i`), TTYs (`-t`), attaching to running containers, `docker logs -f` and translated images. The jobs socket implements a subset of Docker API v1.48. It never routes a container operation to the full engine.
+Use `.build/supalight socket` for durable containers, Compose, builds, non-root images, volumes, ports, resource limits, health checks, attaching to running containers, `docker logs -f` and translated images. The jobs socket implements a subset of Docker API v1.48. It never routes a container operation to the full engine.
 
 ### Reuse an image without Docker
 

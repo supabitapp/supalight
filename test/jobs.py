@@ -114,6 +114,12 @@ def check_foreground():
                     if process.poll() is None:
                         process.kill()
     rejected("run", "--rm", "--network=container:missing", IMAGE, "true")
+    data = b"one\x00two\n\xff"
+    command = "test ! -t 0; cat; echo done >&2; exit 37"
+    result = subprocess.run([*run, "-i", "--pull=never", IMAGE, "sh", "-ec", command],
+                            input=data, capture_output=True, timeout=10)
+    check((result.returncode, result.stdout, result.stderr) == (37, data, b"done\n"),
+          f"wrong foreground stdin result: {result!r}")
     check(not jobs("ps", "-aq"), "foreground job survived removal")
 
 
