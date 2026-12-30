@@ -8,7 +8,20 @@ priv const DATA: u16 = 0x8000
 priv const STOP: u16 = 0xfffe
 priv const ACK: u16 = 0xffff
 
+priv const WIRE_READ: u32 = 0
+priv const WIRE_WRITE: u32 = 1
+priv const LOCAL_READ: u32 = 2
+priv const LOCAL_WRITE: u32 = 3
+priv const EVENTS: u32 = 4
+priv const ROUNDS: u32 = 32
+
+priv const AGAIN: i64 = -1
+priv const INTERRUPTED: i64 = -2
+priv const RESET: i64 = -3
+priv const PIPE: i64 = -4
+
 priv const SHUT_READ: u32 = 0
+priv const SHUT_WRITE: u32 = 1
 
 @repr(C)
 pub struct Stream {
@@ -77,6 +90,13 @@ priv fn Stream.admit(mut s: Stream, frame: Frame) -> bool {
     true
 }
 
+priv fn Stream.queue(mut s: Stream, header: u16, payload: u64) {
+    s.output[0] = (header >> 8).to_u8()
+    s.output[1] = header.to_u8()
+    s.offset = 0
+    s.length = HEADER + payload
+}
+
 priv fn moved(count: i64, limit: u64) -> u64 {
     assert count <= limit.to_i64()
     count.to_u64()
@@ -109,7 +129,95 @@ priv fn Stream.receive(mut s: Stream) -> i64 needs { Io } {
     count
 }
 
+priv fn Stream.advance(mut s: Stream, event: u32) -> i64 needs { Io } {
+    if event == WIRE_READ { return s.receive() }
+    if event == WIRE_WRITE {
+        let count = Io.write(s.wire, s.output[s.offset..s.offset + s.length])
+        if count > 0 {
+            let size = moved(count, s.length)
+            s.offset = s.offset + size
+            s.length = s.length - size
+        }
+        return count
+    }
+    if event == LOCAL_READ {
+        if s.got_stop { return 1 }
+        let limit = std.num.min(WINDOW - s.outstanding, GRANT)
+        let count = Io.read(s.local, mut s.output[HEADER..HEADER + limit])
+        if count == RESET { count = 0 }
+        if count < 0 { return count }
+        let size = moved(count, limit)
+        s.sent_fin = size == 0
+        s.outstanding = s.outstanding + size
+        s.queue(DATA | size.to_u16(), size)
+        return 1
+    }
+    let limit = std.num.min(WINDOW - s.head, s.buffered)
+    let count = Io.write(s.local, s.input[s.head..s.head + limit])
+    if count > 0 {
+        let size = moved(count, limit)
+        s.head = (s.head + size) % WINDOW
+        s.buffered = s.buffered - size
+        s.consumed = s.consumed + size
+    } else if count == PIPE || count == RESET {
+        s.local_shutdown = true
+        s.stop_pending = true
+        return 1
+    }
+    count
+}
+
+priv fn Stream.interests(mut s: Stream) -> u32 needs { Io } {
+    let mask: u32 = if s.buffered > 0 && !s.local_shutdown { 1 << LOCAL_WRITE } else { 0 }
+    if s.wire_eof && !(s.got_fin && s.sent_fin) { return mask }
+    if s.got_fin && s.buffered == 0 && !s.local_shutdown {
+        Io.shut(s.local, SHUT_WRITE)
+        s.local_shutdown = true
+    }
+    if s.length == 0 && s.stop_pending && !s.got_fin {
+        s.queue(STOP, 0)
+        s.stop_pending = false
+    } else if s.length == 0 && s.got_stop && !s.sent_fin {
+        s.queue(DATA, 0)
+        s.sent_fin = true
+    } else if s.length == 0 && !s.got_fin && !s.local_shutdown && s.consumed >= GRANT {
+        s.queue(ACK, 0)
+        s.consumed = s.consumed - GRANT
+    }
+    if s.sent_fin && s.got_fin && s.length == 0 && !s.wire_shutdown {
+        Io.shut(s.wire, SHUT_WRITE)
+        s.wire_shutdown = true
+    }
+    if !s.wire_eof { mask = mask | (1 << WIRE_READ) }
+    if s.length > 0 {
+        mask = mask | (1 << WIRE_WRITE)
+    } else if !s.sent_fin && s.outstanding < WINDOW {
+        mask = mask | (1 << LOCAL_READ)
+    }
+    mask
+}
+
 @export("sl_receive") pub fn receive(mut s: Stream) -> i64 needs { Io } {
     assert s.sound()
     s.receive()
+}
+
+@export("sl_pump") pub fn pump(mut s: Stream) -> u32 needs { Io } {
+    assert s.sound()
+    let blocked: u32 = 0
+    for _ in 0..ROUNDS {
+        let mask = s.interests()
+        if (mask & ~blocked) == 0 { return mask }
+        for event in 0..EVENTS {
+            if (mask & ~blocked & (1 << event)) == 0 { continue }
+            let count = s.advance(event)
+            if count == INTERRUPTED { continue }
+            if count == AGAIN {
+                blocked = blocked | (1 << event)
+            } else if count <= 0 {
+                return 0
+            }
+        }
+    }
+    s.interests()
 }

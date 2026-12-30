@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "../stream.h"
 #include "env.h"
 #include <errno.h>
@@ -6,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 
 enum { WIRE = 3, LOCAL = 4, GRANT = 16384, WINDOW = 4 * GRANT, DATA = 0x8000, STOP = 0xfffe, ACK = 0xffff };
 enum { READ, WRITE, SHUT };
@@ -47,6 +49,7 @@ struct env {
 struct engine {
     const char *name;
     long (*receive)(void *state);
+    unsigned (*pump)(void *state);
     bool traps;
 };
 
@@ -203,15 +206,26 @@ static long blood_receive(void *state) {
     return count;
 }
 
+static unsigned blood_pump(void *state) {
+    unsigned mask = sl_pump(state);
+    trapped = blood_last_trap_code();
+    return mask;
+}
+
 static long old_receive(void *state) {
     long count = reference_receive(state);
     trapped = 0;
     return count < 0 ? env->failure : count;
 }
 
+static unsigned old_pump(void *state) {
+    trapped = 0;
+    return reference_pump(state);
+}
+
 static const struct engine engines[] = {
-    {"reference", old_receive, false},
-    {"blood", blood_receive, true},
+    {"reference", old_receive, old_pump, false},
+    {"blood", blood_receive, blood_pump, true},
 };
 static struct run runs[2];
 static const char *fixture;
@@ -244,6 +258,17 @@ static long receive(struct run *run) {
     long count = run->engine->receive(&run->state);
     EXPECT(!trapped);
     return count;
+}
+
+static unsigned pump(struct run *run) {
+    env = &run->env;
+    unsigned mask = run->engine->pump(&run->state);
+    EXPECT(!trapped);
+    return mask;
+}
+
+static bool sent(struct run *run, const char *bytes, size_t size) {
+    return run->env.ends[0].sent_size == size && !memcmp(run->env.ends[0].sent, bytes, size);
 }
 
 static void fragmented(struct run *run) {
@@ -382,11 +407,121 @@ static void trap_then_valid(struct run *run) {
     EXPECT(trapped && count == 0 && !env->calls);
 
     s = fresh(run, 7);
-    data(8);
-    count = receive(run);
-    printf("trap: the next valid request returned %ld, code %d\n", count, trapped);
-    EXPECT(count == 2 && s->remaining == 8);
-    EXPECT(receive(run) == 8 && s->buffered == 8);
+    s->consumed = 2 * WINDOW;
+    unsigned mask = run->engine->pump(s);
+    printf("trap: sl_pump on impossible credit returned %u, code %d, %zu I/O calls, %zu bytes sent (%s)\n",
+        mask, trapped, env->calls, env->ends[0].sent_size, blood_last_trap_msg());
+    EXPECT(trapped && mask == 0);
+    EXPECT(!env->calls && !env->ends[0].sent_size && !s->length && s->consumed == 2 * WINDOW);
+
+    mask = run->engine->pump(NULL);
+    EXPECT(trapped && mask == 0 && !env->calls);
+
+    s = fresh(run, 7);
+    data(GRANT);
+    EXPECT(receive(run) == 2 && s->remaining == GRANT);
+    mask = pump(run);
+    printf("trap: the next valid request returned %u, code %d, delivered %zu bytes and granted %zu\n",
+        mask, trapped, env->delivered, env->ends[0].sent_size / 2 * GRANT);
+    EXPECT(mask == (1 << SL_WIRE_READ | 1 << SL_LOCAL_READ));
+    EXPECT(env->delivered == GRANT && !s->consumed && sent(run, "\xff\xff", 2));
+}
+
+static void credit_flow(struct run *run) {
+    sl_Stream *s = fresh(run, 8);
+    s->outstanding = WINDOW - 5;
+    env->pending = 100;
+    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(s->outstanding == WINDOW && env->pending == 95);
+    EXPECT(env->ends[0].sent_size == 7 && !memcmp(env->ends[0].sent, "\x80\x05", 2));
+
+    s = fresh(run, 8);
+    data(GRANT - 1);
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_READ));
+    EXPECT(s->consumed == GRANT - 1 && !env->ends[0].sent_size);
+    data(1);
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_READ));
+    EXPECT(!s->consumed && sent(run, "\xff\xff", 2));
+
+    s = fresh(run, 8);
+    env->ends[1].writable = 0;
+    for (int i = 0; i < 4; ++i) data(GRANT);
+    emit(DATA + 1);
+    EXPECT(pump(run) == 0);
+    EXPECT(s->buffered == WINDOW && !env->ends[0].sent_size);
+}
+
+static void close_ordering(struct run *run) {
+    sl_Stream *s = fresh(run, 9);
+    env->ends[1].eof = true;
+    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(s->sent_fin && sent(run, "\x80\x00", 2));
+    EXPECT(!env->ends[0].shut[1] && !env->ends[1].shut[1]);
+    data(3);
+    emit(DATA);
+    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(env->delivered == 3 && env->ends[1].shut[1] == 1 && env->ends[0].shut[1] == 1);
+    env->ends[0].eof = true;
+    EXPECT(pump(run) == 0);
+
+    s = fresh(run, 9);
+    emit(DATA);
+    env->pending = 3;
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_READ));
+    EXPECT(s->got_fin && env->ends[1].shut[1] == 1 && !env->ends[0].shut[1]);
+    EXPECT(env->ends[0].sent_size == 5 && !memcmp(env->ends[0].sent, "\x80\x03", 2));
+    env->ends[1].eof = true;
+    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(env->ends[0].shut[1] == 1 && !memcmp(env->ends[0].sent + 5, "\x80\x00", 2));
+
+    s = fresh(run, 9);
+    emit(DATA);
+    env->ends[1].eof = true;
+    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(s->sent_fin && s->got_fin && env->ends[1].shut[1] == 1 && env->ends[0].shut[1] == 1);
+    env->ends[0].eof = true;
+    EXPECT(pump(run) == 0);
+}
+
+static void rejection(struct run *run) {
+    sl_Stream *s = fresh(run, 10);
+    data(10);
+    env->ends[1].write_fault = EPIPE;
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_READ));
+    EXPECT(s->local_shutdown && !env->delivered && sent(run, "\xff\xfe", 2));
+
+    s = fresh(run, 10);
+    env->pending = 10;
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_READ));
+    emit(STOP);
+    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(s->got_stop && s->sent_fin && env->ends[0].sent_size == 14);
+    EXPECT(!memcmp(env->ends[0].sent + 12, "\x80\x00", 2));
+    EXPECT(env->ends[1].shut[0] == STOP_SHUTDOWNS);
+}
+
+static void stalls(struct run *run) {
+    sl_Stream *s = fresh(run, 11);
+    env->pending = 3 * GRANT;
+    env->ends[0].writable = 0;
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_WIRE_WRITE));
+    EXPECT(s->outstanding == GRANT && s->length == GRANT + 2 && env->pending == 2 * GRANT);
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_WIRE_WRITE));
+    EXPECT(s->outstanding == GRANT && env->pending == 2 * GRANT);
+    env->ends[0].writable = 7;
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_WIRE_WRITE));
+    EXPECT(s->offset == 7 && s->length == GRANT - 5);
+    env->ends[0].writable = UNLIMITED;
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_READ));
+    EXPECT(s->outstanding == 3 * GRANT && !env->pending && env->forwarded == 3 * GRANT);
+
+    s = fresh(run, 11);
+    env->ends[1].readable = 0;
+    env->ends[1].read_fault = EINTR;
+    env->ends[0].read_fault = EINTR;
+    data(4);
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_READ));
+    EXPECT(env->delivered == 4 && s->consumed == 4);
 }
 
 static const struct { const char *name; void (*body)(struct run *run); } fixtures[] = {
@@ -396,7 +531,259 @@ static const struct { const char *name; void (*body)(struct run *run); } fixture
     {"exact credit limits", credit_limits},
     {"oversized frames", oversized},
     {"trap then valid request", trap_then_valid},
+    {"credit flow", credit_flow},
+    {"close ordering", close_ordering},
+    {"rejection", rejection},
+    {"stalls", stalls},
 };
+
+enum fault {
+    CLEAN, BAD_HEADER, OVERSIZED, UNEARNED_ACK, OVER_WINDOW, DATA_AFTER_FIN, STOP_TWICE,
+    WIRE_EOF, EOF_IN_HEADER, EOF_IN_PAYLOAD, READ_ERROR, WRITE_ERROR, FAULTS
+};
+
+struct plan {
+    uint64_t random;
+    uint32_t seed;
+    bool guest, ragged, silent;
+    size_t outbound, inbound;
+    unsigned stall[2][2];
+    struct { unsigned end, operation, from, until; } freeze;
+    unsigned local_eof, peer_fin, local_reject, peer_stop;
+    int reject_error;
+    enum fault fault;
+    unsigned fault_at, fault_end;
+    int fault_error;
+};
+
+struct tally {
+    size_t traces, events, calls, stalls, clean, aborted, capped;
+    size_t local_first, peer_first, together, stopped, rejected;
+};
+
+static void inject(struct plan *plan) {
+    plan->silent = plan->fault < READ_ERROR;
+    switch (plan->fault) {
+    case BAD_HEADER:
+        emit(roll(&plan->random, DATA));
+        break;
+    case OVERSIZED:
+        emit(DATA + GRANT + 1 + roll(&plan->random, STOP - DATA - GRANT - 1));
+        payload(32);
+        break;
+    case UNEARNED_ACK:
+        for (int i = 0; i < 5; ++i) emit(ACK);
+        break;
+    case OVER_WINDOW:
+        for (int i = 0; i < 5; ++i) data(GRANT);
+        break;
+    case DATA_AFTER_FIN:
+        emit(DATA);
+        data(1);
+        break;
+    case STOP_TWICE:
+        emit(STOP);
+        emit(STOP);
+        break;
+    case EOF_IN_HEADER:
+        push(DATA >> 8);
+        env->ends[0].eof = true;
+        break;
+    case EOF_IN_PAYLOAD:
+        emit(DATA + 100);
+        payload(10);
+        env->ends[0].eof = true;
+        break;
+    case WIRE_EOF:
+        env->ends[0].eof = true;
+        break;
+    case READ_ERROR:
+        env->ends[plan->fault_end].read_fault = plan->fault_error;
+        break;
+    case WRITE_ERROR:
+        env->ends[plan->fault_end].write_fault = plan->fault_error;
+        break;
+    case CLEAN:
+    case FAULTS:
+        break;
+    }
+}
+
+static void churn(struct plan *plan, unsigned event) {
+    for (unsigned i = 0; i < 2; ++i) {
+        size_t *budgets[] = {&env->ends[i].readable, &env->ends[i].writable};
+        for (unsigned j = 0; j < 2; ++j) {
+            bool frozen = plan->freeze.end == i && plan->freeze.operation == j &&
+                plan->freeze.from <= event && event < plan->freeze.until;
+            bool stalled = roll(&plan->random, 100) < plan->stall[i][j];
+            uint64_t kind = roll(&plan->random, 3), small = 1 + roll(&plan->random, 8);
+            size_t large = 1 + roll(&plan->random, 3 * GRANT);
+            *budgets[j] = frozen || stalled ? 0 : !plan->ragged || !kind ? UNLIMITED : kind == 1 ? small : large;
+        }
+    }
+    if (plan->outbound) {
+        size_t size = 1 + roll(&plan->random, 2 * GRANT);
+        if (size > plan->outbound) size = plan->outbound;
+        env->pending += size;
+        plan->outbound -= size;
+    } else if (event >= plan->local_eof) {
+        env->ends[1].eof = true;
+    }
+    if (event == plan->local_reject) env->ends[1].write_fault = plan->reject_error;
+    struct peer *peer = &env->peer;
+    for (uint64_t frames = plan->silent ? 0 : 1 + roll(&plan->random, 4); frames; --frames) {
+        if (peer->unacked >= GRANT && roll(&plan->random, 3)) {
+            emit(ACK);
+            peer->unacked -= GRANT;
+        } else if (plan->peer_stop && event >= plan->peer_stop && !peer->sent_stop && peer->unacked) {
+            emit(STOP);
+            peer->sent_stop = true;
+        } else if (peer->sent_fin) {
+            break;
+        } else if (peer->stopped || (!plan->inbound && event >= plan->peer_fin)) {
+            emit(DATA);
+            peer->sent_fin = true;
+        } else if (plan->inbound && peer->credit) {
+            size_t size = 1 + roll(&plan->random, GRANT);
+            if (size > plan->inbound) size = plan->inbound;
+            if (size > peer->credit) size = peer->credit;
+            data(size);
+            peer->credit -= size;
+            plan->inbound -= size;
+        }
+    }
+    if (peer->sent_fin && peer->finished) env->ends[0].eof = true;
+    if (plan->fault && event == plan->fault_at) inject(plan);
+}
+
+static bool trace(struct plan plan, const char *name, struct tally *tally) {
+    enum { LIMIT = 800 };
+    struct plan plans[2] = {plan, plan};
+    bool open[2] = {!plan.guest, !plan.guest};
+    unsigned mask = 1, event = 0, sent_fin = 0, got_fin = 0;
+    sl_Stream *s = &runs[0].state;
+    for (int i = 0; i < 2; ++i) {
+        fresh(&runs[i], plan.seed);
+        env->ragged = plan.ragged;
+    }
+    while (mask && event < LIMIT) {
+        event++;
+        for (int i = 0; i < 2; ++i) {
+            sl_Stream *state = &runs[i].state;
+            env = &runs[i].env;
+            churn(&plans[i], event);
+            mask = 1;
+            if (!open[i]) {
+                long count = runs[i].engine->receive(state);
+                note(count);
+                if (trapped) break;
+                if (count == SL_IO_AGAIN || count == SL_IO_INTERRUPTED) continue;
+                if (count <= 0 || state->wire_eof || state->got_fin) mask = 0;
+                else open[i] = state->buffered;
+            }
+            if (open[i]) mask = runs[i].engine->pump(state);
+            note(mask);
+            if (trapped) break;
+        }
+        const char *difference = trapped ? blood_last_trap_msg() :
+            runs[0].env.log != runs[1].env.log || runs[0].env.calls != runs[1].env.calls ? "I/O and results differ" :
+            memcmp(s, &runs[1].state, sizeof(*s)) ? "state differs" : NULL;
+        if (difference) {
+            printf("FAIL trace %s seed %u event %u: %s\n", name, plan.seed, event, difference);
+            return false;
+        }
+        if (!sent_fin && s->sent_fin) sent_fin = event;
+        if (!got_fin && s->got_fin) got_fin = event;
+    }
+    bool clean = !mask && s->sent_fin && s->got_fin && s->wire_eof;
+    tally->traces++;
+    tally->events += event;
+    tally->calls += runs[0].env.calls;
+    tally->stalls += runs[0].env.stalls;
+    tally->clean += clean;
+    tally->capped += mask != 0;
+    tally->aborted += !mask && !clean;
+    tally->local_first += sent_fin && got_fin && sent_fin < got_fin;
+    tally->peer_first += sent_fin && got_fin && got_fin < sent_fin;
+    tally->together += sent_fin && sent_fin == got_fin;
+    tally->stopped += s->got_stop;
+    tally->rejected += runs[0].env.peer.stopped;
+    return true;
+}
+
+static const struct { const char *name; struct plan plan; } scenarios[] = {
+    {"echo", {.outbound = 200000, .inbound = 200000}},
+    {"idle close", {.outbound = 0}},
+    {"wire write stall", {.outbound = 300000, .inbound = 50000, .freeze = {0, WRITE, 4, 90}}},
+    {"wire read stall", {.outbound = 50000, .inbound = 300000, .freeze = {0, READ, 4, 90}}},
+    {"local write stall", {.outbound = 50000, .inbound = 400000, .freeze = {1, WRITE, 4, 120}}},
+    {"local read stall", {.outbound = 300000, .inbound = 50000, .freeze = {1, READ, 4, 90}}},
+    {"intermittent stalls", {.outbound = 300000, .inbound = 300000, .stall = {{50, 50}, {50, 50}}}},
+    {"local rejection", {.outbound = 100000, .inbound = 300000, .local_reject = 6, .reject_error = EPIPE}},
+    {"local reset", {.outbound = 100000, .inbound = 300000, .local_reject = 6, .reject_error = ECONNRESET}},
+    {"peer rejection", {.outbound = 300000, .inbound = 100000, .peer_stop = 6}},
+    {"both reject", {.outbound = 300000, .inbound = 300000, .local_reject = 6, .reject_error = EPIPE, .peer_stop = 6}},
+    {"half-close local first", {.outbound = 1000, .inbound = 300000}},
+    {"half-close peer first", {.outbound = 300000, .inbound = 1000}},
+    {"simultaneous close", {.outbound = 60000, .inbound = 60000, .local_eof = 40, .peer_fin = 40}},
+    {"simultaneous empty close", {.local_eof = 3, .peer_fin = 3}},
+    {"bad header", {.outbound = 100000, .inbound = 100000, .fault = BAD_HEADER, .fault_at = 5}},
+    {"oversized frame", {.outbound = 100000, .inbound = 100000, .fault = OVERSIZED, .fault_at = 5}},
+    {"unearned ack", {.outbound = 100000, .inbound = 100000, .fault = UNEARNED_ACK, .fault_at = 5}},
+    {"over window", {.inbound = 100000, .freeze = {1, WRITE, 1, 800}, .fault = OVER_WINDOW, .fault_at = 3}},
+    {"data after fin", {.outbound = 100000, .inbound = 100000, .fault = DATA_AFTER_FIN, .fault_at = 5}},
+    {"stop twice", {.outbound = 100000, .inbound = 100000, .fault = STOP_TWICE, .fault_at = 5}},
+    {"wire eof", {.outbound = 100000, .inbound = 100000, .fault = WIRE_EOF, .fault_at = 5}},
+    {"eof in header", {.outbound = 100000, .inbound = 100000, .fault = EOF_IN_HEADER, .fault_at = 5}},
+    {"eof in payload", {.outbound = 100000, .inbound = 100000, .fault = EOF_IN_PAYLOAD, .fault_at = 5}},
+    {"wire read error", {.outbound = 100000, .inbound = 100000, .fault = READ_ERROR, .fault_at = 5, .fault_error = EIO}},
+    {"wire read reset", {.outbound = 100000, .inbound = 100000, .fault = READ_ERROR, .fault_at = 5, .fault_error = ECONNRESET}},
+    {"wire write error", {.outbound = 100000, .inbound = 100000, .fault = WRITE_ERROR, .fault_at = 5, .fault_error = EIO}},
+    {"wire write pipe", {.outbound = 100000, .inbound = 100000, .fault = WRITE_ERROR, .fault_at = 5, .fault_error = EPIPE}},
+    {"local read error", {.outbound = 100000, .inbound = 100000, .fault = READ_ERROR, .fault_at = 5, .fault_end = 1, .fault_error = EIO}},
+    {"local read reset", {.outbound = 100000, .inbound = 100000, .fault = READ_ERROR, .fault_at = 5, .fault_end = 1, .fault_error = ECONNRESET}},
+    {"local read pipe", {.outbound = 100000, .inbound = 100000, .fault = READ_ERROR, .fault_at = 5, .fault_end = 1, .fault_error = EPIPE}},
+    {"local write error", {.outbound = 100000, .inbound = 100000, .fault = WRITE_ERROR, .fault_at = 5, .fault_end = 1, .fault_error = EIO}},
+};
+
+static struct plan arbitrary(uint32_t seed) {
+    static const int errors[] = {EIO, ECONNRESET, EPIPE, ENOTCONN};
+    uint64_t random = seed * 0x2545f4914f6cdd1dull + 11;
+    struct plan plan = {.seed = seed};
+    plan.guest = roll(&random, 2);
+    plan.ragged = roll(&random, 4);
+    plan.outbound = roll(&random, 2) ? roll(&random, 400000) : roll(&random, 3000);
+    plan.inbound = roll(&random, 2) ? roll(&random, 400000) : roll(&random, 3000);
+    for (int i = 0; i < 4; ++i) plan.stall[i / 2][i % 2] = roll(&random, 3) ? 0 : roll(&random, 90);
+    if (!roll(&random, 4)) {
+        plan.freeze.end = roll(&random, 2);
+        plan.freeze.operation = roll(&random, 2);
+        plan.freeze.from = 1 + roll(&random, 30);
+        plan.freeze.until = plan.freeze.from + roll(&random, 100);
+    }
+    plan.local_eof = roll(&random, 2) ? 0 : roll(&random, 60);
+    plan.peer_fin = roll(&random, 2) ? 0 : roll(&random, 60);
+    plan.local_reject = roll(&random, 8) ? 0 : 1 + roll(&random, 40);
+    plan.reject_error = roll(&random, 2) ? EPIPE : ECONNRESET;
+    plan.peer_stop = roll(&random, 8) ? 0 : 1 + roll(&random, 40);
+    plan.fault = roll(&random, 3) ? CLEAN : 1 + roll(&random, FAULTS - 1);
+    plan.fault_at = 1 + roll(&random, 60);
+    plan.fault_end = roll(&random, 2);
+    plan.fault_error = errors[roll(&random, 4)];
+    plan.random = random;
+    return plan;
+}
+
+static double idle(struct run *run) {
+    enum { CALLS = 2000000 };
+    struct timespec start, end;
+    fresh(run, 12);
+    env->ends[0].readable = env->ends[1].readable = 0;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (int i = 0; i < CALLS; ++i) run->engine->pump(&run->state);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    return ((end.tv_sec - start.tv_sec) * 1e9 + (end.tv_nsec - start.tv_nsec)) / CALLS;
+}
 
 static void *check_fixtures(void *thread) {
     for (size_t i = 0; i < sizeof(fixtures) / sizeof(*fixtures); ++i) {
@@ -407,11 +794,36 @@ static void *check_fixtures(void *thread) {
 }
 
 int main(void) {
+    enum { ARBITRARY = 4000 };
+    size_t named = sizeof(scenarios) / sizeof(*scenarios);
+    struct tally tally = {0};
     pthread_t thread;
     for (int i = 0; i < 2; ++i) runs[i].engine = &engines[i];
     check_fixtures(NULL);
     if (pthread_create(&thread, NULL, check_fixtures, NULL) || pthread_join(thread, NULL)) die("second thread");
     printf("fixtures: %zu fixtures on 2 implementations and 2 threads, %u checks, %u failures\n",
         sizeof(fixtures) / sizeof(*fixtures), checks, failures);
+    for (size_t i = 0; i < 4 * named && !failures; ++i) {
+        struct plan plan = scenarios[i / 4].plan;
+        plan.seed = 1000 + i;
+        plan.random = plan.seed * 0x9e3779b97f4a7c15ull;
+        plan.guest = i & 1;
+        plan.ragged = i & 2;
+        failures += !trace(plan, scenarios[i / 4].name, &tally);
+    }
+    for (uint32_t seed = 1; seed <= ARBITRARY && !failures; ++seed) failures += !trace(arbitrary(seed), "arbitrary", &tally);
+    printf("traces: %zu traces (%zu named, %d arbitrary), %zu events, %zu I/O calls, %u failures\n",
+        tally.traces, 4 * named, ARBITRARY, tally.events, tally.calls, failures);
+    printf("coverage: %zu stalls, %zu clean closes, %zu aborts, %zu unfinished, %zu peer stops, %zu local rejections, "
+        "%zu local-first closes, %zu peer-first closes, %zu simultaneous closes\n",
+        tally.stalls, tally.clean, tally.aborted, tally.capped, tally.stopped, tally.rejected,
+        tally.local_first, tally.peer_first, tally.together);
+    if (!failures && !(tally.stalls && tally.clean && tally.aborted && tally.stopped && tally.rejected &&
+            tally.local_first && tally.peer_first && tally.together)) {
+        printf("FAIL a scenario class never ran\n");
+        failures++;
+    }
+    double reference = idle(&runs[0]), blood = idle(&runs[1]);
+    printf("idle pump (loaded diagnostic): reference %.1f ns, blood %.1f ns per call\n", reference, blood);
     return failures != 0;
 }
