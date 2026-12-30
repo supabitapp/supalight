@@ -1,18 +1,23 @@
 #pragma once
 #include <arpa/inet.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-enum { SL_WIRE_READ, SL_WIRE_WRITE, SL_LOCAL_READ, SL_LOCAL_WRITE, SL_EVENTS };
-enum { SL_GRANT = 16384, SL_WINDOW = 4 * SL_GRANT, SL_DATA = 0x8000, SL_STOP = 0xfffe, SL_ACK = 0xffff };
+enum { SL_WIRE_READ, SL_WIRE_WRITE, SL_LOCAL_READ, SL_LOCAL_WRITE, SL_EVENTS, SL_LOCAL_END = SL_EVENTS };
+enum {
+    SL_GRANT = 16384, SL_WINDOW = 4 * SL_GRANT, SL_DATA = 0x8000,
+    SL_DRAIN = 0xfffd, SL_STOP = 0xfffe, SL_ACK = 0xffff
+};
 
 struct sl_stream {
     int wire, local;
     bool sent_fin, got_fin, local_shutdown, wire_shutdown, wire_eof;
     bool stop_pending, got_stop;
+    bool local_ended, sent_drain, got_drain;
     size_t outstanding, consumed;
     size_t offset, length;
     size_t head, buffered;
@@ -26,7 +31,15 @@ static void sl_frame(struct sl_stream *s, uint16_t length) {
     uint16_t header = htons(SL_DATA | length);
     memcpy(s->output, &header, sizeof(header));
     s->offset = 0;
-    s->length = sizeof(header) + (length >= SL_STOP ? 0 : length);
+    s->length = sizeof(header) + (length >= SL_DRAIN ? 0 : length);
+}
+
+static void sl_unbound(int fd) {
+#ifdef SO_SNDBUFFORCE
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &(int){INT_MAX}, sizeof(int));
+#else
+    (void)fd;
+#endif
 }
 
 static ssize_t sl_receive(struct sl_stream *s) {
@@ -59,12 +72,17 @@ static ssize_t sl_receive(struct sl_stream *s) {
 #ifndef __APPLE__
         shutdown(s->local, SHUT_RD);
 #endif
+    } else if (frame == SL_DRAIN) {
+        if (s->got_drain || s->got_fin) return 0;
+        s->got_drain = true;
+        sl_unbound(s->local);
     } else {
         if (s->got_fin || frame < SL_DATA || frame > SL_DATA + SL_GRANT) return 0;
         size_t length = frame - SL_DATA;
         if (s->buffered + s->consumed + length > SL_WINDOW) return 0;
         s->got_fin = !length;
         s->remaining = length;
+        if (s->got_fin && s->buffered) sl_unbound(s->local);
     }
     return count;
 }
@@ -120,6 +138,10 @@ static unsigned sl_interests(struct sl_stream *s) {
     } else if (!s->length && !s->got_fin && !s->local_shutdown && s->consumed >= SL_GRANT) {
         sl_frame(s, SL_ACK);
         s->consumed -= SL_GRANT;
+    } else if (!s->length && s->local_ended && !s->sent_drain && !s->sent_fin && !s->got_stop &&
+               s->outstanding == SL_WINDOW) {
+        sl_frame(s, SL_DRAIN);
+        s->sent_drain = true;
     }
     if (s->sent_fin && s->got_fin && !s->length && !s->wire_shutdown) {
         shutdown(s->wire, SHUT_WR);
@@ -128,11 +150,12 @@ static unsigned sl_interests(struct sl_stream *s) {
     if (!s->wire_eof) mask |= 1 << SL_WIRE_READ;
     if (s->length) mask |= 1 << SL_WIRE_WRITE;
     else if (!s->sent_fin && s->outstanding < SL_WINDOW) mask |= 1 << SL_LOCAL_READ;
+    if (!s->sent_fin && !s->got_stop && !s->local_ended && s->outstanding == SL_WINDOW) mask |= 1 << SL_LOCAL_END;
     return mask;
 }
 
 static unsigned sl_pump(struct sl_stream *s) {
-    unsigned blocked = 0;
+    unsigned blocked = ~0U << SL_EVENTS;
     for (unsigned round = 0; round < 32; ++round) {
         unsigned mask = sl_interests(s);
         if (!(mask & ~blocked)) return mask;
