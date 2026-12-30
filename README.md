@@ -49,6 +49,17 @@ docker --host "$host" run --rm --platform linux/amd64 --user node node:22.23.3-b
 
 The [runtime](guest/cache-runtime) checks Docker's local metadata at container creation. Every AMD64 container using a selected ID with crun gets the socket, including commands with different arguments or input. Trust all code you run in those containers. A new image under the same tag needs its own ID. Restart without the setting to clear the selection. The per-container device remains available independently.
 
+## Build from a Git branch
+
+With Supalight running, you can export build artifacts from a public Git repository without a local checkout. In this example, a Git server on [Mac loopback](#networking) port 8080 serves `app.git` and its submodule over HTTP. Both allow anonymous reads.
+
+```sh
+docker --host "$(.build/supalight socket)" buildx build --builder default \
+  --output type=local,dest=./out 'http://192.0.2.254:8080/app.git#release'
+```
+
+BuildKit reads the Dockerfile from the `release` branch and checks out the submodule at the commit that branch records. The files from the final build stage appear in `./out`.
+
 ## Try the compact kernel
 
 `make` and `make guest` use Alpine's stock kernel. `make compact` builds a smaller kernel from pinned upstream Linux source in a separate build directory. This example keeps the data disk separate. The smoke test creates its own temporary VM.
@@ -331,7 +342,7 @@ Expect `MemTotal` just under 1 GiB and `SwapTotal` near 3 GiB. The shell request
 
 ## Current limits
 
-Git build contexts are unavailable in this guest. Use only disposable development data and [shut down the VM gracefully](#stop-the-vm). On two earlier builds, Docker listed a deleted container again after an abrupt VM stop and reported that its writable layer was missing. We don't know whether this still happens in the current release or, if so, how often.
+Use only disposable development data and [shut down the VM gracefully](#stop-the-vm). On two earlier builds, Docker listed a deleted container again after an abrupt VM stop and reported that its writable layer was missing. We don't know whether this still happens in the current release or, if so, how often.
 
 ## Settings
 

@@ -67,7 +67,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/r
 FROM base AS system
 RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
-RUN apk add --no-cache --no-scripts bubblewrap containerd-ctr dnsmasq json-c libmnl
+RUN apk add --no-cache --no-scripts bubblewrap containerd-ctr dnsmasq git json-c libmnl
 COPY jobs/go.mod /jobs.mod
 RUN same=true; for module in github.com/containerd/containerd/v2 go.etcd.io/bbolt; do \
         version=$(awk -v module="$module" '$1 == module { print $2 }' /jobs.mod); \

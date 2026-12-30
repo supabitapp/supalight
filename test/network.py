@@ -1,8 +1,10 @@
+import secrets
 import select
 import socket
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
 IMAGE = "alpine:3.23"
@@ -99,6 +101,35 @@ def datagram(address, family):
         released.bind((address, port))
 
 
+def git_context():
+    repo = f"/{secrets.token_hex(12)}.git"
+    discovered = False
+
+    class MissingRepository(BaseHTTPRequestHandler):
+        timeout = 5
+
+        def do_GET(self):
+            nonlocal discovered
+            if self.path == f"{repo}/info/refs?service=git-upload-pack":
+                discovered = True
+            self.send_response_only(404)
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), MissingRepository) as server, ThreadPoolExecutor(1) as pool:
+        url = f"http://192.0.2.254:{server.server_port}{repo}#smoke"
+        serving = pool.submit(server.serve_forever, 0.05)
+        try:
+            result = subprocess.run(
+                ["docker", "buildx", "build", "--builder", "default", "--network=none", "--pull=false", url],
+                capture_output=True, timeout=30,
+            )
+        finally:
+            server.shutdown()
+            serving.result()
+    if result.returncode <= 0 or not discovered:
+        raise RuntimeError(f"expected Git discovery for a missing repository: {result.stderr!r}")
+
+
 def listen():
     server = socket.socket()
     server.settimeout(10)
@@ -131,6 +162,7 @@ def callback(server, *flags, allowed=True, host="host.docker.internal"):
 
 if __name__ == "__main__":
     published()
+    git_context()
     conflict("tcp")
     conflict("udp")
     datagram("127.0.0.1", socket.AF_INET)
