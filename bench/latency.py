@@ -20,6 +20,7 @@ PYTHON = "python:3.14-alpine"
 PULL = Path(__file__).resolve().parent.parent / "test" / "pull"
 PHASES = ["create", "start", "wait", "remove"]
 LINE = re.compile(r"\s*(.+?)-(\d+)\s+\(\s*([\d-]+)\)\s+\[\d+\]\s+\S+\s+(\d+\.\d+): (.*)")
+FAULT = re.compile(r" a\d+=\(fault\)")
 ARGUMENT = re.compile(r'a\d+="(.*?)"(?= a\d+=|$)')
 MESSAGES = {16: "RTM_NEWLINK", 17: "RTM_DELLINK", 18: "RTM_GETLINK", 19: "RTM_SETLINK", 20: "RTM_NEWADDR",
             21: "RTM_DELADDR", 22: "RTM_GETADDR", 24: "RTM_NEWROUTE", 25: "RTM_DELROUTE", 26: "RTM_GETROUTE",
@@ -78,23 +79,39 @@ class Guest:
             raise RuntimeError(f"guest driver stopped during {op}")
         return json.loads(reply)
 
+    def trace(self, out, cycles, networks):
+        traced = self.call("trace", cycles=cycles, networks=list(networks.values()))
+        (out / "trace.txt").write_text(traced.pop("trace"))
+        traced["networks"] = {target: label for label, target in networks.items()}
+        (out / "trace.json").write_text(json.dumps(traced))
+
     def close(self):
         self.process.stdin.close()
         self.process.wait(timeout=60)
         subprocess.run([*self.docker, "rm", "-f", self.carrier], check=True, stdout=subprocess.DEVNULL)
 
 
-def collect(args, out):
+@contextlib.contextmanager
+def instance(cli):
     home = tempfile.mkdtemp(prefix="supalight-latency.", dir="/tmp")
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("SUPALIGHT_", "DOCKER_")) and key != "BUILDX_BUILDER"}
     env["SUPALIGHT_HOME"] = home
-    subprocess.run([args.cli, "start"], env=env, check=True)
+    subprocess.run([cli, "start"], env=env, check=True)
     try:
-        url = subprocess.check_output([args.cli, "socket"], env=env, text=True).strip()
+        yield subprocess.check_output([cli, "socket"], env=env, text=True).strip()
+    finally:
+        if subprocess.run([cli, "stop"], env=env).returncode:
+            print(f"State left at {home}")
+        else:
+            shutil.rmtree(home)
+
+
+def collect(args, out):
+    with instance(args.cli) as url:
         docker = ["docker", "--host", url]
         for image in (ALPINE, PYTHON):
-            subprocess.run([PULL, "--platform", "linux/arm64", image], env={**env, "DOCKER_HOST": url}, check=True)
+            subprocess.run([PULL, "--platform", "linux/arm64", image], env={**os.environ, "DOCKER_HOST": url}, check=True)
         with contextlib.ExitStack() as stack:
             mac = Engine("mac=" + url)
             stack.callback(mac.close)
@@ -103,10 +120,7 @@ def collect(args, out):
             shared = stack.enter_context(mac.sidecar())
             networks = {"bridge": "bridge", "shared": shared}
 
-            traced = guest.call("trace", cycles=args.trace_cycles, networks=list(networks.values()))
-            (out / "trace.txt").write_text(traced.pop("trace"))
-            traced["networks"] = {target: label for label, target in networks.items()}
-            (out / "trace.json").write_text(json.dumps(traced))
+            guest.trace(out, args.trace_cycles, networks)
 
             with open(out / "relay.csv", "w", newline="") as file:
                 writer = csv.writer(file, lineterminator="\n")
@@ -132,12 +146,6 @@ def collect(args, out):
                     for step, value in zip([*steps, "total"], spans(marks)):
                         writer.writerow([route, number, container, step, value])
             (out / "leaks.json").write_text(json.dumps(compared, indent=1))
-    finally:
-        stopped = subprocess.run([args.cli, "stop"], env=env).returncode == 0
-        if stopped:
-            shutil.rmtree(home)
-        else:
-            print(f"State left at {home}")
 
 
 def events(text):
@@ -163,7 +171,7 @@ def operations(text, files, daemon):
         if kind == "sched_process_fork":
             born[int(rest.rsplit("child_pid=", 1)[1])] = stamp
         elif kind == "execargs":
-            words = ARGUMENT.findall(rest)
+            words = ARGUMENT.findall(FAULT.split(rest, maxsplit=1)[0])
             role = next((word for word in words[1:] if word in ("create", "start", "delete")), "")
             commands[thread] = (stamp, words[0].rsplit("/", 1)[-1] if words else "", role, words)
         elif kind == "sched_process_exec" and rest.startswith("filename=/bin/true "):
@@ -215,14 +223,13 @@ def operations(text, files, daemon):
     return found, commands, exits, workloads, setns, cleanups
 
 
-def phases(out):
+def measure(out):
     traced = json.loads((out / "trace.json").read_text())
     if traced["lost"]:
         raise RuntimeError(f"the trace buffer lost {traced['lost']} events")
     found, commands, exits, workloads, setns, cleanups = operations(
         (out / "trace.txt").read_text(), traced["files"], traced["daemon"])
     durations = collections.defaultdict(lambda: collections.defaultdict(list))
-    middle = statistics.median
     switches, totals, records, partial = collections.defaultdict(list), collections.defaultdict(list), [], 0
     for target, number, container, stamps in traced["rows"]:
         network = traced["networks"][target]
@@ -254,14 +261,25 @@ def phases(out):
             durations[label][network].append(marks[end] - marks[begin])
             records.extend((network, cycle, label, operation, stop - start)
                            for start, stop, operation in found if marks[begin] <= start < marks[end])
+    return durations, totals, records, switches, cleanups, partial
+
+
+def cycle_sums(records, network, count, choose):
+    sums, calls = collections.Counter(), 0
+    for where, cycle, stage, operation, value in records:
+        if where == network and choose(stage, operation):
+            sums[cycle] += value
+            calls += 1
+    return [sums[cycle] for cycle in range(count)], calls / count
+
+
+def phases(out):
+    durations, totals, records, switches, cleanups, partial = measure(out)
+    middle = statistics.median
 
     def summed(network, choose):
-        sums, calls = collections.Counter(), 0
-        for where, cycle, stage, operation, value in records:
-            if where == network and choose(stage, operation):
-                sums[cycle] += value
-                calls += 1
-        return middle(sums[cycle] for cycle in range(len(totals[network]))), calls / len(totals[network])
+        sums, calls = cycle_sums(records, network, len(totals[network]), choose)
+        return middle(sums), calls
 
     whole = {network: middle(totals[network]) for network in ("bridge", "shared")}
     text = "## Phases of one traced cycle, guest clock\n\n"
