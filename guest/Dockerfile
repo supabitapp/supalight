@@ -72,7 +72,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build mkdir /src && cd /src && \
     DISABLE_WARN_OUTSIDE_CONTAINER=1 SOURCE_DATE_EPOCH=1797984000 hack/make.sh dynbinary-daemon && \
     install -Dm755 bundles/dynbinary-daemon/dockerd /out/usr/bin/dockerd && sha256sum /out/usr/bin/dockerd && \
     notices=/out/usr/share/licenses/dockerd && install -Dm644 -t "$notices" LICENSE NOTICE /engine.patch && \
-    echo 'Docker Engine 29.10.2 with engine.patch, which syncs the containers directory before a removal is acknowledged and deletes a stopped container'"'"'s bridge interface inside its own network namespace.' > "$notices/SOURCE"
+    echo 'Docker Engine 29.10.2 with engine.patch, which syncs the containers directory before a removal is acknowledged, deletes a stopped container'"'"'s bridge interface inside its own network namespace and skips the shim cleanup helper after a task delete that succeeded.' > "$notices/SOURCE"
 
 FROM base AS system
 RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent

@@ -190,3 +190,16 @@
  
  func (sb *Sandbox) updateGateway(_, _ *Endpoint) error {
  	// not implemented on Windows (Sandbox.osSbox is always nil)
+--- a/vendor/github.com/containerd/containerd/v2/core/runtime/v2/shim.go
++++ b/vendor/github.com/containerd/containerd/v2/core/runtime/v2/shim.go
+@@ -147,6 +147,10 @@
+ 	ctx, cancel := timeout.WithContext(ctx, cleanupTimeout)
+ 	defer cancel()
+ 
++	if s, err := rt.Get(ctx, id); err == nil && s.(taskDeleteState).taskDeleteResult() != nil {
++		return
++	}
++
+ 	log.G(ctx).WithField("id", id).Info("cleaning up after shim disconnected")
+ 	response, err := binaryCall.Delete(ctx)
+ 	if err != nil {
