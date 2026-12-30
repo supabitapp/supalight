@@ -1,7 +1,10 @@
 import contextlib
+import http.client
+import json
 import os
 import queue
 import secrets
+import socket
 import statistics
 import subprocess
 import sys
@@ -12,23 +15,57 @@ from pathlib import Path
 
 from tasks import IMAGE, check, docker
 
+NODE = "node:22.23.3-bookworm-slim"
 WATCH = """
 mkdir -p /volume/saves
-inotifyd - /share/saves:cynd /volume/saves:cynd | while IFS="$(printf '\\t')" read -r event directory name; do
-    printf '%s %s/%s %s\\n' "$event" "$directory" "$name" "$(cat "$directory/$name" 2>/dev/null)"
+inotifyd - /share/saves:cynd /share/tree:cynd /volume/saves:cynd | while IFS="$(printf '\\t')" read -r event directory name; do
+    target="$directory/$name"
+    if [ -d "$target" ]; then target="$target/file"; fi
+    printf '%s %s/%s %s\\n' "$event" "$directory" "$name" "$(cat "$target" 2>/dev/null)"
 done
 """
+APP = """
+const fs = require("fs");
+const http = require("http");
+const files = ["/volume/reload", "/share/reload"].flatMap(root =>
+    fs.readdirSync(root).filter(name => name.startsWith("m-")).map(name => `${root}/${name}`));
+const modules = Object.fromEntries(files.map(file => [file, require(file)]));
+fs.appendFileSync("/volume/boots", `${process.pid}\\n`);
+http.createServer((request, response) => {
+    if (request.url === "/prime") files.forEach(file => fs.lstatSync(file));
+    const boots = fs.readFileSync("/volume/boots", "utf8").split("\\n").length - 1;
+    response.end(JSON.stringify({boots, modules}));
+}).listen(3000);
+"""
+MODULE = 'module.exports = "%s";\n'
+SHARED = "type=bind,source=/mnt/share,target=/share,readonly"
+PATIENCE = 12
 
 
 def token(index):
     return f"{index:04d}-{secrets.token_hex(12)}"
 
 
+def replace(target, content):
+    staged = target.with_name(f".{target.name}.new")
+    staged.write_text(content)
+    os.replace(staged, target)
+
+
+def overwrite(target, content):
+    with open(target, "r+b", buffering=0) as file:
+        file.write(content.encode())
+
+
+def guest(script):
+    return docker("run", "--rm", "--privileged", "--pid=host", "--network=none", IMAGE, "sh", "-ec", script)
+
+
 class Watcher:
     def __init__(self, share):
         self.share = share
         self.lines = queue.Queue()
-        mounts = ["--mount", "type=bind,source=/mnt/share,target=/share,readonly", "--mount", "type=volume,source=saves,target=/volume"]
+        mounts = ["--mount", SHARED, "--mount", "type=volume,source=saves,target=/volume"]
         self.container = docker("run", "-d", "--network=none", *mounts, IMAGE, "sh", "-c", WATCH)
         self.logs = subprocess.Popen(["docker", "logs", "-f", self.container], stdout=subprocess.PIPE, text=True)
         threading.Thread(target=self.read, daemon=True).start()
@@ -45,77 +82,288 @@ class Watcher:
     def run(self, script):
         return docker("exec", self.container, "sh", "-ec", script)
 
-    def write(self, place, name, content, replace):
-        if place == "volume":
-            target = f"/volume/saves/{name}"
-            if replace:
-                self.run(f"printf %s {content} >{target}.new; mv {target}.new {target}")
-            else:
-                self.run(f"printf %s {content} | dd of={target} conv=notrunc status=none")
-            return
-        target = self.share / "saves" / name
-        if replace:
-            staged = target.with_name(f".{name}.new")
-            staged.write_text(content)
-            os.replace(staged, target)
+    def write(self, place, name, content, replaced):
+        if place == "share":
+            (replace if replaced else overwrite)(self.share / "saves" / name, content)
+        elif replaced:
+            self.run(f"printf %s {content} >/volume/saves/{name}.new; mv /volume/saves/{name}.new /volume/saves/{name}")
         else:
-            with open(target, "r+b", buffering=0) as file:
-                file.write(content.encode())
+            self.run(f"printf %s {content} | dd of=/volume/saves/{name} conv=notrunc status=none")
 
-    def callbacks(self, path, deadline):
+    def settle(self):
+        time.sleep(1)
+        while not self.lines.empty():
+            self.lines.get()
+
+    def callbacks(self, path, quiet=0.3):
         found = []
+        deadline = time.monotonic() + PATIENCE
         while True:
+            wait = (found[-1][0] + quiet if found else deadline) - time.monotonic()
             try:
-                at, fields = self.lines.get(timeout=max(0, (deadline if not found else at + 0.3) - time.monotonic()))
+                at, fields = self.lines.get(timeout=max(0, wait))
             except queue.Empty:
                 return found
             if len(fields) > 1 and fields[1] == path:
-                found.append((at, fields))
+                found.append((at, fields[2:]))
 
 
 def check_saves(watcher, count):
-    delays = {}
     for place in ("volume", "share"):
-        for replace in (False, True):
-            names = [f"{place}-{int(replace)}-{index:03d}" for index in range(count)]
+        for replaced in (False, True):
+            kind = f"{place} {'replacement' if replaced else 'write'}"
+            names = [f"{place}-{int(replaced)}-{index:03d}" for index in range(count)]
             for name in names:
-                watcher.write(place, name, token(0), replace=True)
-            time.sleep(1)
-            while not watcher.lines.empty():
-                watcher.lines.get()
-            samples = []
+                watcher.write(place, name, token(0), True)
+            watcher.settle()
+            delays = []
             for index, name in enumerate(names):
                 if index % 20 == 0:
-                    watcher.run(f"cat /{place}/saves/{place}-{int(replace)}-* >/dev/null")
+                    watcher.run(f"cat /{place}/saves/{place}-{int(replaced)}-* >/dev/null")
                 content = token(index)
                 saved = time.monotonic()
-                watcher.write(place, name, content, replace)
-                found = watcher.callbacks(f"/{place}/saves/{name}", saved + 3)
-                kind = f"{place} {'replacement' if replace else 'write'} {index}"
-                check(found, f"No callback for {kind}")
-                check(len(found) == 1, f"{len(found)} callbacks for {kind}: {[fields[0] for _, fields in found]}")
-                check(found[0][1][2:] == [content], f"First read after {kind} returned {found[0][1][2:]}")
-                samples.append((found[0][0] - saved) * 1000)
-            delays[place, replace] = statistics.median(samples)
-    return delays
+                watcher.write(place, name, content, replaced)
+                found = watcher.callbacks(f"/{place}/saves/{name}")
+                check(found, f"No callback for {kind} {index}")
+                check(len(found) == 1, f"{len(found)} callbacks for {kind} {index}")
+                check(found[0][1] == [content], f"First read after {kind} {index} returned {found[0][1]}")
+                delays.append((found[0][0] - saved) * 1000)
+            print(f"{kind}: {count} saves, median {statistics.median(delays):.1f} ms from save to callback")
 
 
-def main(cli, saves):
+def check_ancestor(watcher):
+    tree = watcher.share / "tree"
+    old, new = token(0), token(1)
+    for name, content in (("a", old), ("a.new", new)):
+        (tree / name).mkdir()
+        (tree / name / "file").write_text(content)
+    watcher.settle()
+    check(watcher.run("cat /share/tree/a/file") == old, "Missing shared file before its directory was replaced")
+    os.rename(tree / "a", tree / "a.old")
+    os.rename(tree / "a.new", tree / "a")
+    found = watcher.callbacks("/share/tree/a")
+    check(found and found[-1][1] == [new], f"Replacing a directory left {found}")
+    check(all(content in ([], [new]) for _, content in found), f"Replaced directory served old content: {found}")
+
+
+def check_bursts(watcher):
+    names = [f"burst-{index:02d}" for index in range(40)]
+    for name in names:
+        watcher.write("share", name, token(0), True)
+    watcher.settle()
+    watcher.run("cat /share/saves/burst-* >/dev/null")
+    final = {}
+    for name in names:
+        final[f"/share/saves/{name}"] = token(1)
+        watcher.write("share", name, final[f"/share/saves/{name}"], False)
+    for index in range(2, 7):
+        final["/share/saves/burst-00"] = token(index)
+        watcher.write("share", "burst-00", final["/share/saves/burst-00"], False)
+        time.sleep(0.02)
+    last = {}
+    deadline = time.monotonic() + PATIENCE
+    while time.monotonic() < deadline and any(last.get(path) != [content] for path, content in final.items()):
+        with contextlib.suppress(queue.Empty):
+            _, fields = watcher.lines.get(timeout=0.1)
+            last[fields[1]] = fields[2:]
+    stale = sorted(path for path, content in final.items() if last.get(path) != [content])
+    check(not stale, f"A burst left {len(stale)} paths without their final callback: {stale[:3]}")
+
+
+def check_reconnect(watcher):
+    watcher.write("share", "again", token(0), True)
+    watcher.settle()
+    guest("kill $(pidof share)")
+    content = token(1)
+    watcher.write("share", "again", content, False)
+    found = watcher.callbacks("/share/saves/again")
+    check(found and found[-1][1] == [content], f"A save during a reconnect left {found}")
+    watcher.settle()
+    content = token(2)
+    watcher.write("share", "again", content, True)
+    found = watcher.callbacks("/share/saves/again")
+    check([read for _, read in found] == [[content]], f"A save after a reconnect left {found}")
+
+
+def check_overflow(watcher):
+    flood = watcher.share / "flood"
+    flood.mkdir()
+    watcher.write("share", "drowned", token(0), True)
+    watcher.settle()
+    log = Path(os.environ["SUPALIGHT_HOME"]) / "machine.log"
+    before = log.read_text(errors="replace").count("Rescanning the shared directory")
+    guest("kill -STOP $(pidof share)")
+    try:
+        content = token(1)
+        watcher.write("share", "drowned", content, False)
+        for index in range(60000):
+            (flood / f"{index:05d}").touch()
+    finally:
+        guest("kill -CONT $(pidof share)")
+    found = watcher.callbacks("/share/saves/drowned", quiet=3)
+    check(found and found[-1][1] == [content], f"A save during an overflow left {found}")
+    check(log.read_text(errors="replace").count("Rescanning the shared directory") > before,
+          "The Mac kept every change, so the overflow path did not run")
+
+
+class Service:
+    def __init__(self, share, names):
+        self.share = share
+        (share / "reload").mkdir()
+        for name in names:
+            (share / "reload" / f"m-{name}.cjs").write_text(MODULE % token(0))
+        (share / "reload" / "app.cjs").write_text(APP)
+        seed = "mkdir /volume/reload; " + "; ".join(
+            f"""printf 'module.exports = "%s";\\n' {token(0)} >/volume/reload/m-{name}.cjs""" for name in names)
+        volume = "type=volume,source=reload,target=/volume"
+        docker("run", "--rm", "--network=none", "--mount", volume, IMAGE, "sh", "-ec", seed)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            self.port = probe.getsockname()[1]
+        self.container = docker("run", "-d", "--platform=linux/arm64", "-p", f"127.0.0.1:{self.port}:3000",
+                                "--mount", SHARED, "--mount", volume, NODE, "node", "--watch", "/share/reload/app.cjs")
+
+    def close(self):
+        docker("rm", "-f", self.container)
+        docker("volume", "rm", "reload")
+
+    def get(self, path="/"):
+        client = http.client.HTTPConnection("127.0.0.1", self.port, timeout=0.5)
+        try:
+            client.request("GET", path)
+            return json.loads(client.getresponse().read())
+        except (OSError, http.client.HTTPException, ValueError):
+            return None
+        finally:
+            client.close()
+
+    def settle(self):
+        deadline = time.monotonic() + 30
+        steady, boots = time.monotonic(), None
+        while time.monotonic() - steady < 1.5:
+            check(time.monotonic() < deadline, "The service did not settle")
+            reply = self.get()
+            if not reply or reply["boots"] != boots:
+                steady, boots = time.monotonic(), reply and reply["boots"]
+            time.sleep(0.1)
+        return self.get("/prime")
+
+    def write(self, place, name, contents, replaced):
+        if place == "share":
+            for content in contents:
+                (replace if replaced else overwrite)(self.share / "reload" / f"m-{name}.cjs", MODULE % content)
+                time.sleep(0.02)
+            return
+        target = f"/volume/reload/m-{name}.cjs"
+        save = f"mv {target}.new {target}" if replaced else f"dd if={target}.new of={target} conv=notrunc status=none"
+        script = "".join(f"""printf 'module.exports = "%s";\\n' {content} >{target}.new; {save}; sleep 0.02; """
+                         for content in contents)
+        docker("exec", self.container, "sh", "-ec", script)
+
+    def trial(self, place, saves, replaced):
+        before = self.settle()
+        for name, contents in saves.items():
+            self.write(place, name, contents, replaced)
+        saved = time.monotonic()
+        final = {f"/{place}/reload/m-{name}.cjs": contents[-1] for name, contents in saves.items()}
+        good, boots, steady = None, before["boots"], True
+        while time.monotonic() < (good + 1 if good else saved + PATIENCE):
+            reply = self.get()
+            if reply:
+                current = all(reply["modules"][path] == content for path, content in final.items())
+                if good and (not current or reply["boots"] != boots):
+                    steady = False
+                if current and not good:
+                    good = time.monotonic()
+                boots = reply["boots"]
+            time.sleep(0.02)
+        return {"boots": boots - before["boots"], "good": bool(good), "steady": steady}
+
+
+def check_reloads(service, singles, bursts, repeats):
+    served = {}
+    for place in ("volume", "share"):
+        for replaced in (False, True):
+            kind = f"{place} {'replacement' if replaced else 'write'}"
+            for index in range(singles):
+                result = service.trial(place, {f"single-{int(replaced)}-{index}": [token(1)]}, replaced)
+                check(result == {"boots": 1, "good": True, "steady": True}, f"Single {kind} {index}: {result}")
+            for index in range(bursts):
+                saves = ({f"burst-{index}-{part}": [token(1)] for part in range(3)} if replaced
+                         else {f"burst-{index}": [token(part) for part in range(1, 6)]})
+                result = service.trial(place, saves, replaced)
+                check(result["good"] and result["steady"] and 1 <= result["boots"] <= 5, f"Burst {kind} {index}: {result}")
+            results = [service.trial(place, {f"again-{int(replaced)}": [token(index)]}, replaced)
+                       for index in range(1, repeats + 1)]
+            check(all(result["boots"] <= 1 and result["steady"] for result in results), f"Repeated {kind}: {results}")
+            served[place, replaced] = sum(result["good"] for result in results)
+            print(f"{kind}: {singles} single saves restarted once each, {served[place, replaced]}/{repeats} repeated saves reloaded")
+    check(served["share", False] == repeats, "Repeated writes on the share missed a reload")
+    check(served["share", True] >= served["volume", True], "Repeated replacements reloaded less often on the share than on a volume")
+
+
+def reload_names(singles, bursts):
+    names = [f"single-{kind}-{index}" for kind in (0, 1) for index in range(singles)]
+    names += [f"burst-{index}" for index in range(bursts)]
+    names += [f"burst-{index}-{part}" for index in range(bursts) for part in range(3)]
+    return names + ["again-0", "again-1"]
+
+
+def check_moved(share):
+    log = Path(os.environ["SUPALIGHT_HOME"]) / "machine.log"
+    moved = share.with_name(share.name + ".moved")
+    os.rename(share, moved)
+    try:
+        deadline = time.monotonic() + PATIENCE
+        while "The shared directory moved" not in log.read_text(errors="replace"):
+            check(time.monotonic() < deadline, "Moving the shared directory went unreported")
+            time.sleep(0.1)
+        check(docker("version", "--format", "{{.Server.Os}}") == "linux", "Docker stopped answering after the share moved")
+    finally:
+        os.rename(moved, share)
+
+
+def check_shutdown(cli, share):
+    stopped = threading.Event()
+
+    def save():
+        while not stopped.is_set():
+            replace(share / "saves" / "busy", token(0))
+
+    writer = threading.Thread(target=save)
+    writer.start()
+    try:
+        subprocess.run([cli, "stop"], check=True, timeout=35)
+    finally:
+        stopped.set()
+        writer.join()
+
+
+def main(cli, saves, singles):
+    bursts, repeats = (3, 5) if singles >= 10 else (1, 2)
     with tempfile.TemporaryDirectory(dir="/tmp") as share:
         share = Path(share).resolve()
         (share / "saves").mkdir()
+        (share / "tree").mkdir()
         subprocess.run([cli, "stop"], check=True, timeout=35)
         subprocess.run([cli, "start"], check=True, timeout=35, env={**os.environ, "SUPALIGHT_SHARE": str(share)})
-        watcher = Watcher(share)
-        try:
-            delays = check_saves(watcher, saves)
-            for (place, replace), delay in delays.items():
-                print(f"{place} {'replacement' if replace else 'write'}: median {delay:.1f} ms from save to callback")
-        finally:
-            with contextlib.suppress(subprocess.SubprocessError):
-                watcher.close()
-            subprocess.run([cli, "stop"], check=True, timeout=35)
+        docker("pull", "-q", "--platform=linux/arm64", NODE)
+        with contextlib.ExitStack() as cleanup:
+            watcher = Watcher(share)
+            cleanup.callback(watcher.close)
+            check_saves(watcher, saves)
+            check_ancestor(watcher)
+            check_bursts(watcher)
+            check_reconnect(watcher)
+            check_overflow(watcher)
+            service = Service(share, reload_names(singles, bursts))
+            cleanup.callback(service.close)
+            check_reloads(service, singles, bursts, repeats)
+        check_shutdown(cli, share)
+        subprocess.run([cli, "start"], check=True, timeout=35, env={**os.environ, "SUPALIGHT_SHARE": str(share)})
+        check_moved(share)
+        subprocess.run([cli, "stop"], check=True, timeout=35)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 100)
+    main(sys.argv[1], *(int(value) for value in (sys.argv[2:] + ["10", "2"][len(sys.argv) - 2:])))
