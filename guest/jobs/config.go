@@ -8,6 +8,10 @@ import (
 	"io"
 	"regexp"
 	"strings"
+
+	"github.com/distribution/reference"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type config struct {
@@ -149,19 +153,39 @@ func decode(r io.Reader) (config, error) {
 	return cfg, nil
 }
 
+type unknownImage struct{ error }
+
+func prepareImage(ctx context.Context, ref string) (string, *mountedImage, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	if id, image, cached := offline(ref); cached {
+		return id, image, nil
+	}
+	if _, err := reference.ParseAnyReference(ref); err != nil {
+		return "", nil, unknownImage{err}
+	}
+	if err := ensureEngine(ctx); err != nil {
+		return "", nil, err
+	}
+	id, err := imageDigest(ctx, ref)
+	if err != nil {
+		if _, lookup := status.FromError(err); !lookup || status.Code(err) == codes.NotFound {
+			err = unknownImage{err}
+		}
+		return "", nil, err
+	}
+	image, err := loadImage(id, pin(id))
+	if err != nil {
+		return "", nil, err
+	}
+	return id, image, current(ctx, id, image)
+}
+
 func resolve(ctx context.Context, cfg config) (string, []string, error) {
-	id, image, cached := offline(cfg.Image)
-	if !cached {
-		var err error
-		if id, err = imageDigest(ctx, cfg.Image); err != nil {
-			return "", nil, err
-		}
-		if image, err = loadImage(id, pin(id)); err != nil {
-			return "", nil, err
-		}
-		if err = current(ctx, id, image); err != nil {
-			return "", nil, err
-		}
+	id, image, err := prepareImage(ctx, cfg.Image)
+	if err != nil {
+		return "", nil, err
 	}
 	if image.StopSignal != "" && image.StopSignal != "SIGTERM" && image.StopSignal != "15" {
 		return "", nil, errors.New("image stop signals require the Docker socket")

@@ -87,7 +87,7 @@ The command runs as PID 1 with the image's environment and working directory. It
 
 Each task gets a fresh writable overlay, PID, user, mount, IPC, UTS and cgroup namespaces, a 512-process limit, no capabilities, and a seccomp allowlist. The default bridge gives the task its own network namespace. Use `--network=none` for loopback only or `--network=container:ID` with the full ID of a running Docker container to share its network. Sharing the VM's host network is disabled.
 
-Preparing a new image starts Docker, even with a full image ID. Supalight mounts a read-only view from containerd and keeps it on the data disk. On a later boot or wake that leaves Docker dormant, a full image ID runs from that view without starting Docker. [Reuse has conditions](#reuse-an-image-without-docker). Within one boot, a full image ID can keep working even after Docker removes the tag. Tags are resolved through Docker on every invocation.
+Preparing a new image starts Docker, even with a full image ID. Supalight mounts a read-only view from containerd and keeps it on the data disk. On a later boot or wake that leaves Docker dormant, a tag or full image ID runs from that view without starting Docker. [Reuse has conditions](#reuse-an-image-without-docker). Supalight resolves a tag again on every invocation, so a moved tag applies to the next run. Within one boot, a full image ID can keep working even after Docker removes the tag.
 
 One-shot tasks use a private `run.sock` and never appear in `docker ps`. Use the [jobs socket](#manage-short-lived-jobs) if a command needs to outlive its client. Keep every instance socket private.
 
@@ -117,9 +117,9 @@ Use `.build/supalight socket` for durable containers, Compose, builds, non-root 
 
 ### Reuse an image without Docker
 
-While Docker is dormant, jobs can reuse a prepared image by tag or full image ID. One-shot tasks need the full ID. The image must be a single image, or an index with exactly one Linux ARM64 image, and Docker's store must still hold its manifest, config and every layer. Supalight reads the store without changing it and follows the current tag on every job. Anything else starts Docker and takes the usual path. That covers an image that is new, removed, changed or has several ARM64 variants, and a guest built with a different Docker release than Supalight expects.
+While Docker is dormant, jobs and one-shot tasks can reuse a prepared image by tag or full image ID. The image must be a single image, or an index with exactly one Linux ARM64 image, and Docker's store must still hold its manifest, config and every layer. Supalight reads the store without changing it and follows the current tag on every job and task. Anything else starts Docker and takes the usual path. That covers an image that is new, removed, changed or has several ARM64 variants, and a guest built with a different Docker release than Supalight expects.
 
-While Docker runs, a new job is refused if Docker removed or replaced the ARM64 files an earlier job used in this boot. Existing jobs keep their files and settings. Restart Supalight to use the image again.
+While Docker runs, a new job or a task named by tag is refused if Docker removed or replaced the ARM64 files an earlier job or task used in this boot. A task given the full `sha256:` image ID still runs from the mounted view until the VM stops. Existing jobs keep their files and settings. Restart Supalight to use the image again.
 
 During [cleanup](guest/jobs/pins.go), Supalight tries to keep at most 512 views and drop views for images Docker no longer offers. Cleanup runs when the VM stops or sleeps with Docker running or when Docker starts at boot. The cache can exceed that target between cleanups or if cleanup is delayed. A removed image's layers can still occupy disk space that `docker system df` does not count. An older Supalight build can discard these views when it boots.
 

@@ -73,6 +73,15 @@ def check_placement():
         run(mode, IMAGE, "true", status=125)
 
 
+def check_tags():
+    for image, expected in [(IMAGE, b""), ("local/smoke", b"built\n"), (IMAGE, b"")]:
+        docker("tag", image, "local/moving")
+        out, _ = run("local/moving", "sh", "-c", "cat /check 2>/dev/null || true")
+        check(out == expected, "moved tag ran a stale image")
+    docker("rmi", "local/moving")
+    run("local/moving", "true", status=125)
+
+
 def check_cancellation():
     process = subprocess.Popen([sys.argv[1], "run", IMAGE, "sh", "-ec",
                                 "echo ready; exec >/dev/null 2>&1; sleep 120 & wait"], stdout=subprocess.PIPE)
@@ -112,6 +121,7 @@ def main():
     image = docker("image", "inspect", "--format", "{{.Id}}", IMAGE)
     out, err = run(image, "sh", "-c", "head -c 1048585 /dev/zero; head -c 131073 /dev/zero >&2")
     check(out == bytes(1048585) and err == bytes(131073), "truncated binary streams")
+    check_tags()
     check_cancellation()
 
 

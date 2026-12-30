@@ -1,26 +1,11 @@
 namespace supalight
 
-priv fn docker_read(fd: std.os.Fd, mut buffer: std.bytes.Bytes, count: u64) -> u64 needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
-    let fds = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
-    loop {
-        match try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 5000) {
-            .Ok(0) => fail std.sys.io(.TimedOut, "Docker socket"),
-            .Ok(_) => break,
-            .Err(e) if e.code == std.os.EINTR => (),
-            .Err(e) => fail std.sys.io(.Other { code: e.code }, "Docker socket"),
-        }
-    }
-    std.sys.Net.recv_upto(fd, mut buffer, count)?
-}
-
 @derive(Copy)
 priv enum Health { Unbound, Ready, DockerDormant }
 
-priv fn ping_headers(text: str, jobs: bool) -> Option<Health> {
-    let lines = text.split("\r\n")
-    if lines[0] != "HTTP/1.1 200 OK" { return .None }
-    let length = false
-    let health = Health.Ready
+priv fn declared(head: str) -> Option<str> {
+    let lines = head.split("\r\n")
+    let length: Option<str> = .None
     for i in 1..lines.len() {
         let .Ok(field) = try std.text.split_once(lines[i], ": ") else { return .None }
         let key = std.text.ascii_lower_str(field.before)
@@ -28,17 +13,24 @@ priv fn ping_headers(text: str, jobs: bool) -> Option<Health> {
         for j in 0..key.len() {
             if key.byte(j) != '-' && !std.text.is_ascii_alnum(key.byte(j)) { return .None }
         }
-        if key == "transfer-encoding" { return .None }
-        if key == "content-length" {
-            if length || field.after != "2" { return .None }
-            length = true
-        }
-        if key == "supalight-engine" {
+        if key == "transfer-encoding" || key == "content-length" && length.is_some() { return .None }
+        if key == "content-length" { length = .Some("${field.after}") }
+    }
+    length
+}
+
+priv fn ping_headers(text: str, jobs: bool) -> Option<Health> {
+    let lines = text.split("\r\n")
+    if lines[0] != "HTTP/1.1 200 OK" || declared(text) != .Some("2") { return .None }
+    let health = Health.Ready
+    for i in 1..lines.len() {
+        let .Ok(field) = try std.text.split_once(lines[i], ": ") else { return .None }
+        if std.text.ascii_lower_str(field.before) == "supalight-engine" {
             if !jobs || health is .DockerDormant || field.after != "dormant" { return .None }
             health = .DockerDormant
         }
     }
-    if length { .Some(health) } else { .None }
+    .Some(health)
 }
 
 priv fn ping(path: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
