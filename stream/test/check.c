@@ -13,16 +13,18 @@ enum { WIRE = 3, LOCAL = 4, GRANT = 16384, WINDOW = 4 * GRANT, DATA = 0x8000, DR
 enum { READ, WRITE, SHUT, UNBOUND };
 enum { UNLIMITED = SIZE_MAX };
 #ifdef __APPLE__
-enum { STOP_SHUTDOWNS = 0 };
+enum { STOP_SHUTDOWNS = 0, UNBOUNDS = 0 };
+static const uint64_t pin = 0xa5ead5e9d1694b01;
 #else
-enum { STOP_SHUTDOWNS = 1 };
+enum { STOP_SHUTDOWNS = 1, UNBOUNDS = 1 };
+static const uint64_t pin = 0x5e99ccb816fb7f45;
 #endif
 
 struct end {
     size_t readable, writable;
     int read_fault, write_fault;
     bool eof;
-    unsigned shut[2];
+    unsigned shut[2], unbound;
     uint8_t sent[4096];
     size_t sent_size;
 };
@@ -55,6 +57,7 @@ struct engine {
 
 struct run {
     const struct engine *engine;
+    uint64_t digest;
     sl_Stream state;
     struct env env;
 };
@@ -124,10 +127,9 @@ static void absorb(uint8_t byte) {
     unsigned frame = peer->header[0] << 8 | peer->header[1];
     if (frame == ACK) peer->credit += GRANT;
     else if (frame == STOP) peer->stopped = true;
-    else if (frame == DRAIN) {}
     else if (frame == DATA) peer->finished = true;
     else if (frame > DATA && frame <= DATA + GRANT) peer->payload = frame - DATA;
-    else die("malformed frame on the wire");
+    else if (frame != DRAIN) die("malformed frame on the wire");
 }
 
 ssize_t env_read(int fd, void *data, size_t size) {
@@ -184,7 +186,7 @@ int env_shutdown(int fd, int how) {
 int env_setsockopt(int fd, int level, int option, const void *value, socklen_t size) {
     (void)value;
     (void)size;
-    enter(UNBOUND, fd, env->state, 0);
+    enter(UNBOUND, fd, env->state, 0)->unbound++;
     note(level);
     note(option);
     return 0;
@@ -556,9 +558,18 @@ static void drain(struct run *run) {
 
     s = fresh(run, 12);
     emit(DRAIN);
-    EXPECT(receive(run) == 2 && s->got_drain);
+    EXPECT(receive(run) == 2 && s->got_drain && env->ends[1].unbound == UNBOUNDS);
     emit(DRAIN);
-    EXPECT(receive(run) == 0);
+    EXPECT(receive(run) == 0 && env->ends[1].unbound == UNBOUNDS);
+
+    s = fresh(run, 12);
+    emit(DATA);
+    EXPECT(receive(run) == 2 && s->got_fin && !env->ends[1].unbound);
+
+    s = fresh(run, 12);
+    s->buffered = 1;
+    emit(DATA);
+    EXPECT(receive(run) == 2 && s->got_fin && env->ends[1].unbound == UNBOUNDS);
 }
 
 static const struct { const char *name; void (*body)(struct run *run); } fixtures[] = {
@@ -707,6 +718,12 @@ static void churn(struct plan *plan, unsigned event) {
     if (plan->fault && event == plan->fault_at) inject(plan);
 }
 
+static uint64_t fold(uint64_t digest, const void *data, size_t size) {
+    const uint8_t *bytes = data;
+    for (size_t i = 0; i < size; ++i) digest = (digest ^ bytes[i]) * 0x100000001b3ull;
+    return digest;
+}
+
 static bool trace(struct plan plan, const char *name, struct tally *tally) {
     enum { LIMIT = 800 };
     struct plan plans[2] = {plan, plan};
@@ -739,6 +756,8 @@ static bool trace(struct plan plan, const char *name, struct tally *tally) {
             if (open[i]) mask = runs[i].engine->pump(state);
             note(mask);
             if (trapped) break;
+            runs[i].digest = fold(runs[i].digest, &env->log, sizeof(env->log));
+            runs[i].digest = fold(runs[i].digest, state, offsetof(sl_Stream, output));
         }
         const char *difference = trapped ? blood_last_trap_msg() :
             runs[0].env.log != runs[1].env.log || runs[0].env.calls != runs[1].env.calls ? "I/O and results differ" :
@@ -750,6 +769,7 @@ static bool trace(struct plan plan, const char *name, struct tally *tally) {
         if (!sent_fin && s->sent_fin) sent_fin = event;
         if (!got_fin && s->got_fin) got_fin = event;
     }
+    for (int i = 0; i < 2; ++i) runs[i].digest = fold(runs[i].digest, &runs[i].state, sizeof(runs[i].state));
     bool clean = !mask && s->sent_fin && s->got_fin && s->wire_eof;
     tally->traces++;
     tally->events += event;
@@ -889,6 +909,12 @@ int main(void) {
     if (!failures && !(tally.stalls && tally.clean && tally.aborted && tally.stopped && tally.rejected &&
             tally.local_first && tally.peer_first && tally.together && tally.drains_sent && tally.drains_got && tally.gone)) {
         printf("FAIL a scenario class never ran\n");
+        failures++;
+    }
+    printf("digest: reference %016llx, blood %016llx, pinned %016llx\n", (unsigned long long)runs[0].digest,
+        (unsigned long long)runs[1].digest, (unsigned long long)pin);
+    if (!failures && (runs[0].digest != pin || runs[1].digest != pin)) {
+        printf("FAIL the traces no longer match the pinned digest\n");
         failures++;
     }
     double reference = idle(&runs[0]), blood = idle(&runs[1]);
