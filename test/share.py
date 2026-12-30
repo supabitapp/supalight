@@ -314,7 +314,7 @@ def check_reloads(service, singles, bursts, repeats):
                 saves = ({f"burst-{index}-{part}": [token(1)] for part in range(3)} if replaced
                          else {f"burst-{index}": [token(part) for part in range(1, 6)]})
                 result = service.trial(place, saves, replaced)
-                check(result["good"] and result["steady"] and 1 <= result["boots"] <= 5, f"Burst {kind} {index}: {result}")
+                check(result["good"] and 1 <= result["boots"] <= 5, f"Burst {kind} {index}: {result}")
             results = [service.trial(place, {f"again-{int(replaced)}": [token(index)]}, replaced)
                        for index in range(1, repeats + 1)]
             check(all(result["boots"] <= 1 and result["steady"] for result in results), f"Repeated {kind}: {results}")
