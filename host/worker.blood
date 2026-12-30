@@ -1,0 +1,11 @@
+namespace supalight.vm
+
+priv extern service Worker {
+    fn run() -> i32 = "sl_worker"
+}
+
+pub fn main() -> u8 {
+    provide { Worker } {
+        Worker.run().to_u8()
+    }
+}

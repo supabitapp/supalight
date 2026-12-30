@@ -418,12 +418,12 @@ static int statusSocket(NSString *home, int backlog) {
     return -1;
 }
 
-int main(int argc, const char *argv[]) {
-    bool eager = argc == 16 && !strcmp(argv[15], "--eager");
-    if (argc != 15 && !eager) return 2;
-    signal(SIGPIPE, SIG_IGN);
+int sl_worker(void) {
     @autoreleasepool {
         NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
+        bool eager = args.count == 16 && [args[15] isEqualToString:@"--eager"];
+        if (args.count != 15 && !eager) return 2;
+        signal(SIGPIPE, SIG_IGN);
         NSString *home = args[1];
         uint64_t cpu = args[2].longLongValue, mib = args[3].longLongValue;
         BOOL full = [args[4] isEqualToString:@"full"];

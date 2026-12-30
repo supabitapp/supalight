@@ -7,10 +7,9 @@ host: .build/supalight .build/supalight-vm
 	blood build -o $@.tmp
 	mv $@.tmp $@
 
-.build/supalight-vm: $(wildcard host/* guest/*.h)
+.build/supalight-vm: workspace.blood $(wildcard host/* guest/*.h)
 	mkdir -p .build
-	$(CC) -O2 -std=c17 -Wall -Wextra -fobjc-arc $(wildcard host/*.m) -o $@.tmp \
-		-framework CoreFoundation -framework Foundation -framework Virtualization
+	blood build supalight.vm.main -o $@.tmp
 	codesign --force --sign - --entitlements host/entitlements.plist $@.tmp
 	mv $@.tmp $@
 

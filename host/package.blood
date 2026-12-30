@@ -1,0 +1,13 @@
+Package {
+    name: "supalight.vm"
+    version: "0.1.0"
+    entry: "supalight.vm.main"
+    ffi: Ffi {
+        symbols: ["sl_worker"]
+        macos: Link {
+            c_sources: ["datagram.m", "engine.m", "machine.m", "ports.m", "route.m", "swap.m", "transport.m"]
+            c_flags: ["-O2", "-std=c17", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"]
+            frameworks: ["CoreFoundation", "Foundation", "Virtualization"]
+        }
+    }
+}
