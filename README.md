@@ -115,7 +115,7 @@ Existing disks keep their format. Disks with fast commits enabled remain at risk
 
 The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
-For a read-only share, the Mac worker [watches the directory](host/share.m) and sends changed paths to the guest over vsock. A small [Linux module](guest/refresh.c) looks each path up again, drops its cached pages and notifies its watchers.
+For a read-only share, the Mac worker [watches the directory](host/share.m) and sends changed paths to the guest over vsock. A small [Linux module](guest/refresh.c) looks each path up again, drops its cached pages and notifies its watchers. The module also lists the watched paths, which the guest sends back every second for the Mac to check.
 
 The [task launcher](guest/tasks.c) accepts one-shot tasks over vsock only from the host and isolates each one. To prepare an image, it asks a [Go service](guest/images) on a Unix socket that never leaves the guest. The first request starts that service. It looks up images through containerd. While Docker is dormant it reads containerd's store read-only instead. The guest build installs the Go toolchain in a build stage. The Mac needs no Go installation.
 
@@ -153,7 +153,9 @@ The share is read-only. Set `SUPALIGHT_SHARE_MODE=rw` at startup to let the VM c
 
 On a read-only share, Supalight forwards Mac edits to file watchers in containers. A watcher of the file or its directory gets an `inotify` event, and its next read returns the new content. This covers saves in place, saves that replace the file and replaced directories. In the [share test](test/share.py), `node --watch` restarted once for each save.
 
-The Mac reports edits through its file event service, so a busy Mac can delay an event by seconds. Supalight scans the share again when the Mac drops edits or the connection to the guest restarts. Watchers can then get events for files that did not change. Moving the shared directory on the Mac stops the events until you restart Supalight, and `machine.log` says so.
+A save reaches a watcher within two seconds. The Mac's file event service usually reports it in milliseconds, but that service can run seconds late, drop an edit, or stay silent while a program keeps the file open. So once a second the guest also sends the Mac the files and directories that containers watch, and the Mac compares each one, and each entry of a watched directory, with what it last reported. In a test of 25 saves the event service never reported, the slowest event took 0.99 seconds. The check costs one `lstat` per watched path each second.
+
+A watcher that starts less than a second before a save can miss it when the event service also stays silent. Supalight scans the share again when the Mac drops edits or the connection to the guest restarts. Watchers can then get events for files that did not change. Moving the shared directory on the Mac stops the events until you restart Supalight, and `machine.log` says so.
 
 Supalight does not forward Mac edits on a read-write share, so prefer polling there. While no container watches the share, the guest can reuse what it knows about a shared file for about a second. A container that just used a file may then read stale or partial data, or fail to open it, right after an edit on the Mac. Retry after a moment.
 
