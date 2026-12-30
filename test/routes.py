@@ -69,11 +69,37 @@ def echo(port):
                 raise RuntimeError("TCP stream corrupted or truncated")
 
 
+def early_listener():
+    container = docker("run", "-d", "--pull=never", "-p", "127.0.0.1::8080", "-p", "127.0.0.1::8081",
+                       IMAGE, "sh", "-ec", """
+        nc -l -p 8081 -e sh -ec 'echo armed; read start'
+        nc -l -p 8080 -e sh -ec 'cat >/dev/null; echo ready'
+    """)
+    try:
+        def port(number):
+            return int(docker("port", container, str(number)).rsplit(":", 1)[1])
+
+        address = ("127.0.0.1", port(8080))
+        with socket.create_connection(("127.0.0.1", port(8081)), timeout=5) as gate:
+            with gate.makefile("rb") as signal:
+                if signal.readline() != b"armed\n":
+                    raise RuntimeError("listener gate failed")
+            with socket.create_connection(address, timeout=5) as client:
+                client.shutdown(socket.SHUT_WR)
+                gate.sendall(b"start\n")
+                with client.makefile("rb") as reply:
+                    if reply.read() != b"ready\n":
+                        raise RuntimeError("early half-close lost the one-shot response")
+    finally:
+        docker("rm", "-f", container)
+
+
 def main():
     if os.environ["DOCKER_HOST"] != f"unix://{os.environ['SUPALIGHT_HOME']}/docker.sock" or \
             docker("info", "--format", "{{.Name}}") != "supalight":
         raise RuntimeError("run this test in an isolated Supalight instance")
     lease()
+    early_listener()
     container = docker("run", "-d", "--pull=never", "-p", "127.0.0.1::8080", IMAGE,
                        "nc", "-ll", "-p", "8080", "-e", "/bin/cat")
     try:

@@ -6,6 +6,8 @@
 #include <net/if_dl.h>
 #include <net/route.h>
 #include <netinet/tcp.h>
+#include <netinet/tcp_fsm.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -129,50 +131,89 @@ static BOOL reserveConnection(void) {
     return YES;
 }
 
-static void connectDirect(int client, VZMACAddress *mac, uint16_t port, dispatch_queue_t queue, dispatch_block_t fallback) {
+BOOL sl_pending(int client, VZVirtioSocketConnection *lease) {
+    struct pollfd watch = {.fd = lease.fileDescriptor, .events = POLLIN};
+    if (watch.fd < 0 || poll(&watch, 1, 0) != 0) return NO;
+    struct tcp_connection_info tcp;
+    socklen_t size = sizeof(tcp);
+    if (getsockopt(client, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcp, &size)) return NO;
+    return tcp.tcpi_state == TCPS_ESTABLISHED || tcp.tcpi_state == TCPS_CLOSE_WAIT;
+}
+
+static void connectDirect(int client, VZMACAddress *mac, uint16_t port, dispatch_queue_t queue,
+                          VZVirtioSocketConnection *lease, dispatch_block_t fallback, uint64_t deadline, unsigned delay) {
+    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) return fallback();
     struct sl_route route = destination(mac);
     if (!route.index || !ownsNeighbor(route, mac)) return fallback();
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr = route.address};
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return fallback();
+    int no = 0;
+    setsockopt(fd, IPPROTO_TCP, TCP_ENABLE_ECN, &no, sizeof(no));
     int yes = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
     setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    dispatch_block_t refused = ^{
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now >= deadline) return fallback();
+        uint64_t wait = MIN(deadline - now, delay * NSEC_PER_MSEC);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait), dispatch_get_main_queue(), ^{
+            if (!sl_pending(client, lease)) { close(client); return; }
+            if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline || !reserveConnection()) return fallback();
+            dispatch_async(queue, ^{ connectDirect(client, mac, port, queue, lease, fallback, deadline, delay * 2); });
+        });
+    };
     if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &route.index, sizeof(route.index)) ||
-        fcntl(fd, F_SETFL, O_NONBLOCK) ||
-        (connect(fd, (struct sockaddr *)&address, sizeof(address)) && errno != EINPROGRESS)) {
+        fcntl(fd, F_SETFL, O_NONBLOCK)) {
         close(fd);
         return fallback();
     }
+    __block int result = ECANCELED;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        if (!sl_pending(client, lease)) return;
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) result = ETIMEDOUT;
+        else result = connect(fd, (const struct sockaddr *)&address, sizeof(address)) ? errno : 0;
+    });
+    if (result && result != EINPROGRESS) {
+        close(fd);
+        if (result == ECANCELED) { close(client); return; }
+        return result == ECONNREFUSED ? refused() : fallback();
+    }
     dispatch_source_t ready = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, fd, 0, queue);
-    __block BOOL connected = NO;
-    dispatch_source_set_event_handler(ready, ^{
+    dispatch_source_set_event_handler(ready, ^{ dispatch_source_cancel(ready); });
+    dispatch_source_set_cancel_handler(ready, ^{
         int error;
         socklen_t size = sizeof(error);
-        connected = !getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) && !error;
-        dispatch_source_cancel(ready);
-    });
-    dispatch_source_set_cancel_handler(ready, ^{
-        if (connected) {
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size)) error = errno;
+        struct sockaddr_in peer;
+        socklen_t length = sizeof(peer);
+        if (!error && !getpeername(fd, (struct sockaddr *)&peer, &length)) {
             struct sl_route current = destination(mac);
             if (current.index == route.index && current.address.s_addr == route.address.s_addr && ownsNeighbor(route, mac)) {
-                dispatch_async(dispatch_get_main_queue(), ^{ sl_relay(client, fd, ^{ close(fd); }); });
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!sl_pending(client, lease)) { close(fd); close(client); return; }
+                    sl_relay(client, fd, ^{ close(fd); });
+                });
                 return;
             }
         }
         close(fd);
+        if (error == ECONNREFUSED) return refused();
+        if (error == ECONNRESET || error == ECONNABORTED) { close(client); return; }
         fallback();
     });
     dispatch_resume(ready);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), queue, ^{ dispatch_source_cancel(ready); });
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, now < deadline ? deadline - now : 0), queue, ^{ dispatch_source_cancel(ready); });
 }
 
-void sl_connect(int client, VZMACAddress *mac, uint32_t port, dispatch_block_t fallback) {
+void sl_connect(int client, VZMACAddress *mac, uint32_t port, VZVirtioSocketConnection *lease, dispatch_block_t fallback) {
     if (port < 1024 || port > UINT16_MAX || !reserveConnection()) return fallback();
     static dispatch_once_t once;
     static dispatch_queue_t queue;
     dispatch_once(&once, ^{ queue = dispatch_queue_create("supalight.routes", DISPATCH_QUEUE_SERIAL); });
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 200 * NSEC_PER_MSEC;
     dispatch_async(queue, ^{
-        connectDirect(client, mac, port, queue, ^{ dispatch_async(dispatch_get_main_queue(), fallback); });
+        connectDirect(client, mac, port, queue, lease, ^{ dispatch_async(dispatch_get_main_queue(), fallback); }, deadline, 2);
     });
 }

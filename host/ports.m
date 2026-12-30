@@ -55,10 +55,14 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
         return;
     }
     dispatch_source_t source = sl_listen(fd, ^(int client) {
-        sl_connect(client, mac, ntohl(request.direct), ^{
+        sl_connect(client, mac, ntohl(request.direct), lease, ^{
+            if (!sl_pending(client, lease)) { close(client); return; }
             [device connectToPort:ntohl(request.service) completionHandler:^(VZVirtioSocketConnection *guest, NSError *__unused error) {
-                if (guest) sl_forward(client, guest, ^{});
-                else close(client);
+                if (guest && sl_pending(client, lease)) sl_forward(client, guest, ^{});
+                else {
+                    [guest close];
+                    close(client);
+                }
             }];
         });
     });
