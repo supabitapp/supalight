@@ -5,7 +5,7 @@ RUN apk add --no-cache gcc musl-dev binutils file
 COPY --from=blood libstream.a /blood/
 COPY stream.h stream_abi.h io.c /stream/
 COPY test/*.c test/*.h /stream/test/
-RUN cc -O2 -std=c17 -Wall -Wextra -Werror -pthread /stream/test/*.c /blood/libstream.a -o /check && \
+RUN cc -O2 -std=c17 -Wall -Wextra -Werror -pthread -Wl,--gc-sections /stream/test/*.c /blood/libstream.a -o /check && \
     { file /check; readelf -d /check; } >/check.txt
 
 FROM base AS run

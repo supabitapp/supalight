@@ -690,20 +690,15 @@ static bool trace(struct plan plan, const char *name, struct tally *tally) {
             s->local_gone = plan.local_gone;
         }
         mask = 1;
-        int code = 0;
         if (!open) {
             long count = sl_receive(s);
-            code = blood_last_trap_code();
             note(count);
-            if (!code && (count == SL_IO_AGAIN || count == SL_IO_INTERRUPTED)) continue;
+            if (count == SL_IO_AGAIN || count == SL_IO_INTERRUPTED) continue;
             if (count <= 0 || s->wire_eof || s->got_fin) mask = 0;
             else open = s->buffered;
         }
-        if (!code && open) {
-            mask = sl_pump(s);
-            code = blood_last_trap_code();
-        }
-        if (code) {
+        if (open) mask = sl_pump(s);
+        if (blood_last_trap_code()) {
             printf("FAIL trace %s seed %u event %u: %s\n", name, plan.seed, event, blood_last_trap_msg());
             return false;
         }
