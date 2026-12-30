@@ -23,6 +23,7 @@ PROBES = [
     "p:execargs __arm64_sys_execve " + " ".join(f"a{k}=+u0(+u{8 * k}(+8($arg1))):ustring" for k in range(14)),
     "p:rtmsg rtnetlink_rcv_msg type=+4($arg2):u16",
     "r:rtmsg_ret rtnetlink_rcv_msg",
+    "p:netns_move __dev_change_net_namespace",
     "p:barrier rcu_barrier",
     "r:barrier_ret rcu_barrier",
     "p:netns_free cleanup_net",

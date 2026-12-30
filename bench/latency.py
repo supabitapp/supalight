@@ -201,6 +201,8 @@ def operations(text, files, daemon):
             found.append((begun, stamp - waited, f"{label} excluding RCU barriers"))
             if waited:
                 found.append((begun, begun + waited, f"RCU barriers inside {label}"))
+        elif kind == "netns_move" and (thread, "rtnl") in pending:
+            pending[thread, "rtnl"][1] += " namespace move"
         elif kind in ("barrier", "netns_free"):
             pending[thread, kind] = stamp
         elif kind == "barrier_ret" and (thread, "barrier") in pending:
