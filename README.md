@@ -186,7 +186,7 @@ When idle, the guest stops Docker if it is running and unmounts the disk. A smal
 
 `supalight status` checks readiness without waking a sleeping VM, starting Docker or resetting the idle timer. It reports `Docker dormant` when the jobs API is ready and Docker hasn't started.
 
-During a transition, the check can take up to five seconds. `Stopped or starting` (exit code 1) means the check couldn't confirm the VM's state. A running VM started by an older version can also give this result. To switch the VM to the new version, run `supalight stop` and then `supalight start` when you can interrupt your workloads. Save any job files and logs you need before stopping.
+During a transition, the check can wait about five seconds before giving up. `Stopped or starting` (exit code 1) means the check couldn't confirm the VM's state. A running VM started by an older version can also give this result. To switch the VM to the new version, run `supalight stop` and then `supalight start` when you can interrupt your workloads. Save any job files and logs you need before stopping.
 
 Supalight can defer Docker on a new disk or after a verified clean, idle shutdown. It starts Docker at boot for older disks without that record, pending recovery, saved containers (even stopped ones), Swarm data or plugin state. Docker applies restart policies when it starts.
 
@@ -250,6 +250,45 @@ The guest can reuse what it knows about a shared file for about a second. A cont
 
 Every open of a shared file crosses to the Mac. Keep `node_modules` and build caches on a named volume to avoid those crossings.
 
+### Watch Mac edits without a bind mount
+
+In a test with Compose 5.8.0 and a Node service, Watch copied asset edits into the container without restarting it. Each of four edits to `version.cjs` restarted `web` and interrupted a request.
+
+Put these rules under `services.web` in `compose.yaml`.
+
+```yaml
+develop:
+  watch:
+    - action: sync
+      path: ./src
+      target: /home/node/src
+      ignore: [version.cjs]
+      initial_sync: true
+    - action: sync+restart
+      path: ./module
+      target: /home/node/src
+      include: [version.cjs]
+      initial_sync: false
+```
+
+Keep assets in `./src` and only `version.cjs` in `./module`. Watch skips the module on startup. Start with the current copy in `/home/node/src` and preserve it across restarts. The service user needs write access there and the commands `stat`, `mkdir`, `rmdir` and `rm`.
+
+Use a running instance with the service image already loaded. From the Supalight directory, use the same `SUPALIGHT_HOME` you started it with. Replace `/path/to/project` with your project directory. This example skips the project's `.env` file.
+
+```sh
+(
+    host=$(.build/supalight socket) || exit 1
+    cd /path/to/project || exit 1
+    unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+    unset COMPOSE_PROJECT_NAME COMPOSE_REMOVE_ORPHANS
+    export DOCKER_HOST="${host:?}" COMPOSE_DISABLE_ENV_FILE=1
+    docker --host "$host" compose -f compose.yaml up -d --no-build --pull never web &&
+        docker --host "$host" compose -f compose.yaml watch --no-up web
+)
+```
+
+Wait for Watch to start before editing. Stopping Watch leaves `web` running.
+
 ## Return memory while services stay up
 
 On macOS 27 or later, Supalight can use Mac memory as temporary Linux swap. This helps when a short job needs much more memory than a service you want to keep running. Set the swap pool at startup, then limit the job's resident memory with Docker. The feature requires a build with the macOS 27 SDK or later.
@@ -265,9 +304,34 @@ Here the job can use 128 MiB of guest RAM and up to 896 MiB of swap. Docker coun
 
 Paging can slow down a job and raise peak memory use. The benefit is a smaller footprint after the job exits. Unused pages in ordinary guest RAM may still count against the Mac until the VM sleeps. Leave swap disabled for workloads that fit comfortably in memory.
 
+### Try 1 GiB of RAM with 3 GiB of swap
+
+A smaller guest can reduce Supalight's footprint on the Mac. Some swap can stay in use after a job exits, and a large job can still run out of memory.
+
+On one Mac, we compared this setup with the default 4 GiB guest without swap. We ran three 1.5 GiB jobs per setup on each kernel, stock and compact. The smaller guest's median Mac footprint was about 1.3 GiB lower, measured 5 to 8 seconds after each job. Reading back and verifying the data took 0.40 to 0.47 seconds longer. The smaller guest's footprint rose by about 50 MiB from the first job to the third.
+
+Run this from the Supalight directory to check the guest totals. The new instance needs registry access to pull `alpine:3.23`.
+
+```sh
+env -i PATH="$PATH" /bin/sh -eu <<'SH'
+SUPALIGHT_HOME=$(mktemp -d /tmp/supalight.XXXXXX)
+export SUPALIGHT_HOME HOME="${SUPALIGHT_HOME:?}"
+trap '.build/supalight stop || exit 1' EXIT
+trap 'exit 1' HUP INT TERM
+printf 'SUPALIGHT_HOME=%s\n' "$SUPALIGHT_HOME"
+SUPALIGHT_MEMORY_MIB=1024 SUPALIGHT_SWAP_MIB=3072 SUPALIGHT_HOST_PORTS=none \
+    .build/supalight start
+host=$(.build/supalight socket)
+docker --host "${host:?}" run --rm alpine:3.23 \
+    awk '/^(MemTotal|SwapTotal):/' /proc/meminfo
+SH
+```
+
+Expect `MemTotal` just under 1 GiB and `SwapTotal` near 3 GiB. The shell requests shutdown on exit and leaves the printed directory on disk. If shutdown fails, retry `.build/supalight stop` with the printed `SUPALIGHT_HOME`.
+
 ## Current limits
 
-Git build contexts are unavailable in this guest. Use disposable development data for now.
+Git build contexts are unavailable in this guest. Use only disposable development data and [shut down the VM gracefully](#stop-the-vm). On two earlier builds, Docker listed a deleted container again after an abrupt VM stop and reported that its writable layer was missing. We don't know whether this still happens in the current release or, if so, how often.
 
 ## Settings
 
