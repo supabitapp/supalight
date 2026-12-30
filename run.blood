@@ -21,14 +21,9 @@ priv fn run_image(home: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Std
         std.sys.Stdio.eprintln("Usage: supalight run [--network=bridge|none|container:ID] IMAGE COMMAND [ARG...]")
         return 2
     }
-    let image = args[index]
-    if image.is_empty() || image.len() > 4096 || image.contains("\n") {
-        std.sys.Stdio.eprintln("Cannot resolve local image $image. Pull or build it first.")
-        return 125
-    }
     let request = std.bytes.Bytes.new()
     request.push_u32_be(0)
-    request.push_str(image)
+    request.push_str(args[index])
     request.push_byte(0)
     request.push_str(network)
     request.push_byte(0)

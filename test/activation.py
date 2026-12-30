@@ -4,16 +4,12 @@ import subprocess
 import sys
 
 from idle import output, wait_for_sleep
+from settings import restart
 from tasks import IMAGE, check, docker, run
 
 
 def status(cli):
     return output(cli, "status").splitlines()[0]
-
-
-def restart(cli, **settings):
-    output(cli, "stop")
-    subprocess.run([cli, "start"], check=True, timeout=35, env={**os.environ, **settings}, stdout=subprocess.DEVNULL)
 
 
 @contextlib.contextmanager
@@ -48,7 +44,7 @@ def check_service(cli, running):
         docker("exec", service, "sh", "-ec", "echo saved >/proof")
         docker("update", "--memory=64m", "--memory-swap=96m", "--pids-limit=48", service)
         check_limits(service)
-        restart(cli)
+        restart()
         check(status(cli) == running, "Docker did not start with a restart policy")
         check(docker("exec", service, "cat", "/proof") == "saved", "service did not resume with its files")
         check_limits(service)
@@ -93,12 +89,12 @@ def check_dormant(cli, running):
 def main(cli):
     running = "Running at " + os.environ["DOCKER_HOST"]
     check_service(cli, running)
-    restart(cli, SUPALIGHT_IDLE_SECONDS="1")
+    restart(SUPALIGHT_IDLE_SECONDS="1")
     check(status(cli) == running, "start left Docker dormant")
     try:
         check_dormant(cli, running)
     finally:
-        restart(cli)
+        restart()
     check(status(cli) == running, "plain start left Docker dormant")
 
 

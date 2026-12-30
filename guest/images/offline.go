@@ -363,16 +363,16 @@ func resolveCold(ref string) (*coldImage, error) {
 	return &coldImage{id, chosen.mounted(), mounts}, nil
 }
 
-func offline(ref string) (string, *mountedImage, bool) {
+func offline(ref string) (string, bool) {
 	cold, err := resolveCold(ref)
 	if err != nil {
-		return "", nil, false
+		return "", false
 	}
-	image, err := loadImage(cold.id, func(root string, _ *os.File) (*mountedImage, error) {
+	_, err = loadImage(cold.id, func(root string, _ *os.File) (*mountedImage, error) {
 		if cold.mounts == nil {
 			return nil, errMiss
 		}
 		return cold.image, mount.All(cold.mounts, root)
 	})
-	return cold.id, image, err == nil
+	return cold.id, err == nil
 }

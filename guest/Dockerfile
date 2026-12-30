@@ -45,6 +45,7 @@ COPY images/go.mod images/go.sum /src/
 RUN cd /src && go mod download
 COPY images/ /src/
 RUN --mount=type=cache,target=/root/.cache/go-build sha256sum -c /go-runtime.sha256 && cd /src && \
+    CGO_ENABLED=0 go test . && \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /images . && sha256sum /images && \
     install -d /out/usr/share/licenses/supalight-images && cd /out/usr/share/licenses/supalight-images && \
     go version -m /images > modules && \

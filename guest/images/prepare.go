@@ -239,29 +239,29 @@ func defaultUser(spec string) bool {
 
 type unknownImage struct{ error }
 
-func prepareImage(ctx context.Context, ref string) (string, *mountedImage, error) {
+func prepareImage(ctx context.Context, ref string) (string, error) {
 	if err := ctx.Err(); err != nil {
-		return "", nil, err
+		return "", err
 	}
-	if id, image, cached := offline(ref); cached {
-		return id, image, nil
+	if id, cached := offline(ref); cached {
+		return id, nil
 	}
 	if _, err := reference.ParseAnyReference(ref); err != nil {
-		return "", nil, unknownImage{err}
+		return "", unknownImage{err}
 	}
 	if err := ensureEngine(ctx); err != nil {
-		return "", nil, err
+		return "", err
 	}
 	id, err := imageDigest(ctx, ref)
 	if err != nil {
 		if _, lookup := status.FromError(err); !lookup || status.Code(err) == codes.NotFound {
 			err = unknownImage{err}
 		}
-		return "", nil, err
+		return "", err
 	}
 	image, err := loadImage(id, pin(id))
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
-	return id, image, current(ctx, id, image)
+	return id, current(ctx, id, image)
 }

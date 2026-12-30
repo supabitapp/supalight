@@ -48,11 +48,11 @@ func engineID(ctx context.Context, ref string) string {
 }
 
 func resolveImage(ctx context.Context, ref string) (string, error) {
-	id, _, err := prepareImage(ctx, ref)
+	id, err := prepareImage(ctx, ref)
 	var unknown unknownImage
 	if errors.As(err, &unknown) && ctx.Err() == nil {
 		if found := engineID(ctx, ref); found != "" {
-			id, _, err = prepareImage(ctx, found)
+			id, err = prepareImage(ctx, found)
 		}
 	}
 	if errors.As(err, &unknown) {
