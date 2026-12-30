@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from cycles import ALPINE, Engine, spans
-from latency import PHASES, PYTHON, STAGES, Guest, cycle_sums, instance, measure, p95, table
+from latency import PHASES, PULL, PYTHON, STAGES, Guest, cycle_sums, instance, measure, p95, table
 
 ORDER = ["control", "candidate", "candidate", "control"]
 COLUMNS = ["Control", "Control p95", "Candidate", "Candidate p95", "Paired difference"]
@@ -25,7 +25,7 @@ def boot(cli, out, args):
             subprocess.run([*docker, "load", "--quiet", "--input", archive], check=True)
         else:
             for image in (ALPINE, PYTHON):
-                subprocess.run([*docker, "pull", "--quiet", "--platform", "linux/arm64", image], check=True)
+                subprocess.run([PULL, "--platform", "linux/arm64", image], env={**os.environ, "DOCKER_HOST": url}, check=True)
             subprocess.run([*docker, "save", "--output", archive, ALPINE, PYTHON], check=True)
         guest = Guest(docker)
         stack.callback(guest.close)

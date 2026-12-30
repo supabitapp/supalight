@@ -180,7 +180,7 @@ def failed_start(baseline):
 def main():
     with instance(sys.argv[1] if len(sys.argv) > 1 else ".build/supalight") as url:
         os.environ["DOCKER_HOST"] = url
-        docker("pull", "--quiet", "--platform", "linux/arm64", IMAGE)
+        subprocess.run([Path(__file__).with_name("pull"), "--platform", "linux/arm64", IMAGE], check=True)
         docker("network", "create", NETWORK)
         for name, network in WITNESSES.items():
             docker("run", "-d", "--pull=never", "--name", name, "--network", network, "-p", "127.0.0.1::8080", IMAGE, *SERVER)
