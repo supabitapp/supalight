@@ -108,10 +108,10 @@ def released():
         docker("rm", "-f", probe)
 
 
-def saturate(stream):
+def saturate(write):
     with contextlib.suppress(OSError):
         while True:
-            stream.write(BLOCK)
+            write(BLOCK)
 
 
 def upload(index):
@@ -120,7 +120,7 @@ def upload(index):
         ["docker", "run", "--rm", "-i", "--network=none", IMAGE, "sh", "-c",
          f"head -c {taken} | sha256sum; exit 37"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
-    writer = threading.Thread(target=saturate, args=(consumer.stdin,))
+    writer = threading.Thread(target=saturate, args=(consumer.stdin.write,))
     writer.start()
     try:
         output = consumer.stdout.read()
@@ -185,9 +185,7 @@ def payload(frames):
 
 def flood(client):
     client.settimeout(1)
-    with contextlib.suppress(OSError):
-        while True:
-            client.sendall(BLOCK)
+    saturate(client.sendall)
 
 
 def abandon(client, pause):
@@ -293,7 +291,7 @@ def check_abandoned_upload():
         with released():
             client = subprocess.Popen(["docker", "attach", container], stdin=subprocess.PIPE,
                                       stdout=subprocess.DEVNULL, bufsize=0)
-            writer = threading.Thread(target=saturate, args=(client.stdin,))
+            writer = threading.Thread(target=saturate, args=(client.stdin.write,))
             writer.start()
             time.sleep(1)
             client.kill()

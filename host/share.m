@@ -11,12 +11,9 @@ static const FSEventStreamEventFlags SL_SHARE_LOST = kFSEventStreamEventFlagMust
     kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagEventIdsWrapped;
 
 struct sl_entry {
-    ino_t inode;
-    off_t size;
+    uint64_t inode, size;
     struct timespec modified, changed;
-    mode_t mode;
-    uid_t owner;
-    gid_t group;
+    uint32_t mode, owner, group, present;
 };
 
 @interface SLShare : NSObject
@@ -128,20 +125,18 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     NSString *key = @(name);
     if (!key) return;
     struct stat now;
-    struct sl_entry entry = {0};
-    BOOL present = !lstat(path, &now);
-    if (present) entry = (struct sl_entry){now.st_ino, now.st_size, now.st_mtimespec, now.st_ctimespec,
-                                           now.st_mode, now.st_uid, now.st_gid};
-    NSData *state = present ? [NSData dataWithBytes:&entry length:sizeof(entry)] : NSData.data;
+    struct sl_entry entry = {0}, before = {0};
+    if (!lstat(path, &now)) entry = (struct sl_entry){now.st_ino, now.st_size, now.st_mtimespec, now.st_ctimespec,
+                                                     now.st_mode, now.st_uid, now.st_gid, 1};
+    NSData *state = [NSData dataWithBytes:&entry length:sizeof(entry)];
     NSData *earlier = _known[key];
     if ([earlier isEqualToData:state]) return;
-    struct sl_entry before = {0};
-    if (earlier.length) memcpy(&before, earlier.bytes, sizeof(before));
+    [earlier getBytes:&before length:sizeof(before)];
     unsigned char intent = SL_SHARE_INTENT;
-    BOOL same = earlier.length && present && before.inode == entry.inode;
+    BOOL same = before.present && entry.present && before.inode == entry.inode;
     BOOL attributes = same && (before.mode != entry.mode || before.owner != entry.owner || before.group != entry.group);
-    if (present ? S_ISDIR(now.st_mode) : earlier.length ? S_ISDIR(before.mode) : folder) intent |= SL_SHARE_DIRECTORY;
-    if (same && S_ISDIR(now.st_mode) && !attributes) {
+    if (entry.present ? S_ISDIR(entry.mode) : before.present ? S_ISDIR(before.mode) : folder) intent |= SL_SHARE_DIRECTORY;
+    if (same && S_ISDIR(entry.mode) && !attributes) {
         _known[key] = state;
         return;
     }
@@ -149,7 +144,7 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
         before.modified.tv_nsec != entry.modified.tv_nsec;
     intent |= content ? SL_SHARE_CONTENT : SL_SHARE_ATTRIBUTES;
     if (attributes) intent |= SL_SHARE_ATTRIBUTES;
-    if (created && present && !earlier.length) intent |= SL_SHARE_CREATED;
+    if (created && entry.present && !before.present) intent |= SL_SHARE_CREATED;
     if (_known.count >= SL_SHARE_KNOWN) [_known removeAllObjects];
     _known[key] = state;
     size_t length = strlen(name) + 1;

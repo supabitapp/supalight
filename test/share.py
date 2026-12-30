@@ -366,4 +366,4 @@ def main(cli, saves, singles):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], *(int(value) for value in (sys.argv[2:] + ["10", "2"][len(sys.argv) - 2:])))
+    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 10, int(sys.argv[3]) if len(sys.argv) > 3 else 2)
