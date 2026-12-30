@@ -34,3 +34,159 @@
 +	}
 +	return err
 +}
+--- a/daemon/libnetwork/driverapi/driverapi.go
++++ b/daemon/libnetwork/driverapi/driverapi.go
+@@ -139,6 +139,10 @@
+ 	ReleaseIPv6(ctx context.Context, nid, eid string) error
+ }
+ 
++type LinkReleaser interface {
++	ReleaseLink(nid, eid string) bool
++}
++
+ // GwAllocChecker is an optional interface for a network driver.
+ type GwAllocChecker interface {
+ 	// GetSkipGwAlloc returns true if the opts describe a network
+--- a/daemon/libnetwork/drivers/bridge/bridge_linux.go
++++ b/daemon/libnetwork/drivers/bridge/bridge_linux.go
+@@ -132,6 +132,7 @@
+ 	id              string
+ 	nid             string
+ 	srcName         string
++	linkReleased    bool
+ 	addr            *net.IPNet
+ 	addrv6          *net.IPNet
+ 	macAddress      net.HardwareAddr
+@@ -986,11 +987,7 @@
+ 		if err := n.releasePorts(ep); err != nil {
+ 			log.G(context.TODO()).Warn(err)
+ 		}
+-		if link, err := d.nlh.LinkByName(ep.srcName); err == nil {
+-			if err := d.nlh.LinkDel(link); err != nil {
+-				log.G(context.TODO()).WithError(err).Errorf("Failed to delete interface (%s)'s link on endpoint (%s) delete", ep.srcName, ep.id)
+-			}
+-		}
++		d.deleteHostLink(ep)
+ 
+ 		if err := d.storeDelete(ep); err != nil {
+ 			log.G(context.TODO()).Warnf("Failed to remove bridge endpoint %.7s from store: %v", ep.id, err)
+@@ -1362,17 +1359,37 @@
+ 
+ 	// Try removal of link. Discard error: it is a best effort.
+ 	// Also make sure defer does not see this error either.
++	d.deleteHostLink(ep)
++
++	if err := d.storeDelete(ep); err != nil {
++		log.G(context.TODO()).Warnf("Failed to remove bridge endpoint %.7s from store: %v", ep.id, err)
++	}
++
++	return nil
++}
++
++func (d *driver) deleteHostLink(ep *bridgeEndpoint) {
++	if ep.linkReleased {
++		return
++	}
+ 	if link, err := d.nlh.LinkByName(ep.srcName); err == nil {
+ 		if err := d.nlh.LinkDel(link); err != nil {
+ 			log.G(context.TODO()).WithError(err).Errorf("Failed to delete interface (%s)'s link on endpoint (%s) delete", ep.srcName, ep.id)
+ 		}
+ 	}
++}
+ 
+-	if err := d.storeDelete(ep); err != nil {
+-		log.G(context.TODO()).Warnf("Failed to remove bridge endpoint %.7s from store: %v", ep.id, err)
++func (d *driver) ReleaseLink(nid, eid string) bool {
++	n, err := d.getNetwork(nid)
++	if err != nil {
++		return false
+ 	}
+-
+-	return nil
++	ep, err := n.getEndpoint(eid)
++	if err != nil || ep == nil {
++		return false
++	}
++	ep.linkReleased = true
++	return true
+ }
+ 
+ func (d *driver) EndpointOperInfo(nid, eid string) (map[string]any, error) {
+--- a/daemon/libnetwork/endpoint.go
++++ b/daemon/libnetwork/endpoint.go
+@@ -855,7 +855,9 @@
+ 
+ 	// Delete interfaces, routes etc. from the OS.
+ 	if osSbox != nil {
+-		releaseOSSboxResources(osSbox, ep)
++		releaser, deleteLink := d.(driverapi.LinkReleaser)
++		deleteLink = deleteLink && sbInDelete && !sb.config.useDefaultSandBox && releaser.ReleaseLink(n.id, ep.id)
++		releaseOSSboxResources(osSbox, ep, deleteLink)
+ 
+ 		// Even if the interface was initially created in the container's namespace, it's
+ 		// now been moved out. When a legacy link is deleted, the Endpoint is removed and
+--- a/daemon/libnetwork/osl/interface_linux.go
++++ b/daemon/libnetwork/osl/interface_linux.go
+@@ -178,6 +178,22 @@
+ 	return nameSpace.RemoveInterface(i)
+ }
+ 
++func (i *Interface) Delete() error {
++	i.stop()
++	n := i.ns
++	iface, err := n.nlHandle.LinkByName(i.DstName())
++	if err != nil {
++		return err
++	}
++	if err := n.nlHandle.LinkDel(iface); err != nil {
++		return err
++	}
++	n.mu.Lock()
++	n.removeInterface(i)
++	n.mu.Unlock()
++	return nil
++}
++
+ // stop stops the interface's background tasks. It is safe to call more than
+ // once, and from multiple goroutines.
+ func (i *Interface) stop() {
+--- a/daemon/libnetwork/sandbox_linux.go
++++ b/daemon/libnetwork/sandbox_linux.go
+@@ -15,11 +15,15 @@
+ // Linux-specific container configuration flags.
+ type containerConfigOS struct{} //nolint:nolintlint,unused // only populated on windows
+ 
+-func releaseOSSboxResources(ns *osl.Namespace, ep *Endpoint) {
++func releaseOSSboxResources(ns *osl.Namespace, ep *Endpoint, deleteLink bool) {
+ 	for _, i := range ns.Interfaces() {
+ 		// Only remove the interfaces owned by this endpoint from the sandbox.
+ 		if ep.hasInterface(i.SrcName()) {
+-			if err := i.Remove(); err != nil {
++			remove := i.Remove
++			if deleteLink {
++				remove = i.Delete
++			}
++			if err := remove(); err != nil {
+ 				log.G(context.TODO()).Debugf("Remove interface %s failed: %v", i.SrcName(), err)
+ 			}
+ 		}
+@@ -253,7 +257,7 @@
+ 	}
+ 
+ 	for _, ep := range sb.Endpoints() {
+-		releaseOSSboxResources(osSbox, ep)
++		releaseOSSboxResources(osSbox, ep, false)
+ 	}
+ 
+ 	return osSbox.Destroy()
+--- a/daemon/libnetwork/sandbox_windows.go
++++ b/daemon/libnetwork/sandbox_windows.go
+@@ -7,7 +7,7 @@
+ 	"github.com/moby/moby/v2/errdefs"
+ )
+ 
+-func releaseOSSboxResources(*osl.Namespace, *Endpoint) {}
++func releaseOSSboxResources(*osl.Namespace, *Endpoint, bool) {}
+ 
+ func (sb *Sandbox) updateGateway(_, _ *Endpoint) error {
+ 	// not implemented on Windows (Sandbox.osSbox is always nil)
