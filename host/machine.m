@@ -226,8 +226,9 @@ static bool isUnixSocket(int fd) {
     return getsockname(fd, (struct sockaddr *)&address, &size) == 0 && address.sun_family == AF_UNIX;
 }
 
-int main(int argc, const char *__unused argv[]) {
-    if (argc != 15) return 2;
+int main(int argc, const char *argv[]) {
+    bool eager = argc == 16 && !strcmp(argv[15], "--eager");
+    if (argc != 15 && !eager) return 2;
     signal(SIGPIPE, SIG_IGN);
     @autoreleasepool {
         NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
@@ -264,6 +265,10 @@ int main(int argc, const char *__unused argv[]) {
         }
         VZVirtualMachineConfiguration *config = configuration(home, cpu, mib, full, images, directory, &error);
         Machine *delegate = [Machine new];
+        if (config && eager) {
+            VZLinuxBootLoader *loader = (VZLinuxBootLoader *)config.bootLoader;
+            loader.commandLine = [loader.commandLine stringByAppendingString:@" supalight.eager"];
+        }
         if (config && swap) {
             delegate.swap = sl_swap(config, swap << 20);
             if (!delegate.swap) {

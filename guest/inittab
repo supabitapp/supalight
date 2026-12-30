@@ -1,2 +1,2 @@
-::sysinit:/sbin/boot
+::once:/sbin/boot
 ::shutdown:/sbin/shutdown

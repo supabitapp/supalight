@@ -160,7 +160,7 @@ priv fn control_lock(home: str, inherited: Option<str>) -> std.os.Fd needs { std
     move fd
 }
 
-priv fn serve(home: str, move worker: std.sys.Command, move control: std.os.Fd) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+priv fn serve(home: str, move worker: std.sys.Command, move control: std.os.Fd) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let handoff = Option.Some(move control)
     defer { if move handoff is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
     let lock = std.sys.Fs.open("$home/machine.lock", .ReadWriteCreateNoFollow)?
@@ -197,6 +197,8 @@ priv fn serve(home: str, move worker: std.sys.Command, move control: std.os.Fd) 
     worker.args.push("$stop_fd")
     worker.args.push("$task_fd")
     worker.args.push("$job_fd")
+    let eager = std.sys.Env.arg(2) == .Some("--eager")
+    if eager { worker.args.push("--eager") }
     worker.stdout = .Inherit
     worker.stderr = .Inherit
     loop {
@@ -204,6 +206,10 @@ priv fn serve(home: str, move worker: std.sys.Command, move control: std.os.Fd) 
             .Code { code: 0 } => { return 0 },
             .Code { code: 2 } => (),
             _ => { return 1 },
+        }
+        if eager {
+            let _ = worker.args.pop() ?? ""
+            eager = false
         }
         let wake = std.sys.Fs.with_lock("$home/sleep.lock", .Exclusive, || {
             wait_for_client(api.borrow(), stop.borrow(), tasks.borrow(), jobs.borrow())?
@@ -223,6 +229,7 @@ priv fn launch(home: str, path: str, deadline: u64, control: std.os.BorrowedFd) 
         let inherited = std.os.from_raw(raw)
         defer std.sys.Fs.close_quiet(move inherited)
         command.args = ["serve", "$raw"]
+        if path.ends_with("/docker.sock") { command.args.push("--eager") }
         std.sys.spawn_io(command, std.sys.SpawnOptions {
             stdin: .Null,
             stdout: .File { path: "$home/machine.log" },
