@@ -4,7 +4,7 @@ Run Docker Engine in a small Linux VM on Apple silicon. Supalight serves a priva
 
 ## Try it
 
-Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.26, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to assemble the guest. Once built, Supalight runs independently. Testing covers macOS 27.0 and 27.2.1.
+Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.26, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to assemble the guest. Once built, Supalight runs independently. The [benchmarks](bench/README.md) cover macOS 27.0 and 27.2.1.
 
 ```sh
 make
@@ -15,6 +15,10 @@ docker --host "$(.build/supalight socket)" run --rm alpine:3.23 uname -m
 ```
 
 The container should print `aarch64`. For multiple Docker commands in one shell, start Supalight, unset `DOCKER_CONTEXT`, then run `export DOCKER_HOST=$(.build/supalight socket)`. Use `unset DOCKER_HOST` when finished.
+
+`.build/supalight start` waits for Docker to answer. `.build/supalight start --jobs` waits for the [jobs API](#manage-short-lived-jobs) and can leave Docker dormant. The `socket` and `jobs` commands print socket addresses without starting the VM.
+
+If `stop` times out, see [Stop the VM](#stop-the-vm).
 
 If Rosetta is already installed, try a translated Linux AMD64 image.
 
@@ -83,13 +87,15 @@ The command runs as PID 1 with the image's environment and working directory. It
 
 Each task gets a fresh writable overlay, PID, user, mount, IPC, UTS and cgroup namespaces, a 512-process limit, no capabilities, and a seccomp allowlist. The default bridge gives the task its own network namespace. Use `--network=none` for loopback only or `--network=container:ID` with the full ID of a running Docker container to share its network. Sharing the VM's host network is disabled.
 
-The first run mounts a read-only image view from containerd. Supalight pins it until the VM sleeps or stops. A full image ID can keep working during that interval even after Docker removes the tag. Tags are resolved through Docker on every invocation.
+Preparing a new image starts Docker, even with a full image ID. Supalight mounts a read-only view from containerd and keeps it on the data disk. On a later boot or wake that leaves Docker dormant, a full image ID runs from that view without starting Docker. [Reuse has conditions](#reuse-an-image-without-docker). Within one boot, a full image ID can keep working even after Docker removes the tag. Tags are resolved through Docker on every invocation.
 
 One-shot tasks use a private `run.sock` and never appear in `docker ps`. Use the [jobs socket](#manage-short-lived-jobs) if a command needs to outlive its client. Keep every instance socket private.
 
 ## Manage short-lived jobs
 
-Use `.build/supalight jobs` for detached Linux ARM64 containers that can disappear when the VM stops. The Docker CLI can create, start, inspect, list, wait for, stop, kill and remove jobs. The jobs socket has its own container list. Pull or build the image on the regular Docker socket first.
+Use `.build/supalight jobs` for detached Linux ARM64 containers that can disappear when the VM stops. The Docker CLI can create, start, inspect, list, wait for, stop, kill and remove jobs. The jobs socket has its own container list.
+
+You can ping the jobs API and list jobs without starting Docker. A job starts Docker if it can't [reuse an image](#reuse-an-image-without-docker) prepared by a one-shot task or another job. The first request on the regular Docker socket also starts Docker. Use that socket to pull or build the image first.
 
 ```sh
 .build/supalight start
@@ -109,11 +115,31 @@ Remove jobs when finished. Even an exited job keeps the VM awake. Each job retai
 
 Use `.build/supalight socket` for durable containers, Compose, builds, non-root images, volumes, ports, resource limits, custom environment variables, health checks, attached streams, TTYs and translated images. The jobs socket implements a subset of Docker API v1.48. It never routes a container operation to the full engine.
 
+### Reuse an image without Docker
+
+While Docker is dormant, jobs can reuse a prepared image by tag or full image ID. One-shot tasks need the full ID. The image must be a single image, or an index with exactly one Linux ARM64 image, and Docker's store must still hold its manifest, config and every layer. Supalight reads the store without changing it and follows the current tag on every job. Anything else starts Docker and takes the usual path. That covers an image that is new, removed, changed or has several ARM64 variants, and a guest built with a different Docker release than Supalight expects.
+
+While Docker runs, a new job is refused if Docker removed or replaced the ARM64 files an earlier job used in this boot. Existing jobs keep their files and settings. Restart Supalight to use the image again.
+
+During [cleanup](guest/jobs/pins.go), Supalight tries to keep at most 512 views and drop views for images Docker no longer offers. Cleanup runs when the VM stops or sleeps with Docker running or when Docker starts at boot. The cache can exceed that target between cleanups or if cleanup is delayed. A removed image's layers can still occupy disk space that `docker system df` does not count. An older Supalight build can discard these views when it boots.
+
 ## When the VM sleeps
 
-After 60 seconds without a Docker client or task, Supalight checks the engine for work. It leaves the VM running for active or paused containers, containers with a restart policy, enabled plugins, or an active Swarm. A Docker event stream also keeps it awake. Stopped containers with no restart policy can stay on disk.
+By default, Supalight checks for work after 60 seconds without a connected client. A running task, any job (even an exited one) or an open Docker event stream keeps the VM awake. So do running or paused containers, containers with a restart policy, enabled plugins and an active Swarm. Stopped containers without a restart policy can stay on disk.
 
-When idle, the guest stops Docker and unmounts the disk. A small Blood process holds the Mac sockets open. The next Docker request, job or task waits for the VM to boot. `supalight status` reports a sleeping VM without waking it. An explicit `supalight stop` closes the sockets and disables wake until the next start.
+When idle, the guest stops Docker if it is running and unmounts the disk. A small Blood process holds the Mac sockets open. The next connection to the Docker, jobs or task socket wakes the VM.
+
+`supalight status` checks readiness without waking a sleeping VM or starting Docker. It reports `Docker dormant` when the jobs API is ready and Docker hasn't started.
+
+Supalight can defer Docker on a new disk or after a verified clean, idle shutdown. It starts Docker at boot for older disks without that record, pending recovery, saved containers (even stopped ones), Swarm data or plugin state. Docker applies restart policies when it starts.
+
+## Stop the VM
+
+Run `.build/supalight stop` to shut down the VM and disable wake until the next start. Use it even if you interrupted `start`.
+
+After sending the request, the [CLI](main.blood) waits up to 30 seconds. If it times out, shutdown can continue. Check `machine.log` in the instance directory. Repeat `stop` to wait again without shortening a container's stop timeout, even if it's unlimited.
+
+A first `stop --force` also starts a graceful shutdown. Only a later `.build/supalight stop --force` during that shutdown asks the [guest](guest/shutdown) to kill all remaining Docker containers. **You can lose unfinished writes.** The guest still tries to sync and unmount the disk. The CLI checks whether the VM stopped. It cannot confirm that the guest received the force request.
 
 ## What runs where
 
@@ -129,7 +155,7 @@ Existing disks keep their format. Disks with fast commits enabled remain at risk
 
 The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
-The first jobs connection starts a [Go service](guest/jobs) inside Linux. It accepts only host connections over vsock, looks up images through containerd and uses the [task launcher](guest/tasks.c) for isolation. The guest build installs the Go toolchain in a build stage. The Mac needs no Go installation.
+The first jobs connection starts a [Go service](guest/jobs) inside Linux. It accepts only host connections over vsock, looks up images through containerd and uses the [task launcher](guest/tasks.c) for isolation. While Docker is dormant it reads containerd's store read-only instead. The guest build installs the Go toolchain in a build stage. The Mac needs no Go installation.
 
 ## Networking
 
@@ -162,6 +188,10 @@ docker --host "$(.build/supalight socket)" run --rm \
 ```
 
 The share is read-only. Set `SUPALIGHT_SHARE_MODE=rw` at startup to let the VM change files on the Mac. Only share a directory you trust every Docker client to access. A share cannot contain the instance's private state. Restart without the setting to remove the share.
+
+The guest can reuse what it knows about a shared file for about a second. A container that just used a file may read stale or partial data, or fail to open it, right after an edit on the Mac. This includes saves that replace the file. Retry after a moment. Container file watchers can miss Mac edits, so prefer polling on a shared tree.
+
+Every open of a shared file crosses to the Mac. Keep `node_modules` and build caches on a named volume to avoid those crossings.
 
 ## Return memory while services stay up
 

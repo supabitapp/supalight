@@ -1,4 +1,5 @@
 set -eu
+cp /usr/sbin/dumpe2fs /system/usr/sbin/
 mkdir -p /out /early/bin /early/dev /early/proc /early/sys /early/root
 cp /bin/busybox.static /early/bin/busybox
 for applet in sh mount umount insmod seq sleep switch_root; do

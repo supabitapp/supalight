@@ -21,6 +21,7 @@
 @property(nonatomic) VZVirtioSocketDevice *device;
 @property(nonatomic) dispatch_source_t listener;
 @property(nonatomic) dispatch_source_t control;
+@property(nonatomic) VZVirtioSocketConnection *shutdownChannel;
 @property(nonatomic) dispatch_source_t timer;
 @end
 
@@ -68,21 +69,20 @@
 
 - (void)shutdown:(BOOL)sleep {
     self.sleeping = sleep;
-    if (self.listener) {
-        dispatch_source_cancel(self.listener);
-        dispatch_source_cancel(self.runner);
-        dispatch_source_cancel(self.manager);
-        self.manager = nil;
-        self.runner = nil;
-        self.listener = nil;
-    }
+    if (!self.listener) return;
+    dispatch_source_cancel(self.listener);
+    dispatch_source_cancel(self.runner);
+    dispatch_source_cancel(self.manager);
+    self.manager = nil;
+    self.runner = nil;
+    self.listener = nil;
     [self.device connectToPort:2376 completionHandler:^(VZVirtioSocketConnection *socket, NSError *error) {
         if (!socket && self.device) {
             fprintf(stderr, "Shutdown: %s\n", error.localizedDescription.UTF8String);
             self.sleeping = NO;
-            if (!self.listener) [self listen];
+            [self listen];
         }
-        [socket close];
+        self.shutdownChannel = socket;
     }];
 }
 
@@ -117,8 +117,14 @@
         [socket close];
         __weak Machine *weak = self;
         self.control = sl_listen(stop, ^(int client) {
-            close(client);
+            VZVirtioSocketConnection *channel = weak.shutdownChannel;
             [weak shutdown:NO];
+            sl_ready(client, DISPATCH_SOURCE_TYPE_READ, ^{
+                char request;
+                if (channel && read(client, &request, 1) == 1 && request == 'F' &&
+                    write(channel.fileDescriptor, &request, 1) != 1) perror("Force shutdown");
+                close(client);
+            });
         });
         if (self.idle) {
             self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
@@ -135,6 +141,7 @@
     if (self.control) dispatch_source_cancel(self.control);
     if (self.runner) dispatch_source_cancel(self.runner);
     if (self.manager) dispatch_source_cancel(self.manager);
+    [self.shutdownChannel close];
     self.device = nil;
 }
 @end

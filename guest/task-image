@@ -1,24 +1,32 @@
 #!/bin/sh
 set -eu
 export CONTAINERD_ADDRESS=/run/docker/containerd/containerd.sock CONTAINERD_NAMESPACE=moby
-base=/run/tasks
-state=/var/lib/supalight/task-images
-if [ "$1" = unmount ] || [ "$1" = recover ]; then
-    for marker in "$state"/sha256:*; do
-        [ -f "$marker" ] || continue
-        dir=$base/${marker##*/}
-        if mountpoint -q "$dir/root"; then
-            ctr images unmount --rm "$dir/root" >/dev/null
-        else
-            ctr leases delete "$dir/root" 2>/dev/null || :
-            ctr snapshots rm "$dir/root" 2>/dev/null || :
-        fi
-        rm -f "$marker" "$dir/config"
+if [ "$1" = recover ]; then
+    if [ -d /run/tasks ]; then
+        exec 9>>/run/tasks/preparing
+        flock -xn 9 || exit 0
+    fi
+    /sbin/jobs reconcile || echo "Image cleanup postponed to the next shutdown" >&2
+    exit 0
+fi
+if [ "$1" = unmount ]; then
+    exec 9>>/run/tasks/preparing
+    for _ in $(seq 100); do
+        if flock -xn 9; then break; fi
+        sleep .01
     done
+    flock -xn 9
+    echo stopping >&9
+    for root in /run/tasks/sha256:*/root; do
+        while mountpoint -q "$root"; do umount "$root"; done
+    done
+    if grep -q ' /run/tasks/sha256:' /proc/self/mountinfo; then exit 1; fi
+    rm -f /run/tasks/sha256:*/config
+    if [ -S "$CONTAINERD_ADDRESS" ]; then exec /sbin/jobs reconcile; fi
     exit 0
 fi
 id=$1
-dir=$base/$id
+dir=/run/tasks/$id
 ref=$(ctr images ls -q "target.digest==$id" | head -n1)
 [ -n "$ref" ] || exit 1
 ctr images mount --platform linux/arm64 "$ref" "$dir/root" >"$dir/mount"

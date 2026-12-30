@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/mdlayher/vsock"
 )
 
@@ -249,11 +251,36 @@ func (l hostOnly) Accept() (net.Conn, error) {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "unmount" {
+		for _, root := range []string{"/run/tasks", "/var/lib/docker"} {
+			if err := mount.UnmountRecursive(root, 0); err != nil {
+				log.Fatal(err)
+			}
+		}
+		return
+	}
 	if err := connect(); err != nil {
 		log.Fatal(err)
 	}
+	if len(os.Args) == 2 && os.Args[1] == "reconcile" {
+		if err := reconcile(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if err := hold(); err != nil {
+		log.Fatal(err)
+	}
 	if len(os.Args) == 3 && os.Args[1] == "prepare" {
-		if _, err := loadImage(os.Args[2]); err != nil {
+		id := os.Args[2]
+		if _, _, cached := offline(id); cached {
+			return
+		}
+		err := ensureEngine(context.Background())
+		if err == nil {
+			_, err = loadImage(id, pin(id))
+		}
+		if err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -265,6 +292,9 @@ func main() {
 	os.Stdin.Close()
 	api := http.NewServeMux()
 	api.HandleFunc("GET /_ping", func(w http.ResponseWriter, _ *http.Request) {
+		if owner, err := os.Stat("/run/docker.waiting"); err == nil && owner.IsDir() {
+			w.Header().Set("Supalight-Engine", "dormant")
+		}
 		w.Header().Set("API-Version", "1.48")
 		w.Header().Set("OSType", "linux")
 		w.Write([]byte("OK"))

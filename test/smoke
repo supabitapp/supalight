@@ -22,6 +22,7 @@ wait "$first"
 "$cli" status
 test "$(docker info --format '{{.Name}} {{.DefaultRuntime}}')" = 'supalight crun'
 docker pull --platform linux/arm64 alpine:3.23
+python3 test/activation.py "$cli"
 python3 test/streams.py
 python3 test/network.py
 python3 test/routes.py

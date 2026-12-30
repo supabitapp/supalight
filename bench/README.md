@@ -39,7 +39,7 @@ python3 bench/cycles.py "Jobs=$jobs_host" "Docker=$host" \
 
 The `--write-read` case checks that `/proof` is absent, writes the shell's PID, reads it back and verifies it before exiting with code 37. Both sockets must return 37. The Node case starts the image's default entrypoint and checks the process architecture.
 
-To measure first use, stop the test instance and supply its home explicitly. The [first-job benchmark](first_job.py) alternates which image goes first after boot. The first position includes launching the jobs service. Both positions include preparing a new image view. The script times a second cycle on each image before moving on. It excludes VM startup and shutdown.
+To measure first use, stop the test instance and supply its home explicitly. The [first-job benchmark](first_job.py) alternates which image goes first after boot. The first position includes launching the jobs service. Each image needs a mount for this boot and can [reuse a view](../guest/jobs/images.go) from an earlier boot. The script times a second cycle on each image before moving on. It excludes VM startup and shutdown.
 
 ```sh
 .build/supalight stop
@@ -48,6 +48,23 @@ python3 bench/first_job.py "${SUPALIGHT_HOME:-$HOME/.supalight}" \
 ```
 
 Pass another `--engine NAME CLI` to compare two builds on the same disk. Use a multiple of four rounds for a balanced two-build comparison.
+
+### Boot to the first checked job
+
+Use `--start-jobs IMAGE` with a stopped, dedicated test instance and a local ARM64 image that provides `sh`. Supply a tag or a full image ID. Keep the image unchanged. Run one preparation boot and exclude it from the measurements.
+
+```sh
+home=${SUPALIGHT_HOME:?Set SUPALIGHT_HOME to the stopped test instance}
+image=alpine:3.23
+python3 bench/first_job.py "$home" --engine updated .build/supalight \
+  --start-jobs "$image" --rounds 1 > prepare.csv
+python3 bench/first_job.py "$home" --engine updated .build/supalight \
+  --start-jobs "$image" --rounds 12 > jobs-start.csv
+```
+
+Each row covers one boot. `start_ms` times `start --jobs` through jobs readiness. `first_ms` and `second_ms` time separate bridge cycles that check a fresh filesystem, write and read back the shell PID, require exit 37 and remove the job. `start_to_first_ms` runs from CLI launch through the first removal, including the initial jobs ping. Shutdown falls outside the timers.
+
+The jobs socket reports `dormant` on `/_ping` while Docker is deferred. The script records this hint before the first cycle and after each removal. A missing hint yields `not-dormant`. Keep those boots separate when `engine_before` shows an eager fallback. The hint alone cannot establish Docker readiness. Even a preloaded image can activate Docker during lookup.
 
 ## One-shot tasks
 

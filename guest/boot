@@ -9,6 +9,9 @@ mount -t tmpfs tmpfs /run
 mount -t tmpfs tmpfs /tmp
 mount -t tmpfs tmpfs /var/log
 mount -t tmpfs tmpfs /opt
+if [ ! -e /dev/stdin ] && [ ! -L /dev/stdin ]; then
+    ln -sT /proc/self/fd/0 /dev/stdin
+fi
 mkdir -p /dev/pts /dev/shm
 mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /dev/shm
@@ -29,11 +32,24 @@ if grep -qw supalight.swap /proc/cmdline; then
     mkswap /dev/slmem >/dev/null
     swapon -dpages /dev/slmem
 fi
+defer=false
 marker=supalight-empty-v1
 if printf %s "$marker" | cmp -s -n "${#marker}" /dev/vdb -; then
+    defer=true
     mkfs.ext4 -q -F -O ^fast_commit,verity -E nodiscard,lazy_journal_init=1 /dev/vdb
     dd if=/dev/zero of=/dev/vdb bs=512 count=1 2>/dev/null
 fi
+header=$(dumpe2fs -h /dev/vdb 2>/dev/null) || header=
+printf '%s\n' "$header" | awk '
+    /^Filesystem UUID:/ { uuid = $3 }
+    /^Filesystem features:/ { journal = / has_journal /; dirty = / needs_recovery( |$)/ }
+    /^Filesystem state:/ { clean = NF == 3 && $3 == "clean" }
+    /^Mount count:/ { count = $3 }
+    END {
+        if (!journal || uuid == "" || count !~ /^[0-9]+$/ || count >= 65535) exit
+        if (clean && !dirty && count > 0) print "idle-v2", uuid, count > "/run/previous-mount"
+        print "idle-v2", uuid, count + 1 > "/run/current-mount"
+    }'
 mount -o noatime -t ext4 /dev/vdb /var/lib
 trap 'echo "Guest boot failed on line $LINENO" >&2; exec /sbin/shutdown' EXIT
 for arg in $(cat /proc/cmdline); do
@@ -81,6 +97,8 @@ if [ -f /run/cdi/rosetta.json ]; then
 fi
 wait "$modules"
 insmod /lib/flow.ko || echo "Using standard TCP segmentation" >&2
+iptables -w -P FORWARD DROP
+echo 1 >/proc/sys/net/ipv4/ip_forward
 ip addr add 192.0.2.254/32 dev lo
 ip addr add 192.0.2.253/32 dev lo
 printf 'nameserver 192.0.2.253\n' >/run/tasks-resolv.conf
@@ -96,30 +114,69 @@ echo '+memory +pids' >/sys/fs/cgroup/cgroup.subtree_control
 mkdir /sys/fs/cgroup/engine
 echo $$ >/sys/fs/cgroup/engine/cgroup.procs
 if [ "$(nproc)" -lt 4 ]; then export GOMAXPROCS=4; fi
-dockerd --host=unix:///run/docker.sock --group=root --log-level=warn \
+can_defer() {
+    [ ! -L /var/lib/supalight/task-images ] || return 1
+    for pin in /var/lib/supalight/task-images/*; do
+        [ -e "$pin" ] || [ -L "$pin" ] || continue
+        id=${pin##*/sha256:}
+        [ "$pin" = "/var/lib/supalight/task-images/sha256:$id" ] && [ "${#id}" = 64 ] || return 1
+        case "$id" in *[!0-9a-f]*) return 1 ;; esac
+        [ -f "$pin" ] && [ ! -L "$pin" ] || return 1
+        printf view-v1 | cmp -s "$pin" - || return 1
+    done
+    [ ! -L /var/lib/docker ] || return 1
+    [ -e /var/lib/docker ] || return 0
+    for path in containers swarm plugins; do
+        [ -d "/var/lib/docker/$path" ] && [ ! -L "/var/lib/docker/$path" ] || return 1
+    done
+    work=$(find /var/lib/docker/containers /var/lib/docker/swarm /var/lib/docker/plugins \
+        -mindepth 1 ! -path /var/lib/docker/plugins/storage ! -path /var/lib/docker/plugins/tmp -print -quit) || return 1
+    [ -z "$work" ]
+}
+
+eligible=/var/lib/supalight/engine-idle
+if [ -f "$eligible" ] && [ ! -L "$eligible" ]; then
+    if cmp -s "$eligible" /run/previous-mount && can_defer; then defer=true; fi
+    rm "$eligible"
+    sync -f /var/lib
+fi
+set -- --group=root --log-level=warn \
     --host-gateway-ip=192.0.2.254 --dns=192.0.2.253 --userland-proxy-path=/sbin/network \
     --feature embedded-containerd \
-    --add-runtime "crun=$runtime" --default-runtime crun &
-daemon=$!
+    --add-runtime "crun=$runtime" --default-runtime crun
+start_engine() {
+    dockerd --host=unix:///run/docker.sock "$@" &
+    daemon=$!
+    echo "$daemon" >/run/engine.pid
+    if ! timeout -k 1 30 /sbin/idle eager "$daemon" || ! timeout -k 1 30 /sbin/task-image recover; then
+        echo "Docker startup or image recovery failed" >&2
+        exec /sbin/network abort "$daemon"
+    fi
+}
+start_listeners() (
+    mkdir -p /sys/fs/cgroup/supalight /run/tasks
+    mkdir -m700 /run/jobs /run/listeners
+    echo +pids >/sys/fs/cgroup/supalight/cgroup.subtree_control
+    /sbin/tasks </dev/null &
+    tasks=$!
+    echo "$tasks" >/run/tasks.pid
+    /sbin/tasks jobs </dev/null &
+    jobs=$!
+    echo "$jobs" >/run/jobs.pid
+    timeout -k 1 5 /sbin/idle listeners "$tasks" "$jobs"
+)
+serve() {
+    trap 'exec /sbin/network abort "${daemon:-0}"' EXIT
+    if ! "$defer"; then start_engine "$@"; fi
+    start_listeners
+    if "$defer"; then
+        /sbin/network relay dockerd --host=fd:// "$@" && { trap - EXIT; exit 0; }
+        [ "$?" = 2 ] || exit 1
+        echo "Listener unavailable, starting Docker directly" >&2
+        start_engine "$@"
+    fi
+    exec /sbin/network relay "$daemon"
+}
 wait "$lease"
-until [ -S /run/docker.sock ] && curl -fs --unix-socket /run/docker.sock http://localhost/_ping >/dev/null; do
-    kill -0 "$daemon"
-    sleep .005
-done
-/sbin/task-image recover
-mkdir -p /sys/fs/cgroup/supalight /run/tasks
-mkdir -m700 /run/jobs /run/listeners
-echo +pids >/sys/fs/cgroup/supalight/cgroup.subtree_control
-/sbin/tasks </dev/null &
-tasks=$!
-echo "$tasks" >/run/tasks.pid
-/sbin/tasks jobs </dev/null &
-jobs=$!
-echo "$jobs" >/run/jobs.pid
-until [ -d /run/listeners/tasks ] && [ -d /run/listeners/jobs ]; do
-    kill -0 "$tasks"
-    kill -0 "$jobs"
-    sleep .001
-done
-/sbin/network relay &
+serve "$@" &
 trap - EXIT

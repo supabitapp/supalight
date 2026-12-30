@@ -50,7 +50,8 @@ static int read_task(int fd, char *data, char **args) {
     uint32_t size;
     if (recv(fd, &size, sizeof(size), MSG_WAITALL) != sizeof(size)) return -1;
     size = ntohl(size);
-    if (!size || size > MAX_BYTES || recv(fd, data, size, MSG_WAITALL) != size || data[size-1]) return -1;
+    if (!size) return 0;
+    if (size > MAX_BYTES || recv(fd, data, size, MSG_WAITALL) != size || data[size-1]) return -1;
     int count = 0;
     for (char *p = data; p < data + size; p += strlen(p) + 1) {
         if (count == MAX_ARGS) return -1;
@@ -58,7 +59,7 @@ static int read_task(int fd, char *data, char **args) {
     }
     args[count] = NULL;
     if (count < 3 || !*args[2] || strncmp(args[0], "sha256:", 7) || !hex_id(args[0] + 7)) return -1;
-    return 0;
+    return count;
 }
 
 static int prepare(const char *id, const char *config) {
@@ -167,7 +168,13 @@ static int supervise(int fd, int out, int err, pid_t pid) {
 
 static void run(int fd) {
     char data[MAX_BYTES], *args[MAX_ARGS+1];
-    if (read_task(fd, data, args)) return finish(fd, 125, "Invalid task request\n");
+    int count = read_task(fd, data, args);
+    if (count < 0) return finish(fd, 125, "Invalid task request\n");
+    if (!count) {
+        if (!access("/run/docker.waiting", F_OK)) send_all(fd, "dormant", 7);
+        else if (errno == ENOENT && !access("/run/docker.pid", F_OK)) send_all(fd, "docker", 6);
+        return;
+    }
     char config[128];
     snprintf(config, sizeof(config), "/run/tasks/%s/config", args[0]);
     if (prepare(args[0], config))

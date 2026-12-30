@@ -4,10 +4,19 @@ exec >/dev/console 2>&1
 exec 3>/run/shutdown.lock
 flock -n 3 || exit 0
 
+failed_shutdown() {
+    echo "Guest shutdown failed, forcing power off" >&2
+    if [ -n "${written-}" ]; then rm -f "$marker" || :; fi
+    sync || :
+    poweroff -f
+}
+trap failed_shutdown EXIT
+
 stop() {
     [ -f "/run/$1.pid" ] || return 0
     pid=$(cat "/run/$1.pid")
     kill -TERM "$pid" 2>/dev/null || return 0
+    kill -CONT "$pid" 2>/dev/null || :
     for _ in $(seq 2000); do
         if ! kill -0 "$pid" 2>/dev/null || grep -qs ') Z ' "/proc/$pid/stat"; then return 0; fi
         sleep .01
@@ -16,15 +25,88 @@ stop() {
     exit 1
 }
 
+stop_containers() {
+    for dir in /run/docker/containerd/daemon/io.containerd.runtime.v2.task/*/*; do
+        [ -f "$dir/init.pid" ] || continue
+        pid=$(cat "$dir/init.pid") || continue
+        group=$(cat "/proc/$pid/cgroup") || continue
+        [ "${group##*/}" = "${dir##*/}" ] || continue
+        if [ "$1" = force ]; then
+            id=${dir##*/}
+            [ "${#id}" = 64 ] || continue
+            case "$id" in *[!a-f0-9]*) continue ;; esac
+            case "$dir" in
+                */moby/*) echo 1 >"/sys/fs/cgroup${group#0::}/cgroup.kill" || : ;;
+            esac
+            continue
+        fi
+        kill -TERM "$pid" 2>/dev/null || continue
+        (
+            cd "/sys/fs/cgroup${group#0::}" || exit 0
+            for _ in $(seq 100); do
+                grep -qsx 'populated 1' cgroup.events || exit 0
+                sleep .1
+            done
+            echo 1 >cgroup.kill
+        ) &
+    done
+    wait
+}
+
+cleanup_engine() {
+    echo $$ >/sys/fs/cgroup/cgroup.procs
+    stop_containers cleanup
+    echo 1 >/sys/fs/cgroup/engine/cgroup.kill
+    /sbin/jobs unmount
+}
+
+state=${1-}
 stop jobs
 stop tasks
 if [ -d /sys/fs/cgroup/supalight ]; then
     echo 1 >/sys/fs/cgroup/supalight/cgroup.kill
-    /sbin/task-image unmount
+    for _ in $(seq 250); do
+        grep -qx 'populated 0' /sys/fs/cgroup/supalight/cgroup.events && break
+        sleep .01
+    done
+    grep -qx 'populated 0' /sys/fs/cgroup/supalight/cgroup.events || state=failed
+    if [ "$state" != failed ] && ! timeout -k 1 8 /sbin/task-image unmount; then
+        echo "Image cleanup failed" >&2
+        state=failed
+    fi
 fi
-stop docker
+eligible=false
+if [ -s /run/current-mount ]; then
+    case "$state" in
+        dormant) eligible=true ;;
+        running) if [ "$(timeout 3 /sbin/idle engine)" = 1 ]; then eligible=true; fi ;;
+    esac
+fi
+if [ "$#" = 0 ]; then
+    stop engine
+else
+    printf S >&0
+    read -r clean || clean=0
+    if [ "$clean" = force ]; then
+        echo "Owner requested termination of remaining Docker containers" >&2
+        eligible=false
+        stop_containers force
+        read -r clean || clean=0
+    fi
+    if [ "$clean" != 1 ]; then state=failed; fi
+fi
+if [ "$state" = failed ] || mountpoint -q /var/lib/docker; then
+    eligible=false
+    cleanup_engine
+fi
 stop rosettad
 stop udhcpc
+marker=/var/lib/supalight/engine-idle
+if "$eligible" && [ ! -e /run/docker.pid ] && [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
+    written=1
+    mkdir -p /var/lib/supalight && cp /run/current-mount "$marker" || echo "Cannot mark disk idle" >&2
+fi
 sync
 umount /var/lib
+trap - EXIT
 poweroff -f

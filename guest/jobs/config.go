@@ -139,13 +139,18 @@ func decode(r io.Reader) (config, error) {
 }
 
 func resolve(ctx context.Context, cfg config) (string, []string, error) {
-	id, err := imageDigest(ctx, cfg.Image)
-	if err != nil {
-		return "", nil, err
-	}
-	image, err := loadImage(id)
-	if err != nil {
-		return "", nil, err
+	id, image, cached := offline(cfg.Image)
+	if !cached {
+		var err error
+		if id, err = imageDigest(ctx, cfg.Image); err != nil {
+			return "", nil, err
+		}
+		if image, err = loadImage(id, pin(id)); err != nil {
+			return "", nil, err
+		}
+		if err = current(ctx, id, image); err != nil {
+			return "", nil, err
+		}
 	}
 	if image.StopSignal != "" && image.StopSignal != "SIGTERM" && image.StopSignal != "15" {
 		return "", nil, errors.New("image stop signals require the Docker socket")

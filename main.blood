@@ -13,17 +13,82 @@ priv fn docker_read(fd: std.os.Fd, mut buffer: std.bytes.Bytes, count: u64) -> u
     std.sys.Net.recv_upto(fd, mut buffer, count)?
 }
 
-priv fn ping(home: str) -> bool needs { std.os.Libc, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
-    let fd = std.sys.Unix.connect("$home/docker.sock")?
+@derive(Copy)
+priv enum Health { Unbound, Ready, DockerDormant }
+
+priv fn ping_headers(text: str, jobs: bool) -> Option<Health> {
+    let lines = text.split("\r\n")
+    if lines[0] != "HTTP/1.1 200 OK" { return .None }
+    let length = false
+    let health = Health.Ready
+    for i in 1..lines.len() {
+        let .Ok(field) = try std.text.split_once(lines[i], ": ") else { return .None }
+        let key = std.text.ascii_lower_str(field.before)
+        if key.is_empty() || field.after.contains("\r") || field.after.contains("\n") { return .None }
+        for j in 0..key.len() {
+            if key.byte(j) != '-' && !std.text.is_ascii_alnum(key.byte(j)) { return .None }
+        }
+        if key == "transfer-encoding" { return .None }
+        if key == "content-length" {
+            if length || field.after != "2" { return .None }
+            length = true
+        }
+        if key == "supalight-engine" {
+            if !jobs || health is .DockerDormant || field.after != "dormant" { return .None }
+            health = .DockerDormant
+        }
+    }
+    if length { .Some(health) } else { .None }
+}
+
+priv fn ping(path: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
+    let fd = std.os.unix_connect_nonblocking(path) catch {
+        e => {
+            if e.code == std.os.ENOENT || e.code == std.os.ECONNREFUSED { return .Unbound }
+            fail std.sys.io_of(e.code, path)
+        },
+    }
     defer { std.sys.Net.close(move fd) ?? () }
     std.sys.Net.send(fd, "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
     let reply = std.bytes.Bytes.new()
     while reply.len() < 8192 {
-        if docker_read(fd, mut reply, 8192 - reply.len())? == 0 { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, path) }
+        let n = std.sys.read_fd_within(fd.borrow().raw_fd(), path, mut reply, deadline - now, false)?
+        if n == 0 || reply.len() > 8192 || std.sys.Clock.now() >= deadline { break }
         let text = reply.to_str() ?? ""
-        if text.ends_with("\r\n\r\nOK") { return text.starts_with("HTTP/1.1 200 ") }
+        let .Ok(end) = try text.find("\r\n\r\n") else { continue }
+        if text.len() < end + 6 { continue }
+        if text[end + 4..text.len()] != "OK" { break }
+        let .Some(health) = ping_headers(text[0..end], path.ends_with("/jobs.sock")) else { break }
+        return health
     }
-    false
+    fail std.sys.io(.Invalid, path)
+}
+
+priv fn status(home: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let path = "$home/run.sock"
+    let fd = std.os.unix_connect_nonblocking(path) catch {
+        e => { fail std.sys.io_of(e.code, path) },
+    }
+    defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.send(fd, "\x00\x00\x00\x00")?
+    let legacy = "\x02\x00\x00\x15Invalid task request\n\x03\x00\x00\x7d"
+    let reply = std.bytes.Bytes.new()
+    while reply.len() <= legacy.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, path) }
+        if std.sys.read_fd_within(fd.borrow().raw_fd(), path, mut reply, deadline - now, false)? != 0 { continue }
+        let state = reply.to_str() ?? ""
+        if state == "docker" { return ping("$home/docker.sock", deadline)? }
+        if state != "dormant" && state != legacy { break }
+        let jobs = ping("$home/jobs.sock", deadline)?
+        if jobs is .DockerDormant { return jobs }
+        if state == legacy && jobs is .Ready { return ping("$home/docker.sock", deadline)? }
+        break
+    }
+    fail std.sys.io(.Invalid, path)
 }
 
 priv fn disk(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -79,7 +144,25 @@ priv fn inherit(fd: std.os.BorrowedFd) -> i32 needs { std.os.Libc } fails { std.
     raw
 }
 
-priv fn serve(home: str, move worker: std.sys.Command) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+priv fn control_lock(home: str, inherited: Option<str>) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$home/control.lock"
+    let fd = if inherited is .Some(value) {
+        let raw = std.num.parse_i32(value) ?? -1
+        if raw < 3 { fail std.sys.io(.Invalid, path) }
+        std.os.from_raw(raw)
+    } else {
+        std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let state = std.sys.Fs.stat_fd(fd)?
+    if !(state.kind is .File) || state.file_id() != std.sys.Fs.stat(path)?.file_id() { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.lock(fd, .Exclusive)?
+    move fd
+}
+
+priv fn serve(home: str, move worker: std.sys.Command, move control: std.os.Fd) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+    let handoff = Option.Some(move control)
+    defer { if move handoff is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
     let lock = std.sys.Fs.open("$home/machine.lock", .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
@@ -104,6 +187,7 @@ priv fn serve(home: str, move worker: std.sys.Command) -> u8 needs { std.os.Libc
     defer { std.sys.Net.close(move jobs) ?? () }
     defer { std.sys.Fs.remove(job_path) ?? () }
     disk(home)?
+    if handoff.take() is .Some(fd) { std.sys.Fs.close(move fd)? }
     let _ = inherit(lock.borrow())?
     let api_fd = inherit(api.borrow())?
     let stop_fd = inherit(stop.borrow())?
@@ -128,29 +212,40 @@ priv fn serve(home: str, move worker: std.sys.Command) -> u8 needs { std.os.Libc
     }
 }
 
-priv fn launch(home: str) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv const F_DUPFD: i32 = 0
+
+priv fn launch(home: str, path: str, deadline: u64, control: std.os.BorrowedFd) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
-    command.args = ["serve"]
-    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin: .Null,
-        stdout: .File { path: "$home/machine.log" },
-        stderr: .MergeStdout,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: true,
-    })?
-    let started = std.sys.Clock.now()
+    let child = {
+        let raw = std.os.Libc.fcntl(control.raw_fd(), F_DUPFD, 3) catch {
+            e => { fail std.sys.io_of(e.code, "$home/control.lock") },
+        }
+        let inherited = std.os.from_raw(raw)
+        defer std.sys.Fs.close_quiet(move inherited)
+        command.args = ["serve", "$raw"]
+        std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .File { path: "$home/machine.log" },
+            stderr: .MergeStdout,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: true,
+        })?
+    }
     let ready = false
-    while std.sys.Clock.now() - started < 30000000000 {
+    while std.sys.Clock.now() < deadline {
         if (child.try_wait() ?? .None) is .Some(_) {
             let _ = child.close_exit()?
             return false
         }
-        if ping(home) ?? false {
-            ready = true
-            break
+        match try ping(path, deadline) {
+            .Ok(.Unbound) => std.time.sleep(std.time.millis(20)),
+            .Ok(_) => {
+                ready = true
+                break
+            },
+            .Err(_) => break,
         }
-        std.time.sleep(std.time.millis(20))
     }
     match move child.detach() {
         .Ok(_) => (),
@@ -197,7 +292,7 @@ priv fn valid_ports(ports: str) -> bool {
     true
 }
 
-priv fn stop(home: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     if !locked("$home/machine.lock")? {
         remove_socket("$home/docker.sock")?
         remove_socket("$home/stop.sock")?
@@ -206,7 +301,12 @@ priv fn stop(home: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, s
         return true
     }
     let fd = std.sys.Unix.connect("$home/stop.sock")?
-    std.sys.Net.close(move fd)?
+    if force {
+        defer { std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.send(fd, "F") ?? ()
+    } else {
+        std.sys.Net.close(move fd)?
+    }
     let started = std.sys.Clock.now()
     while std.sys.Clock.now() - started < 30000000000 {
         if !locked("$home/machine.lock")? { return true }
@@ -235,15 +335,26 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
             std.sys.Stdio.write_out("Sleeping at $host\n")?
             return 0
         }
-        if ping(home) ?? false {
+        let deadline = std.sys.Clock.now() + 5000000000
+        let health = try status(home, deadline)
+        if health is .Ok(.DockerDormant) {
+            std.sys.Stdio.write_out("Jobs ready at unix://$home/jobs.sock (Docker dormant)\n")?
+            return 0
+        }
+        if health is .Ok(.Ready) {
             std.sys.Stdio.write_out("Running at $host\n")?
             return 0
         }
         std.sys.Stdio.write_out("Stopped or starting\n")?
         return 1
     }
-    if command != "serve" && command != "start" && command != "stop" {
-        std.sys.Stdio.write_out("Usage: supalight start | status | socket | jobs | stop | run [--network=MODE] IMAGE COMMAND [ARG...]\n")?
+    let option = std.sys.Env.arg(1)
+    let jobs = option == .Some("--jobs")
+    let start = command == "start" && (option.is_none() || jobs && std.sys.Env.arg(2).is_none())
+    let force = option == .Some("--force") && std.sys.Env.arg(2).is_none()
+    let stopping = command == "stop" && (option.is_none() || force)
+    if command != "serve" && !start && !stopping {
+        std.sys.Stdio.write_out("Usage: supalight start [--jobs] | status | socket | jobs | stop [--force] | run [--network=MODE] IMAGE COMMAND [ARG...]\n")?
         return if command == "help" { 0 } else { 2 }
     }
     if !std.sys.Fs.exists(home)? {
@@ -258,8 +369,8 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         return 2
     }
     if command == "stop" {
-        if std.sys.Fs.with_lock("$home/control.lock", .Exclusive, || { stop(home)? })? { return 0 }
-        std.sys.Stdio.eprintln("Shutdown timed out. Check $home/machine.log")
+        if std.sys.Fs.with_lock("$home/control.lock", .Exclusive, || { stop(home, force)? })? { return 0 }
+        std.sys.Stdio.eprintln("Timed out waiting for the VM to stop. Shutdown may still be in progress. Check $home/machine.log. To end the remaining containers, repeat with stop --force. Unfinished writes can be lost.")
         return 1
     }
     let cpu = setting("SUPALIGHT_CPUS", 4)
@@ -315,16 +426,27 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
             home.clone(), "$cpu", "$mib", sync.clone(), "$idle",
             images.clone(), host_ports.clone(), share.clone(), mode.clone(), "$swap",
         ]
-        return serve(home, move worker)?
+        let control = control_lock(home, option)?
+        return serve(home, move worker, move control)?
     }
-    let ready = std.sys.Fs.with_lock("$home/control.lock", .Exclusive, || {
-        if locked("$home/machine.lock")? { ping(home) ?? false } else { launch(home)? }
-    })?
+    let path = if jobs { "$home/jobs.sock" } else { "$home/docker.sock" }
+    let ready = {
+        let control = control_lock(home, .None)?
+        defer std.sys.Fs.close_quiet(move control)
+        let deadline = std.sys.Clock.now() + 30000000000
+        if locked("$home/machine.lock")? {
+            (try ping(path, deadline)) is .Ok(.Ready) | .Ok(.DockerDormant)
+        } else {
+            launch(home, path, deadline, control.borrow())?
+        }
+    }
     if !ready {
-        std.sys.Stdio.eprintln("Docker is unavailable. Check $home/machine.log")
+        let service = if jobs { "Jobs API" } else { "Docker" }
+        std.sys.Stdio.eprintln("$service is unavailable. Check $home/machine.log")
         return 1
     }
-    std.sys.Stdio.write_out("Supalight ready. DOCKER_HOST=$host\n")?
+    let service = if jobs { "Supalight jobs" } else { "Supalight" }
+    std.sys.Stdio.write_out("$service ready. DOCKER_HOST=unix://$path\n")?
     0
 }
 
