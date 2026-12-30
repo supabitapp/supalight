@@ -37,18 +37,6 @@ docker --host "$(.build/supalight socket)" run --rm --platform linux/amd64 \
 
 The first translation can take seconds. Later containers can reuse the compiled code, even after a VM restart. The device grants access to a shared Rosetta daemon socket. Use it only with trusted images. The cache lives on the data disk under `/var/lib/rosettad` in the guest.
 
-For a client that cannot request devices, pin a trusted image by its full local ID. Pull or build the image first, then restart the instance with the selection.
-
-```sh
-host=$(.build/supalight socket)
-id=$(docker --host "$host" image inspect node:22.23.3-bookworm-slim --format '{{.Id}}')
-.build/supalight stop
-SUPALIGHT_CACHE_IMAGES="$id" .build/supalight start
-docker --host "$host" run --rm --platform linux/amd64 --user node node:22.23.3-bookworm-slim test -S /run/rosettad/rosetta.sock
-```
-
-The [runtime](guest/cache-runtime) checks Docker's local metadata at container creation. Every AMD64 container using a selected ID with crun gets the socket, including commands with different arguments or input. Trust all code you run in those containers. A new image under the same tag needs its own ID. Restart without the setting to clear the selection. The per-container device remains available independently.
-
 ## Build from a Git branch
 
 With Supalight running, you can export build artifacts from a public Git repository without a local checkout. In this example, a Git server on [Mac loopback](#networking) port 8080 serves `app.git` and its submodule over HTTP. Both allow anonymous reads.
@@ -261,16 +249,23 @@ Move each use of the jobs socket as follows.
 
 Review isolation before you move a script to the Docker socket. A job ran without capabilities, behind a seccomp allowlist, in its own user namespace, with a writable layer in guest memory. A Docker container gets Docker's default capabilities and keeps its writable layer on the data disk until you remove it. Add `--rm`, `--cap-drop=ALL` and `--security-opt=no-new-privileges` where a script relied on those limits. `supalight run` keeps the restricted sandbox.
 
+`SUPALIGHT_CACHE_IMAGES` no longer exists. `supalight start` exits with status 2 while the variable is set. Unset it and add `--device=supalight.dev/rosetta=cached` to each trusted AMD64 container, as shown in [Try it](#try-it). Supalight no longer adds the Rosetta cache socket to a container on its own.
+
+A repeated `supalight start` with different [settings](#settings) fails instead of reporting success. Stop the instance first to change them.
+
 Jobs held their files and logs in guest memory. On an instance started by an earlier build, read the logs you need from the jobs socket with that build before you run `supalight stop`. Images prepared for jobs stay on the data disk and work with `supalight run`.
 
 ## Settings
 
 Set these before starting a stopped VM. Use the same home for each command that addresses that instance.
 
+`supalight start` on an instance that is running or asleep compares these settings with the ones the instance started with. If any value differs, `start` exits with status 1, names each difference and leaves the instance unchanged. It does not wake a sleeping VM. Run `supalight stop`, then `supalight start` to apply a change. An unset variable requests its default.
+
+`supalight status` prints the host callback ports and the shared directory in effect below the state line. It reads them from the instance directory, so a sleeping VM stays asleep.
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SUPALIGHT_HOME` | `~/.supalight` | Private absolute directory for the disk, sockets, locks, and `machine.log`. Supalight creates it with mode 0700. |
-| `SUPALIGHT_CACHE_IMAGES` | Empty | Up to 12 comma-separated `sha256:` image IDs for automatic Rosetta cache access with crun. |
 | `SUPALIGHT_HOST_PORTS` | `all` | Mac loopback TCP ports allowed through the gateway. Use `none` or a comma-separated list to restrict callbacks. |
 | `SUPALIGHT_SHARE` | Empty | Absolute path to one Mac directory mounted at `/mnt/share` in the guest. |
 | `SUPALIGHT_SHARE_MODE` | `ro` | Use `rw` for read and write access. |

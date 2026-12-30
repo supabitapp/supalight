@@ -150,12 +150,16 @@ priv fn control_lock(home: str, inherited: Option<str>) -> std.os.Fd needs { std
     move fd
 }
 
-priv fn serve(home: str, move worker: std.sys.Command, move control: std.os.Fd) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+priv fn serve(home: str, record: str, move worker: std.sys.Command, move control: std.os.Fd) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let handoff = Option.Some(move control)
     defer { if move handoff is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
     let lock = std.sys.Fs.open("$home/machine.lock", .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let record_path = "$home/settings"
+    std.sys.write_text("$record_path.new", record)?
+    std.sys.Fs.rename("$record_path.new", record_path)?
+    defer { std.sys.Fs.remove(record_path) ?? () }
     let api_path = "$home/docker.sock"
     let stop_path = "$home/stop.sock"
     let task_path = "$home/run.sock"
@@ -252,25 +256,6 @@ priv fn setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     std.num.parse_u64(text) ?? 0
 }
 
-priv fn image_id_valid(id: str) -> bool {
-    if id.len() != 71 || !id.starts_with("sha256:") { return false }
-    for i in 7..71 {
-        let byte = id.byte(i)
-        if !(byte >= '0' && byte <= '9' || byte >= 'a' && byte <= 'f') { return false }
-    }
-    true
-}
-
-priv fn cache_images_valid(images: str) -> bool {
-    if images.is_empty() { return true }
-    let ids = images.split(",")
-    if ids.len() > 12 { return false }
-    for id in ids {
-        if !image_id_valid(id) { return false }
-    }
-    true
-}
-
 priv fn valid_ports(ports: str) -> bool {
     if ports == "all" || ports == "none" { return true }
     if ports.is_empty() { return false }
@@ -287,6 +272,7 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
         remove_socket("$home/stop.sock")?
         remove_socket("$home/run.sock")?
         remove_socket("$home/probe.sock")?
+        std.sys.Fs.remove("$home/settings") ?? ()
         return true
     }
     let fd = std.sys.Unix.connect("$home/stop.sock")?
@@ -307,12 +293,80 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
     false
 }
 
-priv fn retired(command: str, option: Option<str>) -> Option<str> {
+priv struct Settings { cpus: u64, memory: u64, swap: u32, idle: u32, sync: str, ports: str, share: str, mode: str }
+
+priv enum Request { Accepted { settings: Settings }, Refused { reason: str } }
+
+priv fn Settings.record(s: Settings) -> str {
+    "SUPALIGHT_CPUS=${s.cpus}\nSUPALIGHT_MEMORY_MIB=${s.memory}\nSUPALIGHT_SWAP_MIB=${s.swap}\nSUPALIGHT_IDLE_SECONDS=${s.idle}\nSUPALIGHT_DISK_SYNC=${s.sync}\nSUPALIGHT_HOST_PORTS=${s.ports}\nSUPALIGHT_SHARE=${s.share}\nSUPALIGHT_SHARE_MODE=${s.mode}\n"
+}
+
+priv fn requested() -> Request needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let cpus = setting("SUPALIGHT_CPUS", 4)
+    let memory = setting("SUPALIGHT_MEMORY_MIB", 4096)
+    if cpus == 0 || memory < 512 || memory > 1048576 { return .Refused { reason: "Invalid CPU count or memory size" } }
+    let amount: Option<u32> = try std.num.parse_u32(std.sys.Env.var_non_empty("SUPALIGHT_SWAP_MIB") ?? "0")
+    let .Some(swap) = amount else { return .Refused { reason: "SUPALIGHT_SWAP_MIB must be a non-negative integer" } }
+    if swap > 8192 || swap % 2 != 0 { return .Refused { reason: "SUPALIGHT_SWAP_MIB must be an even number between 0 and 8192" } }
+    let sync = std.sys.Env.var_non_empty("SUPALIGHT_DISK_SYNC") ?? "fsync"
+    if sync != "fsync" && sync != "full" { return .Refused { reason: "SUPALIGHT_DISK_SYNC must be fsync or full" } }
+    let seconds: Option<u32> = try std.num.parse_u32(std.sys.Env.var_non_empty("SUPALIGHT_IDLE_SECONDS") ?? "60")
+    let .Some(idle) = seconds else { return .Refused { reason: "SUPALIGHT_IDLE_SECONDS must be a non-negative integer" } }
+    let ports = std.sys.Env.var("SUPALIGHT_HOST_PORTS") ?? "all"
+    if !valid_ports(ports) { return .Refused { reason: "SUPALIGHT_HOST_PORTS must be all, none, or comma-separated TCP ports" } }
+    let share = std.sys.Env.var_non_empty("SUPALIGHT_SHARE") ?? ""
+    let mode = std.sys.Env.var_non_empty("SUPALIGHT_SHARE_MODE") ?? "ro"
+    if mode != "ro" && mode != "rw" || (mode == "rw" && share.is_empty()) {
+        return .Refused { reason: "SUPALIGHT_SHARE_MODE must be ro or rw. Write access requires SUPALIGHT_SHARE." }
+    }
+    if !share.is_empty() && (!share.starts_with("/") || share.contains("\n") || !(std.sys.Fs.stat(share)?.kind is .Dir)) {
+        return .Refused { reason: "SUPALIGHT_SHARE must be an absolute path to a directory" }
+    }
+    .Accepted { settings: Settings { cpus, memory, swap, idle, sync, ports, share, mode } }
+}
+
+priv fn conflict(active: str, wanted: str) -> Option<str> {
+    if active == wanted { return .None }
+    let have = active.split("\n")
+    let want = wanted.split("\n")
+    let kept: Vec<str> = Vec.new()
+    let asked: Vec<str> = Vec.new()
+    if have.len() == want.len() {
+        for i in 0..want.len() {
+            if have[i] != want[i] {
+                kept.push(have[i].clone())
+                asked.push(want[i].clone())
+            }
+        }
+    }
+    if kept.is_empty() { return .Some("This instance is active with settings this build cannot read. Run supalight stop, then supalight start.") }
+    .Some("This instance is active with ${std.text.join(kept, ", ")}. This start requested ${std.text.join(asked, ", ")}. Run supalight stop, then supalight start to apply the change.")
+}
+
+priv fn field(record: str, name: str) -> Option<str> {
+    for line in record.split("\n") {
+        if line.starts_with("$name=") { return .Some(line[name.len() + 1..line.len()].clone()) }
+    }
+    .None
+}
+
+priv fn grants(record: str) -> str {
+    let .Some(ports) = field(record, "SUPALIGHT_HOST_PORTS") else { return "" }
+    let share = field(record, "SUPALIGHT_SHARE") ?? ""
+    let access = if field(record, "SUPALIGHT_SHARE_MODE") == .Some("rw") { "read and write" } else { "read-only" }
+    let shared = if share.is_empty() { "none" } else { "$share ($access)" }
+    "Host callback ports: $ports\nShared directory: $shared\n"
+}
+
+priv fn retired(command: str, option: Option<str>, cache_images: bool) -> Option<str> {
     if command == "jobs" {
         return .Some("The jobs socket was removed. Use the Docker socket from supalight socket for named containers, stdin and lifecycle commands, or supalight run for a foreground command. See Breaking changes in README.md.")
     }
     if command == "start" && option == .Some("--jobs") {
         return .Some("start --jobs was removed. Run supalight start, then use the Docker socket or supalight run. See Breaking changes in README.md.")
+    }
+    if command == "start" && cache_images {
+        return .Some("SUPALIGHT_CACHE_IMAGES was removed. Unset it and add --device=supalight.dev/rosetta=cached to each trusted AMD64 container. See Breaking changes in README.md.")
     }
     .None
 }
@@ -333,19 +387,20 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         let parked = false
         loop {
             let health = try probe(home, deadline)
+            let effective = grants(std.sys.Fs.read_text("$home/settings") ?? "")
             if health is .Ok(.DockerDormant) {
-                std.sys.Stdio.write_out("Running at $host (Docker dormant)\n")?
+                std.sys.Stdio.write_out("Running at $host (Docker dormant)\n$effective")?
                 return 0
             }
             if health is .Ok(.Ready) {
-                std.sys.Stdio.write_out("Running at $host\n")?
+                std.sys.Stdio.write_out("Running at $host\n$effective")?
                 return 0
             }
             let asleep = std.sys.Fs.exists("$home/sleep.lock")? && locked("$home/sleep.lock")?
             let now = std.sys.Clock.now()
             if now >= deadline { break }
             if asleep {
-                std.sys.Stdio.write_out("Sleeping at $host\n")?
+                std.sys.Stdio.write_out("Sleeping at $host\n$effective")?
                 return 0
             }
             let supervised = std.sys.Fs.exists("$home/docker.sock")?
@@ -360,7 +415,7 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         return 1
     }
     let option = std.sys.Env.arg(1)
-    if retired(command, option) is .Some(guidance) {
+    if retired(command, option, std.sys.Env.var_non_empty("SUPALIGHT_CACHE_IMAGES").is_some()) is .Some(guidance) {
         std.sys.Stdio.eprintln(guidance)
         return 2
     }
@@ -387,61 +442,24 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         std.sys.Stdio.eprintln("Timed out waiting for the VM to stop. Shutdown may still be in progress. Check $home/machine.log. To end the remaining containers, repeat with stop --force. Unfinished writes can be lost.")
         return 1
     }
-    let cpu = setting("SUPALIGHT_CPUS", 4)
-    let mib = setting("SUPALIGHT_MEMORY_MIB", 4096)
-    if cpu == 0 || mib < 512 || mib > 1048576 {
-        std.sys.Stdio.eprintln("Invalid CPU count or memory size")
-        return 2
+    let settings = match requested()? {
+        .Accepted { settings } => settings,
+        .Refused { reason } => {
+            std.sys.Stdio.eprintln(reason)
+            return 2
+        },
     }
-    let amount: Option<u32> = try std.num.parse_u32(std.sys.Env.var_non_empty("SUPALIGHT_SWAP_MIB") ?? "0")
-    let .Some(swap) = amount else {
-        std.sys.Stdio.eprintln("SUPALIGHT_SWAP_MIB must be a non-negative integer")
-        return 2
-    }
-    if swap > 8192 || swap % 2 != 0 {
-        std.sys.Stdio.eprintln("SUPALIGHT_SWAP_MIB must be an even number between 0 and 8192")
-        return 2
-    }
-    let sync = std.sys.Env.var_non_empty("SUPALIGHT_DISK_SYNC") ?? "fsync"
-    if sync != "fsync" && sync != "full" {
-        std.sys.Stdio.eprintln("SUPALIGHT_DISK_SYNC must be fsync or full")
-        return 2
-    }
-    let seconds: Option<u32> = try std.num.parse_u32(std.sys.Env.var_non_empty("SUPALIGHT_IDLE_SECONDS") ?? "60")
-    let .Some(idle) = seconds else {
-        std.sys.Stdio.eprintln("SUPALIGHT_IDLE_SECONDS must be a non-negative integer")
-        return 2
-    }
-    let images = std.sys.Env.var_non_empty("SUPALIGHT_CACHE_IMAGES") ?? ""
-    if !cache_images_valid(images) {
-        std.sys.Stdio.eprintln("SUPALIGHT_CACHE_IMAGES expects up to 12 comma-separated sha256 image IDs")
-        return 2
-    }
-    let host_ports = std.sys.Env.var("SUPALIGHT_HOST_PORTS") ?? "all"
-    if !valid_ports(host_ports) {
-        std.sys.Stdio.eprintln("SUPALIGHT_HOST_PORTS must be all, none, or comma-separated TCP ports")
-        return 2
-    }
-    let share = std.sys.Env.var_non_empty("SUPALIGHT_SHARE") ?? ""
-    let mode = std.sys.Env.var_non_empty("SUPALIGHT_SHARE_MODE") ?? "ro"
-    if mode != "ro" && mode != "rw" || (mode == "rw" && share.is_empty()) {
-        std.sys.Stdio.eprintln("SUPALIGHT_SHARE_MODE must be ro or rw. Write access requires SUPALIGHT_SHARE.")
-        return 2
-    }
-    if !share.is_empty() && (!share.starts_with("/") || !(std.sys.Fs.stat(share)?.kind is .Dir)) {
-        std.sys.Stdio.eprintln("SUPALIGHT_SHARE must be an absolute path to a directory")
-        return 2
-    }
+    let record = settings.record()
     if command == "serve" {
         let path = std.sys.Process.self_path()?
         let .Ok(directory) = try std.path.parent(path) else { fail std.sys.io(.Invalid, path) }
         let worker = std.sys.command(std.path.join(directory, "supalight-vm"))
         worker.args = [
-            home.clone(), "$cpu", "$mib", sync.clone(), "$idle",
-            images.clone(), host_ports.clone(), share.clone(), mode.clone(), "$swap",
+            home.clone(), "${settings.cpus}", "${settings.memory}", settings.sync.clone(), "${settings.idle}",
+            settings.ports.clone(), settings.share.clone(), settings.mode.clone(), "${settings.swap}",
         ]
         let control = control_lock(home, option)?
-        return serve(home, move worker, move control)?
+        return serve(home, record, move worker, move control)?
     }
     let path = "$home/docker.sock"
     let ready = {
@@ -449,6 +467,15 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         defer std.sys.Fs.close_quiet(move control)
         let deadline = std.sys.Clock.now() + 30000000000
         if locked("$home/machine.lock")? {
+            let active = std.sys.Fs.read_text("$home/settings") ?? ""
+            if active.is_empty() {
+                std.sys.Stdio.eprintln("Cannot read the active settings in $home/settings. An older VM process may still be running. Run supalight stop, then supalight start.")
+                return 1
+            }
+            if conflict(active, record) is .Some(reason) {
+                std.sys.Stdio.eprintln(reason)
+                return 1
+            }
             (try ping(path, deadline)) is .Ok(.Ready)
         } else {
             launch(home, path, deadline, control.borrow())?
@@ -494,17 +521,6 @@ test "a file at the socket path survives startup cleanup" {
     }
 }
 
-test "automatic cache access requires complete immutable image IDs" {
-    let id = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    assert cache_images_valid("")
-    assert cache_images_valid("$id,$id")
-    assert !cache_images_valid("linux:latest")
-    assert !cache_images_valid("sha256:1234")
-    assert !cache_images_valid("$id,")
-    assert !cache_images_valid("$id extra")
-    assert !cache_images_valid("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg")
-}
-
 test "the host callback policy accepts only explicit ports or a named policy" {
     assert valid_ports("all")
     assert valid_ports("none")
@@ -538,8 +554,34 @@ test "a status reply counts only when its token matches a complete answer" {
 }
 
 test "retired commands explain where their use moved" {
-    assert retired("jobs", .None).unwrap_or("").contains("supalight socket")
-    assert retired("start", .Some("--jobs")).unwrap_or("").contains("supalight start")
-    assert retired("start", .None) is .None
-    assert retired("stop", .Some("--force")) is .None
+    assert retired("jobs", .None, false).unwrap_or("").contains("supalight socket")
+    assert retired("start", .Some("--jobs"), false).unwrap_or("").contains("supalight start")
+    assert retired("start", .None, true).unwrap_or("").contains("--device=supalight.dev/rosetta=cached")
+    assert retired("start", .None, false) is .None
+    assert retired("stop", .Some("--force"), true) is .None
+    assert retired("status", .None, true) is .None
+}
+
+test "a repeated start names every setting that differs from the active instance" {
+    let active = Settings { cpus: 4, memory: 4096, swap: 0, idle: 60, sync: "fsync", ports: "all", share: "", mode: "ro" }
+    let record = active.record()
+    assert conflict(record, record) is .None
+    let closed = Settings { ports: "none", ..active.clone() }.record()
+    let .Some(reason) = conflict(record, closed) else { fail std.Malformed { at: 0 } }
+    assert reason.contains("active with SUPALIGHT_HOST_PORTS=all.")
+    assert reason.contains("requested SUPALIGHT_HOST_PORTS=none.")
+    assert reason.contains("supalight stop")
+    assert !reason.contains("\n")
+    let shared = Settings { share: "/work", mode: "rw", cpus: 2, ..active.clone() }.record()
+    let .Some(wider) = conflict(record, shared) else { fail std.Malformed { at: 0 } }
+    assert wider.contains("requested SUPALIGHT_CPUS=2, SUPALIGHT_SHARE=/work, SUPALIGHT_SHARE_MODE=rw.")
+    assert conflict("SUPALIGHT_CPUS=4\n", record).unwrap_or("").contains("cannot read")
+}
+
+test "status describes the grants in the active record" {
+    let open = Settings { cpus: 4, memory: 4096, swap: 0, idle: 60, sync: "fsync", ports: "all", share: "", mode: "ro" }
+    assert grants(open.record()) == "Host callback ports: all\nShared directory: none\n"
+    assert grants(Settings { ports: "3000,8080", share: "/work", ..open.clone() }.record()) == "Host callback ports: 3000,8080\nShared directory: /work (read-only)\n"
+    assert grants(Settings { ports: "none", share: "/work", mode: "rw", ..open.clone() }.record()) == "Host callback ports: none\nShared directory: /work (read and write)\n"
+    assert grants("") == ""
 }

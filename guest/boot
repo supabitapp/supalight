@@ -86,17 +86,6 @@ if grep -qw supalight.rosetta /proc/cmdline; then
         done
     fi
 fi
-runtime=/usr/bin/crun
-if [ -f /run/cdi/rosetta.json ]; then
-    for arg in $(cat /proc/cmdline); do
-        case "$arg" in
-            supalight.images=*)
-                echo "${arg#*=}" | tr , '\n' >/run/cache-images
-                runtime=/sbin/cache-runtime
-                ;;
-        esac
-    done
-fi
 wait "$modules"
 insmod /lib/flow.ko || echo "Using standard TCP segmentation" >&2
 iptables -w -P FORWARD DROP
@@ -146,7 +135,7 @@ if "$eager"; then defer=false; fi
 set -- --group=root --log-level=warn \
     --host-gateway-ip=192.0.2.254 --dns=192.0.2.253 --userland-proxy-path=/sbin/network \
     --feature embedded-containerd \
-    --add-runtime "crun=$runtime" --default-runtime crun
+    --add-runtime crun=/usr/bin/crun --default-runtime crun
 start_engine() {
     dockerd --host=unix:///run/docker.sock "$@" &
     daemon=$!

@@ -80,7 +80,7 @@ COPY --from=tasks /tasks /sbin/tasks
 COPY --from=images /images /sbin/images
 COPY --from=images /out/ /
 COPY inittab rosetta.json /etc/
-COPY --chmod=755 boot shutdown lease idle cache-runtime task-image task-bridge /sbin/
+COPY --chmod=755 boot shutdown lease idle task-image task-bridge /sbin/
 
 FROM base AS builder
 RUN apk add --no-cache busybox-static e2fsprogs e2fsprogs-extra cpio gzip

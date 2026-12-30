@@ -6,6 +6,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from idle import wait_for_sleep
 from network import IMAGE, callback, docker, listen
 
 
@@ -29,6 +30,23 @@ def restart(**settings):
     subprocess.run([cli, "start"], check=True, timeout=35, env={**os.environ, **settings})
 
 
+def start(**settings):
+    return subprocess.run([sys.argv[1], "start"], capture_output=True, timeout=35, text=True,
+                          env={**os.environ, **settings})
+
+
+def status():
+    return subprocess.run([sys.argv[1], "status"], capture_output=True, timeout=10, text=True).stdout.splitlines()
+
+
+def refused(active, **settings):
+    result = start(**active, **settings)
+    reason = result.stderr
+    named = all(f"{name}={value}" in reason for name, value in settings.items())
+    if result.returncode != 1 or result.stdout or reason.count("\n") != 1 or not named or "supalight stop" not in reason:
+        raise RuntimeError(f"start accepted or misreported changed settings {settings}: {result!r}")
+
+
 def host_ports():
     with listen() as permitted, listen() as blocked:
         restart(SUPALIGHT_HOST_PORTS=str(permitted.getsockname()[1]))
@@ -37,6 +55,47 @@ def host_ports():
         callback(blocked, allowed=False, host="192.0.2.254")
         restart(SUPALIGHT_HOST_PORTS="none")
         callback(permitted, allowed=False)
+        if status()[1:] != ["Host callback ports: none", "Shared directory: none"]:
+            raise RuntimeError(f"status hid the callback restriction: {status()}")
+
+
+def repeated_start():
+    restart()
+    grants = ["Host callback ports: all", "Shared directory: none"]
+    with tempfile.TemporaryDirectory(prefix="supalight grant ") as folder, listen() as service:
+        changes = [{"SUPALIGHT_HOST_PORTS": "none"}, {"SUPALIGHT_SHARE": folder},
+                   {"SUPALIGHT_SHARE": folder, "SUPALIGHT_SHARE_MODE": "rw"}, {"SUPALIGHT_CPUS": "2"}]
+        for change in changes:
+            refused({}, **change)
+        if start().returncode or status() != ["Running at " + os.environ["DOCKER_HOST"], *grants]:
+            raise RuntimeError(f"an unchanged start failed or status lost the grants: {status()}")
+        callback(service)
+        nap = {"SUPALIGHT_IDLE_SECONDS": "1"}
+        restart(**nap)
+        wait_for_sleep(sys.argv[1])
+        for change in changes:
+            refused(nap, **change)
+        if status() != ["Sleeping at " + os.environ["DOCKER_HOST"], *grants]:
+            raise RuntimeError(f"a refused start or status woke the VM: {status()}")
+        restart(SUPALIGHT_HOST_PORTS="none")
+        if status()[1] != "Host callback ports: none":
+            raise RuntimeError(f"an explicit restart did not apply the new grant: {status()}")
+        callback(service, allowed=False)
+
+
+def retired():
+    subprocess.run([sys.argv[1], "stop"], check=True, timeout=35)
+    image = "sha256:" + "0" * 64
+    for active in (False, True):
+        result = start(SUPALIGHT_CACHE_IMAGES=image)
+        reason = result.stderr
+        if (result.returncode != 2 or result.stdout or reason.count("\n") != 1 or
+                "SUPALIGHT_CACHE_IMAGES was removed" not in reason or "--device=supalight.dev/rosetta=cached" not in reason):
+            raise RuntimeError(f"retired setting accepted or unexplained: {result!r}")
+        if not active:
+            if status() != ["Stopped or starting"]:
+                raise RuntimeError("a retired setting started the VM")
+            subprocess.run([sys.argv[1], "start"], check=True, timeout=35, stdout=subprocess.DEVNULL)
 
 
 def swap():
@@ -100,6 +159,8 @@ def sharing():
 
 if __name__ == "__main__":
     fresh_disk()
+    retired()
+    repeated_start()
     host_ports()
     sharing()
     swap()
