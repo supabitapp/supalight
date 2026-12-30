@@ -11,22 +11,10 @@
 #include <linux/vm_sockets.h>
 #include "share.h"
 
-static int complete(int host, void *data, size_t size) {
+static int whole(int host, void *data, size_t size, int sending) {
     char *next = data;
     while (size) {
-        ssize_t count = read(host, next, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return 0;
-        next += count;
-        size -= count;
-    }
-    return 1;
-}
-
-static int sent(int host, const void *data, size_t size) {
-    const char *next = data;
-    while (size) {
-        ssize_t count = write(host, next, size);
+        ssize_t count = sending ? write(host, next, size) : read(host, next, size);
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) return 0;
         next += count;
@@ -40,7 +28,7 @@ static int ask(int host, int device) {
     ssize_t size;
     while ((size = read(device, watched, sizeof(watched))) > 0) {
         uint32_t header = htonl(size);
-        if (!sent(host, &header, sizeof(header)) || !sent(host, watched, size)) return 0;
+        if (!whole(host, &header, sizeof(header), 1) || !whole(host, watched, size, 1)) return 0;
     }
     return 1;
 }
@@ -66,9 +54,9 @@ static void serve(int host, int device) {
         if (ready < 0 && errno != EINTR) return;
         if (ready <= 0) continue;
         uint32_t header;
-        if (!complete(host, &header, sizeof(header))) return;
+        if (!whole(host, &header, sizeof(header), 0)) return;
         size_t size = ntohl(header);
-        if (!size || size > sizeof(batch) || !complete(host, batch, size)) return;
+        if (!size || size > sizeof(batch) || !whole(host, batch, size, 0)) return;
         if (write(device, batch, size) != (ssize_t)size) perror("refresh shared paths");
     }
 }

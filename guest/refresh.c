@@ -278,10 +278,13 @@ static size_t located(struct inode *inode, char *scratch, char *names, size_t sp
 
     dput(alias);
     if (!length) return 0;
-    if (length == 1) name = "/.";
-    if (length + (length == 1) > space) return SIZE_MAX;
-    memcpy(names, name + 1, length + (length == 1));
-    return length + (length == 1);
+    if (length == 1) {
+        name = "/.";
+        length = 2;
+    }
+    if (length > space) return SIZE_MAX;
+    memcpy(names, name + 1, length);
+    return length;
 }
 
 static ssize_t watched(struct file *file, char __user *output, size_t size, loff_t *offset)
