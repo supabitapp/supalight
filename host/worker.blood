@@ -36,11 +36,6 @@ priv extern service Virtualization {
     fn validate(config: Configuration) -> bool = "sl_validate"
 }
 
-priv extern service Machine {
-    fn unix_socket(fd: i32) -> bool = "sl_unix_socket"
-    fn run(config: Configuration, api: i32, stop: i32, tasks: i32, jobs: i32, idle: u32, home: [u8], host_ports: [u8]) -> i32 = "sl_run"
-}
-
 priv struct Settings {
     home: str
     cpus: u64
@@ -126,11 +121,11 @@ priv fn configure(config: Configuration, settings: Settings, guest: str) -> bool
     Virtualization.validate(config)
 }
 
-priv fn sockets(args: [str]) -> Option<Vec<i32>> needs { Machine, std.sys.Stdio } {
+priv fn sockets(args: [str]) -> Option<Vec<i32>> needs { Adapter, std.sys.Stdio } {
     let fds: Vec<i32> = []
     for text in args {
         let fd = std.num.parse_i32(text) ?? -1
-        if fd < 3 || !Machine.unix_socket(fd) {
+        if fd < 3 || !Adapter.unix_socket(fd) {
             std.sys.Stdio.eprintln("Expected four listening Unix sockets")
             return .None
         }
@@ -140,7 +135,7 @@ priv fn sockets(args: [str]) -> Option<Vec<i32>> needs { Machine, std.sys.Stdio 
     .Some(fds)
 }
 
-priv fn work(args: [str]) -> u8 needs { Virtualization, Machine, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn work(args: [str]) -> u8 needs { Virtualization, Adapter, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(settings) = settings(args) else { return 2 }
     std.sys.Process.ignore_sigpipe()
     let .Some(fds) = sockets(args[10..14]) else { return 2 }
@@ -152,16 +147,16 @@ priv fn work(args: [str]) -> u8 needs { Virtualization, Machine, std.sys.Fs, std
     let config = Virtualization.configuration(Virtualization.configuration_class())
     defer Virtualization.release(config)
     if !configure(config, settings, guest) { return 1 }
-    let code = Machine.run(config, fds[0], fds[1], fds[2], fds[3], settings.idle, settings.home, settings.host_ports)
-    if code < 0 {
+    let life = Life.new(settings.idle)
+    if !Adapter.run(config, mut life, fds[0], fds[1], fds[2], fds[3], settings.home, settings.host_ports) {
         std.sys.Stdio.eprintln("Cannot listen at ${settings.home}/probe.sock")
         return 1
     }
-    code.to_u8()
+    Life.code(life)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Virtualization, Machine } {
+    provide { std.sys.Host, Virtualization, Adapter } {
         let pool = Virtualization.pool()
         defer Virtualization.drain(pool)
         work(std.os.args())

@@ -1,0 +1,226 @@
+namespace supalight.vm
+
+@repr(C)
+@derive(Copy)
+priv struct Life {
+    serving: bool
+    sleeping: bool
+    failed: bool
+    idle: u32
+    clients: u32
+    generation: u64
+}
+
+@derive(Copy)
+@repr(transparent)
+priv struct Machine { priv raw: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum Step { Stay, Arm, Ask, Part }
+
+priv extern service Adapter {
+    fn unix_socket(fd: i32) -> bool = "sl_unix_socket"
+    fn run(config: Configuration, mut life: Life, api: i32, stop: i32, tasks: i32, jobs: i32, home: [u8], host_ports: [u8]) -> bool = "sl_run"
+    @objc("listen") fn listen(machine: Machine)
+    @objc("part") fn part(machine: Machine)
+    @objc("arm:") fn arm(machine: Machine, seconds: u32)
+    @objc("askIdle:") fn ask_idle(machine: Machine, generation: u64)
+}
+
+fn Life.new(idle: u32) -> Life {
+    Life { serving: false, sleeping: false, failed: false, idle, clients: 0, generation: 0 }
+}
+
+priv fn Life.rest(life: Life) -> Step {
+    if life.serving && life.clients == 0 && life.idle != 0 { .Arm } else { .Stay }
+}
+
+priv fn Life.serve(mut life: Life) -> Step {
+    life.serving = true
+    life.rest()
+}
+
+priv fn Life.resume(mut life: Life) -> Step {
+    life.sleeping = false
+    life.serve()
+}
+
+priv fn Life.arrive(mut life: Life) {
+    life.clients += 1
+    life.generation += 1
+}
+
+priv fn Life.leave(mut life: Life) -> Step {
+    life.clients -= 1
+    life.rest()
+}
+
+priv fn Life.elapse(life: Life) -> Step {
+    if life.rest() is .Arm { .Ask } else { .Stay }
+}
+
+priv fn Life.halt(mut life: Life, sleep: bool) -> Step {
+    life.sleeping = sleep
+    if !life.serving { return .Stay }
+    life.serving = false
+    .Part
+}
+
+priv fn Life.answer(mut life: Life, asked: u64, idle: bool) -> Step {
+    if !life.serving || life.generation != asked { return .Stay }
+    if idle { life.halt(true) } else { life.rest() }
+}
+
+fn Life.code(life: Life) -> u8 {
+    if life.failed { 1 } else if life.sleeping { 2 } else { 0 }
+}
+
+priv fn take(step: Step, life: Life, machine: Machine) needs { Adapter } {
+    match step {
+        .Stay => (),
+        .Arm => Adapter.arm(machine, life.idle),
+        .Ask => Adapter.ask_idle(machine, life.generation),
+        .Part => Adapter.part(machine),
+    }
+}
+
+@export("sl_relay_ready")
+pub fn relay_ready(mut life: Life, machine: Machine) needs { Adapter } {
+    Adapter.listen(machine)
+    take(life.serve(), life, machine)
+}
+
+@export("sl_shutdown_refused")
+pub fn shutdown_refused(mut life: Life, machine: Machine) needs { Adapter } {
+    Adapter.listen(machine)
+    take(life.resume(), life, machine)
+}
+
+@export("sl_client_arrived")
+pub fn client_arrived(mut life: Life) {
+    life.arrive()
+}
+
+@export("sl_client_left")
+pub fn client_left(mut life: Life, machine: Machine) needs { Adapter } {
+    take(life.leave(), life, machine)
+}
+
+@export("sl_idle_elapsed")
+pub fn idle_elapsed(life: Life, machine: Machine) needs { Adapter } {
+    take(life.elapse(), life, machine)
+}
+
+@export("sl_idle_unanswered")
+pub fn idle_unanswered(life: Life, machine: Machine) needs { Adapter } {
+    take(life.rest(), life, machine)
+}
+
+@export("sl_idle_answered")
+pub fn idle_answered(mut life: Life, machine: Machine, asked: u64, idle: bool) needs { Adapter } {
+    take(life.answer(asked, idle), life, machine)
+}
+
+@export("sl_stop_requested")
+pub fn stop_requested(mut life: Life, machine: Machine) needs { Adapter } {
+    take(life.halt(false), life, machine)
+}
+
+@export("sl_vm_failed")
+pub fn vm_failed(mut life: Life) {
+    life.failed = true
+}
+
+@export("sl_sleeping")
+pub fn sleeping(life: Life) -> bool {
+    life.sleeping
+}
+
+@export("sl_wakeable")
+pub fn wakeable(life: Life) -> bool {
+    life.code() == 2
+}
+
+priv fn serving(idle: u32) -> Life {
+    let life = Life.new(idle)
+    assert life.serve() == (if idle == 0 { Step.Stay } else { Step.Arm })
+    life
+}
+
+test "the idle timer runs only while the last client is gone" {
+    let life = serving(60)
+    life.arrive()
+    life.arrive()
+    assert life.elapse() == .Stay
+    assert life.leave() == .Stay
+    assert life.leave() == .Arm
+    assert life.elapse() == .Ask
+}
+
+test "a machine without an idle limit never checks for sleep" {
+    let life = serving(0)
+    life.arrive()
+    assert life.leave() == .Stay
+    assert life.elapse() == .Stay
+}
+
+test "an idle guest puts a quiet machine to sleep" {
+    let life = serving(60)
+    assert life.answer(life.generation, true) == .Part
+    assert !life.serving && life.sleeping && life.code() == 2
+}
+
+test "a busy guest keeps the machine awake and checks again later" {
+    let life = serving(60)
+    assert life.answer(life.generation, false) == .Arm
+    assert life.serving && life.code() == 0
+}
+
+test "a late idle answer never stops a newly active machine" {
+    let life = serving(60)
+    let asked = life.generation
+    life.arrive()
+    assert life.answer(asked, true) == .Stay
+    assert life.leave() == .Arm
+    assert life.answer(asked, true) == .Stay
+    assert life.serving && !life.sleeping
+}
+
+test "an idle answer after a stop request leaves the stop in force" {
+    let life = serving(60)
+    let asked = life.generation
+    assert life.halt(false) == .Part
+    assert life.answer(asked, true) == .Stay
+    assert life.code() == 0
+}
+
+test "a stop request overrides a sleep in progress" {
+    let life = serving(60)
+    assert life.answer(life.generation, true) == .Part
+    assert life.halt(false) == .Stay
+    assert life.code() == 0
+}
+
+test "a refused shutdown resumes service" {
+    let life = serving(60)
+    assert life.answer(life.generation, true) == .Part
+    life.arrive()
+    assert life.resume() == .Stay
+    assert life.serving && !life.sleeping
+    assert life.leave() == .Arm
+}
+
+test "clients that finish during shutdown leave the timer alone" {
+    let life = serving(60)
+    life.arrive()
+    assert life.halt(false) == .Part
+    assert life.leave() == .Stay
+    assert life.elapse() == .Stay
+}
+
+test "a failed machine reports failure even while sleeping" {
+    let life = serving(60)
+    assert life.answer(life.generation, true) == .Part
+    life.failed = true
+    assert life.code() == 1
+}

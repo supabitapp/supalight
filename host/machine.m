@@ -6,6 +6,20 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+@class Machine;
+struct sl_life;
+void sl_relay_ready(struct sl_life *life, Machine *machine);
+void sl_shutdown_refused(struct sl_life *life, Machine *machine);
+void sl_client_arrived(struct sl_life *life);
+void sl_client_left(struct sl_life *life, Machine *machine);
+void sl_idle_elapsed(const struct sl_life *life, Machine *machine);
+void sl_idle_unanswered(const struct sl_life *life, Machine *machine);
+void sl_idle_answered(struct sl_life *life, Machine *machine, uint64_t generation, bool idle);
+void sl_stop_requested(struct sl_life *life, Machine *machine);
+void sl_vm_failed(struct sl_life *life);
+bool sl_sleeping(const struct sl_life *life);
+bool sl_wakeable(const struct sl_life *life);
+
 enum { SL_PROBES = 8, SL_QUEUE = 128, SL_ANSWER = 8184 };
 static const char SL_PING[] = "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
@@ -45,11 +59,7 @@ static NSUInteger answerEnd(NSData *reply) {
 }
 
 @interface Machine : NSObject <VZVirtualMachineDelegate>
-@property(nonatomic) BOOL failed;
-@property(nonatomic) BOOL sleeping;
-@property(nonatomic) unsigned clients;
-@property(nonatomic) uint64_t generation;
-@property(nonatomic) uint64_t idle;
+@property(nonatomic) struct sl_life *life;
 @property(nonatomic) int api;
 @property(nonatomic) int tasks;
 @property(nonatomic) int jobs;
@@ -76,23 +86,18 @@ static NSUInteger answerEnd(NSData *reply) {
 
 - (void)virtualMachine:(VZVirtualMachine *)vm didStopWithError:(NSError *)error {
     fprintf(stderr, "VM stopped: %s\n", error.localizedDescription.UTF8String);
-    self.failed = YES;
+    sl_vm_failed(self.life);
     CFRunLoopStop(CFRunLoopGetMain());
 }
 
-- (void)armTimer {
-    if (!self.timer || !self.listener || self.clients) return;
-    dispatch_source_set_timer(self.timer, dispatch_time(DISPATCH_TIME_NOW, self.idle * NSEC_PER_SEC),
+- (void)arm:(uint32_t)seconds {
+    dispatch_source_set_timer(self.timer, dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC),
                               DISPATCH_TIME_FOREVER, 100 * NSEC_PER_MSEC);
 }
 
 - (void)accept:(int)client port:(uint32_t)port {
-    self.clients++;
-    self.generation++;
-    dispatch_block_t finished = ^{
-        self.clients--;
-        [self armTimer];
-    };
+    sl_client_arrived(self.life);
+    dispatch_block_t finished = ^{ sl_client_left(self.life, self); };
     [self.device connectToPort:port completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
         if (socket && (port == 2375 || port == 2380)) sl_engine(client, socket, finished);
         else if (socket) sl_forward(client, socket, finished);
@@ -108,7 +113,7 @@ static NSUInteger answerEnd(NSData *reply) {
 }
 
 - (void)turnAway:(int)client {
-    if (!self.listener && self.sleeping && waiting(client)) send(client, "sleeping\n", 9, MSG_DONTWAIT);
+    if (sl_sleeping(self.life) && waiting(client)) send(client, "sleeping\n", 9, MSG_DONTWAIT);
     close(client);
 }
 
@@ -223,12 +228,9 @@ static NSUInteger answerEnd(NSData *reply) {
     self.listener = sl_listen(self.api, ^(int client) { [weak accept:client port:2375]; });
     self.manager = sl_listen(self.jobs, ^(int client) { [weak accept:client port:2380]; });
     self.runner = sl_listen(self.tasks, ^(int client) { [weak accept:client port:2379]; });
-    [self armTimer];
 }
 
-- (void)shutdown:(BOOL)sleep {
-    self.sleeping = sleep;
-    if (!self.listener) return;
+- (void)part {
     dispatch_source_cancel(self.listener);
     dispatch_source_cancel(self.runner);
     dispatch_source_cancel(self.manager);
@@ -239,30 +241,33 @@ static NSUInteger answerEnd(NSData *reply) {
     [self.device connectToPort:2376 completionHandler:^(VZVirtioSocketConnection *socket, NSError *error) {
         if (!socket && self.device) {
             fprintf(stderr, "Shutdown: %s\n", error.localizedDescription.UTF8String);
-            self.sleeping = NO;
-            [self listen];
+            sl_shutdown_refused(self.life, self);
         }
         self.shutdownChannel = socket;
     }];
 }
 
-- (void)checkIdle {
-    if (self.clients || !self.listener) return;
-    uint64_t generation = self.generation;
+- (void)askIdle:(uint64_t)generation {
     [self.device connectToPort:2377 completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
         if (!socket) {
-            [self armTimer];
+            sl_idle_unanswered(self.life, self);
             return;
         }
         sl_ready(socket.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{
             char reply;
             BOOL idle = read(socket.fileDescriptor, &reply, 1) == 1 && reply == '1';
             [socket close];
-            if (!self.listener || self.generation != generation) return;
-            if (idle) [self shutdown:YES];
-            else [self armTimer];
+            sl_idle_answered(self.life, self, generation, idle);
         });
     }];
+}
+
+- (void)idleElapsed {
+    sl_idle_elapsed(self.life, self);
+}
+
+- (void)stopRequested {
+    sl_stop_requested(self.life, self);
 }
 
 - (void)waitForRelay:(int)stop {
@@ -278,7 +283,7 @@ static NSUInteger answerEnd(NSData *reply) {
         __weak Machine *weak = self;
         self.control = sl_listen(stop, ^(int client) {
             VZVirtioSocketConnection *channel = weak.shutdownChannel;
-            [weak shutdown:NO];
+            [weak stopRequested];
             sl_ready(client, DISPATCH_SOURCE_TYPE_READ, ^{
                 char request;
                 if (channel && read(client, &request, 1) == 1 && request == 'F' &&
@@ -286,11 +291,9 @@ static NSUInteger answerEnd(NSData *reply) {
                 close(client);
             });
         });
-        if (self.idle) {
-            self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-            dispatch_source_set_event_handler(self.timer, ^{ [weak checkIdle]; });
-            dispatch_resume(self.timer);
-        }
+        self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(self.timer, ^{ [weak idleElapsed]; });
+        dispatch_resume(self.timer);
         NSMutableDictionary<NSString *, NSNumber *> *nodes = [NSMutableDictionary dictionary];
         for (NSString *name in @[@"docker.sock", @"jobs.sock", @"run.sock"]) {
             NSNumber *node = socketNode([self.home stringByAppendingPathComponent:name]);
@@ -299,7 +302,7 @@ static NSUInteger answerEnd(NSData *reply) {
         self.nodes = nodes;
         self.probing = [NSMutableSet set];
         self.prober = sl_listen(self.status, ^(int client) { [weak probe:client]; });
-        [self listen];
+        sl_relay_ready(self.life, self);
     }];
 }
 
@@ -342,13 +345,13 @@ static int statusSocket(NSString *home, int backlog) {
     return -1;
 }
 
-int sl_run(VZVirtualMachineConfiguration *config, int api, int stop, int tasks, int jobs, uint32_t idle,
-           const uint8_t *homePath, size_t homeSize, const uint8_t *hostPorts, size_t hostPortsSize) {
+bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api, int stop, int tasks, int jobs,
+            const uint8_t *homePath, size_t homeSize, const uint8_t *hostPorts, size_t hostPortsSize) {
     NSString *home = sl_text(homePath, homeSize), *policy = sl_text(hostPorts, hostPortsSize);
     NSString *endpoint = [home stringByAppendingPathComponent:@"probe.sock"];
     int status = statusSocket(home, SL_QUEUE);
     NSNumber *owned = socketNode(endpoint);
-    if (status < 0 || !owned) return -1;
+    if (status < 0 || !owned) return false;
     Machine *delegate = [Machine new];
     VZVirtualMachine *vm = [[VZVirtualMachine alloc] initWithConfiguration:config];
     vm.delegate = delegate;
@@ -357,7 +360,7 @@ int sl_run(VZVirtualMachineConfiguration *config, int api, int stop, int tasks, 
     delegate.jobs = jobs;
     delegate.status = status;
     delegate.home = home;
-    delegate.idle = idle;
+    delegate.life = life;
     [vm startWithCompletionHandler:^(NSError *failure) {
         if (failure) {
             [delegate virtualMachine:vm didStopWithError:failure];
@@ -368,12 +371,11 @@ int sl_run(VZVirtualMachineConfiguration *config, int api, int stop, int tasks, 
         [delegate waitForRelay:stop];
     }];
     CFRunLoopRun();
-    int code = delegate.failed ? 1 : delegate.sleeping ? 2 : 0;
     BOOL published = [socketNode(endpoint) isEqual:owned];
-    int retired = published && code == 2 ? statusSocket(home, 0) : -1;
+    int retired = published && sl_wakeable(life) ? statusSocket(home, 0) : -1;
     if (retired >= 0) close(retired);
-    if (published && code != 2) unlink(endpoint.fileSystemRepresentation);
+    if (published && !sl_wakeable(life)) unlink(endpoint.fileSystemRepresentation);
     [delegate finish];
     vm.delegate = nil;
-    return code;
+    return true;
 }
