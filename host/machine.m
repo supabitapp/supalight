@@ -371,10 +371,10 @@ bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api
         [delegate waitForRelay:stop];
     }];
     CFRunLoopRun();
-    BOOL published = [socketNode(endpoint) isEqual:owned];
-    int retired = published && sl_wakeable(life) ? statusSocket(home, 0) : -1;
-    if (retired >= 0) close(retired);
-    if (published && !sl_wakeable(life)) unlink(endpoint.fileSystemRepresentation);
+    if ([socketNode(endpoint) isEqual:owned]) {
+        if (sl_wakeable(life)) close(statusSocket(home, 0));
+        else unlink(endpoint.fileSystemRepresentation);
+    }
     [delegate finish];
     vm.delegate = nil;
     return true;

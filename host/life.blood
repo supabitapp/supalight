@@ -15,7 +15,7 @@ priv struct Life {
 @repr(transparent)
 priv struct Machine { priv raw: u64 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 priv enum Step { Stay, Arm, Ask, Part }
 
 priv extern service Adapter {
