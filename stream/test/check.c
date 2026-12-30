@@ -9,8 +9,8 @@
 #include <sys/socket.h>
 #include <time.h>
 
-enum { WIRE = 3, LOCAL = 4, GRANT = 16384, WINDOW = 4 * GRANT, DATA = 0x8000, STOP = 0xfffe, ACK = 0xffff };
-enum { READ, WRITE, SHUT };
+enum { WIRE = 3, LOCAL = 4, GRANT = 16384, WINDOW = 4 * GRANT, DATA = 0x8000, DRAIN = 0xfffd, STOP = 0xfffe, ACK = 0xffff };
+enum { READ, WRITE, SHUT, UNBOUND };
 enum { UNLIMITED = SIZE_MAX };
 #ifdef __APPLE__
 enum { STOP_SHUTDOWNS = 0 };
@@ -30,7 +30,7 @@ struct end {
 struct peer {
     uint8_t header[2];
     size_t header_size, payload, credit, unacked;
-    bool stopped, finished, sent_stop, sent_fin;
+    bool stopped, finished, sent_stop, sent_fin, sent_drain;
 };
 
 struct env {
@@ -124,6 +124,7 @@ static void absorb(uint8_t byte) {
     unsigned frame = peer->header[0] << 8 | peer->header[1];
     if (frame == ACK) peer->credit += GRANT;
     else if (frame == STOP) peer->stopped = true;
+    else if (frame == DRAIN) {}
     else if (frame == DATA) peer->finished = true;
     else if (frame > DATA && frame <= DATA + GRANT) peer->payload = frame - DATA;
     else die("malformed frame on the wire");
@@ -177,6 +178,15 @@ int env_shutdown(int fd, int how) {
     struct end *end = enter(SHUT, fd, env->state, 0);
     note(how);
     end->shut[how == SHUT_WR]++;
+    return 0;
+}
+
+int env_setsockopt(int fd, int level, int option, const void *value, socklen_t size) {
+    (void)value;
+    (void)size;
+    enter(UNBOUND, fd, env->state, 0);
+    note(level);
+    note(option);
     return 0;
 }
 
@@ -298,8 +308,8 @@ static void fragmented(struct run *run) {
 static void malformed(struct run *run) {
     static const struct { unsigned frame; size_t outstanding; bool got_stop, got_fin; } cases[] = {
         {0x0000, 0, false, false}, {0x0001, WINDOW, false, false}, {0x7fff, WINDOW, false, false},
-        {0xfffd, WINDOW, false, false}, {ACK, 0, false, false}, {ACK, GRANT - 1, false, false},
-        {STOP, 0, false, false}, {STOP, GRANT, true, false}, {DATA, 0, false, true}, {DATA + 1, 0, false, true},
+        {0xfffc, WINDOW, false, false}, {ACK, 0, false, false}, {ACK, GRANT - 1, false, false},
+        {DRAIN, 0, false, true}, {STOP, GRANT, true, false}, {DATA, 0, false, true}, {DATA + 1, 0, false, true},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
         sl_Stream *s = fresh(run, 3);
@@ -431,7 +441,7 @@ static void credit_flow(struct run *run) {
     sl_Stream *s = fresh(run, 8);
     s->outstanding = WINDOW - 5;
     env->pending = 100;
-    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_END));
     EXPECT(s->outstanding == WINDOW && env->pending == 95);
     EXPECT(env->ends[0].sent_size == 7 && !memcmp(env->ends[0].sent, "\x80\x05", 2));
 
@@ -454,12 +464,12 @@ static void credit_flow(struct run *run) {
 static void close_ordering(struct run *run) {
     sl_Stream *s = fresh(run, 9);
     env->ends[1].eof = true;
-    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_END));
     EXPECT(s->sent_fin && sent(run, "\x80\x00", 2));
     EXPECT(!env->ends[0].shut[1] && !env->ends[1].shut[1]);
     data(3);
     emit(DATA);
-    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_END));
     EXPECT(env->delivered == 3 && env->ends[1].shut[1] == 1 && env->ends[0].shut[1] == 1);
     env->ends[0].eof = true;
     EXPECT(pump(run) == 0);
@@ -471,13 +481,13 @@ static void close_ordering(struct run *run) {
     EXPECT(s->got_fin && env->ends[1].shut[1] == 1 && !env->ends[0].shut[1]);
     EXPECT(env->ends[0].sent_size == 5 && !memcmp(env->ends[0].sent, "\x80\x03", 2));
     env->ends[1].eof = true;
-    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_END));
     EXPECT(env->ends[0].shut[1] == 1 && !memcmp(env->ends[0].sent + 5, "\x80\x00", 2));
 
     s = fresh(run, 9);
     emit(DATA);
     env->ends[1].eof = true;
-    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_END));
     EXPECT(s->sent_fin && s->got_fin && env->ends[1].shut[1] == 1 && env->ends[0].shut[1] == 1);
     env->ends[0].eof = true;
     EXPECT(pump(run) == 0);
@@ -494,7 +504,7 @@ static void rejection(struct run *run) {
     env->pending = 10;
     EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_READ));
     emit(STOP);
-    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_END));
     EXPECT(s->got_stop && s->sent_fin && env->ends[0].sent_size == 14);
     EXPECT(!memcmp(env->ends[0].sent + 12, "\x80\x00", 2));
     EXPECT(env->ends[1].shut[0] == STOP_SHUTDOWNS);
@@ -524,6 +534,33 @@ static void stalls(struct run *run) {
     EXPECT(env->delivered == 4 && s->consumed == 4);
 }
 
+static void drain(struct run *run) {
+    sl_Stream *s = fresh(run, 12);
+    s->outstanding = WINDOW;
+    EXPECT(pump(run) == (1 << SL_WIRE_READ | 1 << SL_LOCAL_END));
+    EXPECT(!env->ends[0].sent_size);
+    s->local_ended = true;
+    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(s->sent_drain && sent(run, "\xff\xfd", 2));
+    EXPECT(pump(run) == 1 << SL_WIRE_READ && env->ends[0].sent_size == 2);
+
+    s = fresh(run, 12);
+    s->local_gone = true;
+    env->ends[1].eof = true;
+    EXPECT(pump(run) == 1 << SL_WIRE_READ);
+    EXPECT(s->local_shutdown && s->sent_fin && sent(run, "\xff\xfe\x80\x00", 4));
+
+    s = fresh(run, 12);
+    emit(STOP);
+    EXPECT(receive(run) == 2 && s->got_stop && env->ends[1].shut[0] == STOP_SHUTDOWNS);
+
+    s = fresh(run, 12);
+    emit(DRAIN);
+    EXPECT(receive(run) == 2 && s->got_drain);
+    emit(DRAIN);
+    EXPECT(receive(run) == 0);
+}
+
 static const struct { const char *name; void (*body)(struct run *run); } fixtures[] = {
     {"fragmented input", fragmented},
     {"malformed input", malformed},
@@ -535,10 +572,11 @@ static const struct { const char *name; void (*body)(struct run *run); } fixture
     {"close ordering", close_ordering},
     {"rejection", rejection},
     {"stalls", stalls},
+    {"drain", drain},
 };
 
 enum fault {
-    CLEAN, BAD_HEADER, OVERSIZED, UNEARNED_ACK, OVER_WINDOW, DATA_AFTER_FIN, STOP_TWICE,
+    CLEAN, BAD_HEADER, OVERSIZED, UNEARNED_ACK, OVER_WINDOW, DATA_AFTER_FIN, STOP_TWICE, DRAIN_TWICE, DRAIN_AFTER_FIN,
     WIRE_EOF, EOF_IN_HEADER, EOF_IN_PAYLOAD, READ_ERROR, WRITE_ERROR, FAULTS
 };
 
@@ -554,11 +592,13 @@ struct plan {
     enum fault fault;
     unsigned fault_at, fault_end;
     int fault_error;
+    unsigned local_end, peer_drain;
+    bool local_gone;
 };
 
 struct tally {
     size_t traces, events, calls, stalls, clean, aborted, capped;
-    size_t local_first, peer_first, together, stopped, rejected;
+    size_t local_first, peer_first, together, stopped, rejected, drains_sent, drains_got, gone;
 };
 
 static void inject(struct plan *plan) {
@@ -584,6 +624,14 @@ static void inject(struct plan *plan) {
     case STOP_TWICE:
         emit(STOP);
         emit(STOP);
+        break;
+    case DRAIN_TWICE:
+        emit(DRAIN);
+        emit(DRAIN);
+        break;
+    case DRAIN_AFTER_FIN:
+        emit(DATA);
+        emit(DRAIN);
         break;
     case EOF_IN_HEADER:
         push(DATA >> 8);
@@ -638,6 +686,9 @@ static void churn(struct plan *plan, unsigned event) {
         } else if (plan->peer_stop && event >= plan->peer_stop && !peer->sent_stop && peer->unacked) {
             emit(STOP);
             peer->sent_stop = true;
+        } else if (plan->peer_drain && event >= plan->peer_drain && !peer->sent_drain && !peer->sent_fin) {
+            emit(DRAIN);
+            peer->sent_drain = true;
         } else if (peer->sent_fin) {
             break;
         } else if (peer->stopped || (!plan->inbound && event >= plan->peer_fin)) {
@@ -672,6 +723,10 @@ static bool trace(struct plan plan, const char *name, struct tally *tally) {
             sl_Stream *state = &runs[i].state;
             env = &runs[i].env;
             churn(&plans[i], event);
+            if (plan.local_end && event >= plan.local_end) {
+                state->local_ended = true;
+                state->local_gone = plan.local_gone;
+            }
             mask = 1;
             if (!open[i]) {
                 long count = runs[i].engine->receive(state);
@@ -708,6 +763,9 @@ static bool trace(struct plan plan, const char *name, struct tally *tally) {
     tally->together += sent_fin && sent_fin == got_fin;
     tally->stopped += s->got_stop;
     tally->rejected += runs[0].env.peer.stopped;
+    tally->drains_sent += s->sent_drain;
+    tally->drains_got += s->got_drain;
+    tally->gone += s->local_gone;
     return true;
 }
 
@@ -733,6 +791,12 @@ static const struct { const char *name; struct plan plan; } scenarios[] = {
     {"over window", {.inbound = 100000, .freeze = {1, WRITE, 1, 800}, .fault = OVER_WINDOW, .fault_at = 3}},
     {"data after fin", {.outbound = 100000, .inbound = 100000, .fault = DATA_AFTER_FIN, .fault_at = 5}},
     {"stop twice", {.outbound = 100000, .inbound = 100000, .fault = STOP_TWICE, .fault_at = 5}},
+    {"drain twice", {.outbound = 100000, .inbound = 100000, .fault = DRAIN_TWICE, .fault_at = 5}},
+    {"drain after fin", {.outbound = 100000, .inbound = 100000, .fault = DRAIN_AFTER_FIN, .fault_at = 5}},
+    {"client ended", {.outbound = 300000, .inbound = 50000, .local_end = 6}},
+    {"client ended while the wire stalls", {.outbound = 300000, .inbound = 50000, .freeze = {0, READ, 2, 200}, .local_end = 6}},
+    {"client gone", {.outbound = 100000, .inbound = 300000, .local_end = 6, .local_gone = true}},
+    {"peer drain", {.outbound = 50000, .inbound = 300000, .freeze = {1, WRITE, 4, 120}, .peer_drain = 6}},
     {"wire eof", {.outbound = 100000, .inbound = 100000, .fault = WIRE_EOF, .fault_at = 5}},
     {"eof in header", {.outbound = 100000, .inbound = 100000, .fault = EOF_IN_HEADER, .fault_at = 5}},
     {"eof in payload", {.outbound = 100000, .inbound = 100000, .fault = EOF_IN_PAYLOAD, .fault_at = 5}},
@@ -771,6 +835,9 @@ static struct plan arbitrary(uint32_t seed) {
     plan.fault_end = roll(&random, 2);
     plan.fault_error = errors[roll(&random, 4)];
     plan.random = random;
+    plan.local_end = roll(&random, 5) ? 0 : 1 + roll(&random, 60);
+    plan.local_gone = roll(&random, 2);
+    plan.peer_drain = roll(&random, 6) ? 0 : 1 + roll(&random, 40);
     return plan;
 }
 
@@ -815,11 +882,12 @@ int main(void) {
     printf("traces: %zu traces (%zu named, %d arbitrary), %zu events, %zu I/O calls, %u failures\n",
         tally.traces, 4 * named, ARBITRARY, tally.events, tally.calls, failures);
     printf("coverage: %zu stalls, %zu clean closes, %zu aborts, %zu unfinished, %zu peer stops, %zu local rejections, "
-        "%zu local-first closes, %zu peer-first closes, %zu simultaneous closes\n",
+        "%zu local-first closes, %zu peer-first closes, %zu simultaneous closes, %zu drains sent, %zu drains received, "
+        "%zu clients gone\n",
         tally.stalls, tally.clean, tally.aborted, tally.capped, tally.stopped, tally.rejected,
-        tally.local_first, tally.peer_first, tally.together);
+        tally.local_first, tally.peer_first, tally.together, tally.drains_sent, tally.drains_got, tally.gone);
     if (!failures && !(tally.stalls && tally.clean && tally.aborted && tally.stopped && tally.rejected &&
-            tally.local_first && tally.peer_first && tally.together)) {
+            tally.local_first && tally.peer_first && tally.together && tally.drains_sent && tally.drains_got && tally.gone)) {
         printf("FAIL a scenario class never ran\n");
         failures++;
     }

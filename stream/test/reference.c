@@ -10,6 +10,7 @@
 #define read env_read
 #define write env_write
 #define shutdown env_shutdown
+#define setsockopt env_setsockopt
 #define sl_receive receive
 #define sl_pump pump
 #include "../../guest/stream.h"
@@ -26,6 +27,10 @@ SAME(wire_shutdown);
 SAME(wire_eof);
 SAME(stop_pending);
 SAME(got_stop);
+SAME(local_ended);
+SAME(local_gone);
+SAME(sent_drain);
+SAME(got_drain);
 SAME(outstanding);
 SAME(consumed);
 SAME(offset);

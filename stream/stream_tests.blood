@@ -7,7 +7,8 @@ test "decodes every header to one frame or none" {
     assert decode(0x8001) == .Some(Frame.Data { length: 1 })
     assert decode(0xc000) == .Some(Frame.Data { length: 16384 })
     assert decode(0xc001) is .None
-    assert decode(0xfffd) is .None
+    assert decode(0xfffc) is .None
+    assert decode(0xfffd) == .Some(Frame.Drain)
     assert decode(0xfffe) == .Some(Frame.Stop)
     assert decode(0xffff) == .Some(Frame.Ack)
 }
