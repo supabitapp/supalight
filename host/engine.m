@@ -37,7 +37,10 @@ static int ended;
 }
 
 - (void)localEnded {
+    struct sockaddr_storage peer;
+    socklen_t size = sizeof(peer);
     _stream.local_ended = true;
+    _stream.local_gone = getpeername(_stream.local, (struct sockaddr *)&peer, &size) != 0;
     [self update];
 }
 

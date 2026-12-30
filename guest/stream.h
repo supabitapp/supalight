@@ -17,7 +17,7 @@ struct sl_stream {
     int wire, local;
     bool sent_fin, got_fin, local_shutdown, wire_shutdown, wire_eof;
     bool stop_pending, got_stop;
-    bool local_ended, sent_drain, got_drain;
+    bool local_ended, local_gone, sent_drain, got_drain;
     size_t outstanding, consumed;
     size_t offset, length;
     size_t head, buffered;
@@ -67,7 +67,7 @@ static ssize_t sl_receive(struct sl_stream *s) {
         if (s->outstanding < SL_GRANT) return 0;
         s->outstanding -= SL_GRANT;
     } else if (frame == SL_STOP) {
-        if (s->got_stop || !s->outstanding) return 0;
+        if (s->got_stop) return 0;
         s->got_stop = true;
 #ifndef __APPLE__
         shutdown(s->local, SHUT_RD);
@@ -123,6 +123,10 @@ static ssize_t sl_move(struct sl_stream *s, unsigned event) {
 }
 
 static unsigned sl_interests(struct sl_stream *s) {
+    if (s->local_gone && !s->local_shutdown) {
+        s->local_shutdown = true;
+        s->stop_pending = true;
+    }
     unsigned mask = s->buffered && !s->local_shutdown ? 1 << SL_LOCAL_WRITE : 0;
     if (s->wire_eof && !(s->got_fin && s->sent_fin)) return mask;
     if (s->got_fin && !s->buffered && !s->local_shutdown) {
@@ -150,7 +154,8 @@ static unsigned sl_interests(struct sl_stream *s) {
     if (!s->wire_eof) mask |= 1 << SL_WIRE_READ;
     if (s->length) mask |= 1 << SL_WIRE_WRITE;
     else if (!s->sent_fin && s->outstanding < SL_WINDOW) mask |= 1 << SL_LOCAL_READ;
-    if (!s->sent_fin && !s->got_stop && !s->local_ended && s->outstanding == SL_WINDOW) mask |= 1 << SL_LOCAL_END;
+    bool stalled = !s->got_stop && !s->local_ended && s->outstanding == SL_WINDOW;
+    if (mask && !s->local_gone && (s->sent_fin || stalled)) mask |= 1 << SL_LOCAL_END;
     return mask;
 }
 
