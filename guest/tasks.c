@@ -205,7 +205,7 @@ static void run(int fd) {
         if (waitpid(child, &status, 0) == child)
             result = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     }
-    chdir("/");
+    if (chdir("/")) perror("leave task cgroup directory");
     for (unsigned i = 0; rmdir(group); ++i) {
         if (errno != EBUSY || i == 100) return finish(fd, 125, "Task cgroup still busy\n");
         usleep(1000);
