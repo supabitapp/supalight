@@ -65,22 +65,29 @@ class Engine(http.client.HTTPConnection):
         finally:
             self.remove(container)
 
-    def cycle(self, case, network):
-        t0 = time.perf_counter_ns()
+    def stamps(self, case, network):
+        marks = [time.perf_counter_ns()]
         container = self.create(*CASES[case], network)
         try:
-            t1 = time.perf_counter_ns()
+            marks.append(time.perf_counter_ns())
             self.api("POST", container + "/start")
-            t2 = time.perf_counter_ns()
+            marks.append(time.perf_counter_ns())
             status = self.api("POST", container + "/wait?condition=not-running")
-            t3 = time.perf_counter_ns()
+            marks.append(time.perf_counter_ns())
             expected = 37 if case == "arm64-write-read" else 0
             if status.get("StatusCode") != expected or status.get("Error"):
                 raise RuntimeError(f"{self.label} {case}: {status}")
         finally:
             self.remove(container)
-        t4 = time.perf_counter_ns()
-        return [round(ns / 1e6, 3) for ns in (t1-t0, t2-t1, t3-t2, t4-t3, t4-t0)]
+        marks.append(time.perf_counter_ns())
+        return container, marks
+
+    def cycle(self, case, network):
+        return spans(self.stamps(case, network)[1])
+
+
+def spans(marks):
+    return [round(ns / 1e6, 3) for ns in (*(b - a for a, b in zip(marks, marks[1:])), marks[-1] - marks[0])]
 
 
 def order(engines, trial):
