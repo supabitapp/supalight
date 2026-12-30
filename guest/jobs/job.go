@@ -239,13 +239,14 @@ func (j *job) start() error {
 
 func (j *job) failedStart(err error) {
 	j.detach()
-	j.next.code, j.next.err = 125, err
+	failed := j.next
+	failed.code, failed.err = 125, err
 	if j.autoRemove {
 		j.discard()
-		return
+	} else {
+		j.next = pending()
 	}
-	close(j.next.done)
-	j.next = pending()
+	close(failed.done)
 }
 
 func (j *job) launch(netns *os.File, hosts []string) error {
@@ -436,7 +437,9 @@ func (j *job) removeLocked() error {
 	} else if j.next.err != nil {
 		j.removed.code, j.removed.err = j.next.code, j.next.err
 	}
-	close(j.next.done)
+	if j.next.err == nil {
+		close(j.next.done)
+	}
 	close(j.removed.done)
 	return nil
 }
