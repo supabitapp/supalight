@@ -71,3 +71,5 @@ stream-linux: .build/stream/linux/check
 
 stream-guest: .build/stream/linux/check all
 	./stream/test/guest
+
+test: stream

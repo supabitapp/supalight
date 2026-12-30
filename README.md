@@ -302,4 +302,6 @@ Alpine updates do not update this kernel. For a security fix, change the Linux v
 
 `make test` runs Blood tests, checks ownership and types, and runs the linter. `make guest` runs the Go tests of the [image service](guest/images) while it builds. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, task isolation, both OCI runtimes, a local image build, disk persistence, sleep and concurrent wake. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
 
+`make test` also runs `make stream`. It builds the Blood stream transport in [stream](stream) as a static library, runs its frame fixtures, and replays generated event traces through it and through the C state machine in [guest/stream.h](guest/stream.h). Results, I/O calls and state bytes must match. `make stream-linux` builds the same package for `aarch64-linux-musl`, then links and runs the harness in an Alpine build stage. Its first run downloads a pinned LLVM archiver. `make stream-guest` runs that Linux harness inside a temporary VM.
+
 See the [benchmark instructions and measurements](bench/README.md) for the timed workloads.
