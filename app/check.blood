@@ -1,0 +1,83 @@
+namespace supalight.app.check
+
+@derive(std.Show) pub struct Unmet { step: str, problem: str }
+
+priv fn turn(mut s: supalight.app.State, mut child: Option<std.sys.IoChild>) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+    let ready: Vec<i32> = []
+    for c in s.calls { ready.push(c.fd) }
+    for fd in ready { supalight.app.update(mut s, .Ready { fd }, mut child) }
+    if s.waiting { supalight.app.update(mut s, .Tick, mut child) }
+}
+
+priv fn until(mut s: supalight.app.State, mut child: Option<std.sys.IoChild>, step: str, met: |supalight.app.State| -> bool) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.desktop.Host } fails { Unmet } {
+    let started = std.sys.Clock.now()
+    let asked = started
+    while !met(s) {
+        let now = std.sys.Clock.now()
+        if now - started > 40000000000 { fail Unmet { step: step.clone(), problem: s.problem.clone() } }
+        if now - asked > 200000000 && s.polls() {
+            asked = now
+            supalight.app.update(mut s, .Tick, mut child)
+        }
+        turn(mut s, mut child)
+        std.time.sleep(std.time.millis(1))
+    }
+    std.sys.Stdio.eprintln("$step: ${(std.sys.Clock.now() - started) / 1000000} ms")
+}
+
+priv fn named(s: supalight.app.State, name: str) -> Option<supalight.app.Container> {
+    for c in s.containers { if c.name() == name { return .Some(c.clone()) } }
+    .None
+}
+
+priv fn is_running(s: supalight.app.State, name: str) -> bool { match named(s, name) { .Some(c) => c.running(), .None => false } }
+
+pub fn main() -> u8 fails { std.NotFound, Unmet } {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Live } {
+        let s = supalight.app.State { home: std.sys.Env.var_non_empty("SUPALIGHT_HOME") ?? std.os.env("SUPALIGHT_HOME")? }
+        let child: Option<std.sys.IoChild> = .None
+        defer supalight.app.abandon(move child)
+        supalight.app.begin(mut s, mut child)
+        until(mut s, mut child, "engine started and containers listed") { s => s.loaded }?
+        let .Some(web) = named(s, "shop-web-1") else { fail Unmet { step: "find shop-web-1", problem: "missing" } }
+        until(mut s, mut child, "compose project running") { s => is_running(s, "shop-web-1") && is_running(s, "shop-db-1") }?
+        supalight.app.update(mut s, .Open { id: web.id.clone() }, mut child)
+        until(mut s, mut child, "logs shown") { s => s.logs.len() > 2 && s.logs[s.logs.len() - 1].contains("GET / 200") }?
+        let seen = s.logs_rev
+        until(mut s, mut child, "logs followed") { s => s.logs_rev > seen }?
+        supalight.app.update(mut s, .Back, mut child)
+        supalight.app.update(mut s, .Do { act: .Stop, ids: [web.id.clone()] }, mut child)
+        until(mut s, mut child, "container stopped") { s => !is_running(s, "shop-web-1") && s.busy.is_empty() }?
+        supalight.app.update(mut s, .Do { act: .Start, ids: [web.id.clone()] }, mut child)
+        until(mut s, mut child, "container started") { s => is_running(s, "shop-web-1") }?
+        supalight.app.update(mut s, .Show { section: .Images }, mut child)
+        until(mut s, mut child, "images listed") { s => s.images.len() >= 3 }?
+        let used = ""
+        for i in s.images { if i.name() == "alpine:3.23" { used = i.id.clone() } }
+        supalight.app.update(mut s, .Ask { target: supalight.app.Target { kind: .Image, ids: [used.clone()], name: "alpine:3.23" } }, mut child)
+        supalight.app.update(mut s, .Delete, mut child)
+        until(mut s, mut child, "deleting an image in use is refused") { s => s.problem.contains("container") }?
+        supalight.app.update(mut s, .Dismiss, mut child)
+        supalight.app.update(mut s, .Show { section: .Volumes }, mut child)
+        until(mut s, mut child, "volumes listed") { s => s.uses_volume("shop_orders") && !s.uses_volume("scratch") && s.volumes.len() == 2 }?
+        supalight.app.update(mut s, .Ask { target: supalight.app.Target { kind: .Volume, ids: ["scratch"], name: "scratch" } }, mut child)
+        supalight.app.update(mut s, .Delete, mut child)
+        until(mut s, mut child, "volume deleted") { s => s.volumes.len() == 1 }?
+        supalight.app.update(mut s, .Show { section: .Containers }, mut child)
+        let .Some(job) = named(s, "one-off") else { fail Unmet { step: "find one-off", problem: "missing" } }
+        supalight.app.update(mut s, .Ask { target: supalight.app.Target { kind: .Container, ids: [job.id.clone()], name: "one-off" } }, mut child)
+        supalight.app.update(mut s, .Delete, mut child)
+        until(mut s, mut child, "container deleted") { s => named(s, "one-off").is_none() }?
+        assert s.problem == ""
+        supalight.app.update(mut s, .Power, mut child)
+        until(mut s, mut child, "engine stopped") { s => s.engine is .Stopped && s.containers.is_empty() }?
+        supalight.app.update(mut s, .Power, mut child)
+        until(mut s, mut child, "engine started again") { s => s.loaded }?
+        supalight.app.update(mut s, .Power, mut child)
+        until(mut s, mut child, "engine stopped again") { s => s.engine is .Stopped }?
+        s.home = "/dev/null/nowhere"
+        supalight.app.begin(mut s, mut child)
+        until(mut s, mut child, "a refused start says why") { s => s.engine is .Failed { reason } && reason != "" }?
+        0
+    }
+}

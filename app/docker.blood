@@ -1,0 +1,197 @@
+namespace supalight.app
+
+@derive(std.Json, Eq)
+pub struct Port {
+    @std.Json(rename: "PrivatePort") private: u64 = 0
+    @std.Json(rename: "PublicPort") public: u64 = 0
+    @std.Json(rename: "Type") kind: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Mount {
+    @std.Json(rename: "Type") kind: str = ""
+    @std.Json(rename: "Name") name: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Labels {
+    @std.Json(rename: "com.docker.compose.project") project: str = ""
+    @std.Json(rename: "com.docker.compose.service") service: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Container {
+    @std.Json(rename: "Id") id: str
+    @std.Json(rename: "Names") names: Option<Vec<str>> = .None
+    @std.Json(rename: "Image") image: str = ""
+    @std.Json(rename: "ImageID") image_id: str = ""
+    @std.Json(rename: "State") state: str = ""
+    @std.Json(rename: "Status") status: str = ""
+    @std.Json(rename: "Ports") ports: Option<Vec<Port>> = .None
+    @std.Json(rename: "Mounts") mounts: Option<Vec<Mount>> = .None
+    @std.Json(rename: "Labels") labels: Option<Labels> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct Image {
+    @std.Json(rename: "Id") id: str
+    @std.Json(rename: "RepoTags") tags: Option<Vec<str>> = .None
+    @std.Json(rename: "Created") created: i64 = 0
+    @std.Json(rename: "Size") size: i64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct Volume {
+    @std.Json(rename: "Name") name: str
+    @std.Json(rename: "Driver") driver: str = ""
+}
+
+@derive(std.Json)
+priv struct Volumes { @std.Json(rename: "Volumes") volumes: Option<Vec<Volume>> = .None }
+
+@derive(std.Json)
+priv struct Problem { message: str = "" }
+
+pub struct Reply { status: u64, framed: bool, body: Vec<u8> }
+
+pub fn Container.name(c: Container) -> str {
+    let .Some(names) = c.names else { return short(c.id) }
+    if names.is_empty() { return short(c.id) }
+    let first = names[0]
+    if first.starts_with("/") { first[1..first.len()].clone() } else { first.clone() }
+}
+
+pub fn Container.project(c: Container) -> str {
+    match c.labels { .Some(l) => l.project.clone(), .None => "" }
+}
+
+pub fn Container.title(c: Container) -> str {
+    match c.labels {
+        .Some(l) if l.project != "" && l.service != "" => l.service.clone()
+        _ => c.name()
+    }
+}
+
+pub fn Container.running(c: Container) -> bool { c.state == "running" || c.state == "restarting" || c.state == "paused" }
+
+pub fn Container.published(c: Container) -> Vec<u64> {
+    let ports: Vec<u64> = []
+    if c.ports is .Some(all) {
+        for p in all {
+            if p.public != 0 && p.kind == "tcp" && !ports.contains(p.public) { ports.push(p.public) }
+        }
+    }
+    ports.sort()
+    ports
+}
+
+pub fn Container.uses(c: Container, volume: str) -> bool {
+    let .Some(mounts) = c.mounts else { return false }
+    for m in mounts { if m.kind == "volume" && m.name == volume { return true } }
+    false
+}
+
+pub fn Image.name(i: Image) -> str {
+    if i.tags is .Some(tags) && !tags.is_empty() && tags[0] != "<none>:<none>" { return tags[0].clone() }
+    short(i.id)
+}
+
+pub fn short(id: str) -> str {
+    let hex: view str = if id.starts_with("sha256:") { id[7..id.len()] } else { id }
+    if hex.len() > 12 { hex[0..12].clone() } else { hex.to_owned() }
+}
+
+pub fn bytes(size: i64) -> str {
+    let units: [str; 5] = ["B", "kB", "MB", "GB", "TB"]
+    let value = std.num.max(size, 0).to_f64()
+    let unit: u64 = 0
+    while value >= 1000.0 && unit < 4 { value = value / 1000.0; unit += 1 }
+    let tenths = (value * 10.0 + 0.5).to_u64()
+    if unit == 0 || tenths >= 100 { return "${(value + 0.5).to_u64()} ${units[unit]}" }
+    "${tenths / 10}.${tenths % 10} ${units[unit]}"
+}
+
+pub fn age(created: i64, now: i64) -> str {
+    let seconds = std.num.max(now - created, 0).to_u64()
+    let steps: [(u64, str); 5] = [(31536000, "year"), (2592000, "month"), (86400, "day"), (3600, "hour"), (60, "minute")]
+    for (length, name) in steps {
+        let n = seconds / length
+        if n > 0 { return if n == 1 { "1 $name ago" } else { "$n ${name}s ago" } }
+    }
+    "Just now"
+}
+
+pub fn request(method: str, path: str) -> str { "$method $path HTTP/1.0\r\nHost: localhost\r\n\r\n" }
+
+pub fn parse(raw: [u8]) -> Option<Reply> {
+    let .Some(end) = header_end(raw) else { return .None }
+    let head = std.text.from_utf8_lossy(raw[0..end])
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() < 2 { return .None }
+    let code: Option<u64> = try std.num.parse_u64(first[1])
+    let .Some(status) = code else { return .None }
+    let framed = std.text.ascii_lower_str(head).contains("application/vnd.docker.multiplexed-stream")
+    .Some(Reply { status, framed, body: raw[end + 4..raw.len()].to_vec() })
+}
+
+priv fn header_end(raw: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 4 <= raw.len() {
+        if raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn problem(reply: Reply) -> str {
+    let text = std.text.from_utf8_lossy(reply.body)
+    let .Ok(p) = try std.json.decode<Problem>(text) else { return "Docker answered with status ${reply.status}" }
+    if p.message == "" { "Docker answered with status ${reply.status}" } else { p.message.clone() }
+}
+
+pub fn volumes(body: [u8]) -> Vec<Volume> fails { std.json.Bad } {
+    let list = std.json.decode_bytes<Volumes>(body)?
+    let found = move list.volumes
+    found ?? []
+}
+
+pub fn log_lines(body: [u8], framed: bool) -> Vec<str> {
+    let text = std.bytes.Bytes.new()
+    if framed {
+        let at: u64 = 0
+        while at + 8 <= body.len() {
+            let size = (body[at + 4].to_u64() << 24) | (body[at + 5].to_u64() << 16) | (body[at + 6].to_u64() << 8) | body[at + 7].to_u64()
+            let end = std.num.min(at + 8 + size, body.len())
+            text.push_bytes(body[at + 8..end])
+            at = end
+        }
+    } else {
+        text.push_bytes(body)
+    }
+    let lines: Vec<str> = []
+    for line in std.text.from_utf8_lossy(plain(text.view_of())).split("\n") {
+        lines.push(if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() })
+    }
+    if !lines.is_empty() && lines[lines.len() - 1] == "" { let _ = lines.pop() ?? "" }
+    lines
+}
+
+priv fn plain(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == 27 {
+            i += 1
+            if i < text.len() && text[i] == 91 {
+                i += 1
+                while i < text.len() && !(text[i] >= 64 && text[i] <= 126) { i += 1 }
+            }
+            i += 1
+            continue
+        }
+        if text[i] == 9 { out.push_bytes("    ") } else if text[i] >= 32 || text[i] == 10 || text[i] == 13 { out.push(text[i]) }
+        i += 1
+    }
+    out
+}

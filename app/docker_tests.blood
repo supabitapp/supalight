@@ -1,0 +1,46 @@
+namespace supalight.app
+
+priv const LISTING: str = r#"[{"Id":"aabbccddeeff00112233","Names":["/shop-web-1"],"Image":"nginx:alpine","ImageID":"sha256:1","Command":"x","Created":1,"State":"running","Status":"Up 3 minutes","Ports":[{"IP":"0.0.0.0","PrivatePort":80,"PublicPort":8080,"Type":"tcp"},{"IP":"::","PrivatePort":80,"PublicPort":8080,"Type":"tcp"},{"PrivatePort":443,"Type":"tcp"}],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web","other":"y"},"Mounts":[{"Type":"volume","Name":"data","Source":""}]},{"Id":"ffeeddccbbaa99887766","Names":null,"Image":"alpine","State":"exited","Status":"Exited (0) 2 hours ago","Ports":[],"Labels":{},"Mounts":[]}]"#
+
+test "a container listing keeps names, projects, ports and volumes" {
+    let list = std.json.decode<Vec<Container>>(LISTING)?
+    assert list.len() == 2
+    assert list[0].name() == "shop-web-1" && list[0].title() == "web" && list[0].project() == "shop"
+    assert list[0].running() && list[0].published() == [8080] && list[0].uses("data") && !list[0].uses("other")
+    assert list[1].name() == "ffeeddccbbaa" && list[1].title() == "ffeeddccbbaa" && list[1].project() == "" && !list[1].running()
+}
+
+test "images without a tag show a short id" {
+    let list = std.json.decode<Vec<Image>>(r#"[{"Id":"sha256:0123456789abcdef","RepoTags":["alpine:3.23"],"Created":5,"Size":4300000},{"Id":"sha256:0123456789abcdef","RepoTags":[]},{"Id":"sha256:0123456789abcdef","RepoTags":null}]"#)?
+    assert list[0].name() == "alpine:3.23" && list[1].name() == "0123456789ab" && list[2].name() == "0123456789ab"
+}
+
+test "an engine without volumes lists none" {
+    assert volumes(std.bytes.of_str(r#"{"Volumes":null,"Warnings":null}"#))?.is_empty()
+    assert volumes(std.bytes.of_str(r#"{"Volumes":[{"Name":"data","Driver":"local"}]}"#))?[0].name == "data"
+}
+
+test "sizes and ages read as people write them" {
+    assert bytes(0) == "0 B" && bytes(999) == "999 B" && bytes(4300000) == "4.3 MB" && bytes(82500000) == "83 MB" && bytes(1234567890) == "1.2 GB"
+    assert age(100, 130) == "Just now" && age(0, 60) == "1 minute ago" && age(0, 7300) == "2 hours ago" && age(50, 10) == "Just now"
+}
+
+test "a reply splits into status and body" {
+    let .Some(ok) = parse(std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n[]")) else { fail std.Malformed { at: 0 } }
+    assert ok.status == 200 && !ok.framed && ok.body == std.bytes.of_str("[]")
+    let .Some(bad) = parse(std.bytes.of_str("HTTP/1.0 409 Conflict\r\n\r\n{\"message\":\"in use\"}")) else { fail std.Malformed { at: 0 } }
+    assert bad.status == 409 && problem(bad) == "in use"
+    assert parse(std.bytes.of_str("HTTP/1.0 200 OK\r\n")).is_none()
+}
+
+test "log frames become plain lines" {
+    let framed: Vec<u8> = [1, 0, 0, 0, 0, 0, 0, 6]
+    framed.push_bytes("hello\n")
+    framed.push_bytes([2, 0, 0, 0, 0, 0, 0, 11])
+    framed.push_bytes("\u{1b}[31mred\u{1b}[0m\r\n"[0..11])
+    let lines = log_lines(framed, true)
+    assert lines.len() == 2 && lines[0] == "hello" && lines[1].starts_with("red")
+    assert log_lines(std.bytes.of_str("a\n\nb"), false) == ["a", "", "b"]
+    assert log_lines([], false).is_empty()
+    assert log_lines([1, 0, 0, 0, 0, 0, 0, 200, 104, 105], true) == ["hi"]
+}

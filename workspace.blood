@@ -1,4 +1,4 @@
 Workspace {
-    members: [".", "host", "stream"]
+    members: [".", "host", "stream", "app"]
     toolchain: "0.0.28"
 }

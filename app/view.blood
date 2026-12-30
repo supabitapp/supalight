@@ -1,0 +1,365 @@
+namespace supalight.app
+
+priv const PAD: f32 = 20.0
+priv const SIDEBAR: f32 = 188.0
+priv const ACTION: f32 = 28.0
+
+priv struct Look { t: ui.Theme, theme: ui.tokens.Theme, ok: ui.Color, off: ui.Color, danger: ui.Color }
+
+priv fn look(s: State) -> Look {
+    let theme = s.theme()
+    Look {
+        t: if s.dark { ui.Theme.dark() } else { ui.Theme.light() }
+        theme
+        ok: ui.Color.from_rgb(theme.ink(.Ok).rgb, 1.0)
+        off: ui.Color.from_rgb(theme.ink(.Faint).rgb, 0.55)
+        danger: ui.Color.from_rgb(theme.ink(.Danger).rgb, 1.0)
+    }
+}
+
+priv fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color, w: ui.Sizing) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+    v.text_box(key, text, w, .Hug, st)
+}
+
+priv fn clipped(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let low: u64 = 0
+    let high = text.len()
+    while low + 1 < high {
+        let mid = text.floor_char_boundary((low + high) / 2)
+        if mid <= low { break }
+        if v.measure_text("${text[0..mid]}…", font) <= room { low = mid } else { high = mid }
+    }
+    "${text[0..low]}…"
+}
+
+priv fn act(l: Look, mut v: ui.View<Msg>, key: str, label: str, symbol: str, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.t.text.with_alpha(0.08)), pressed_bg: .Some(l.t.text.with_alpha(0.14)) })
+    v.row(key, ui.Box { style: st, align: .Center, justify: .Center, ..ui.Box.fixed(ACTION, ACTION) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        let ink = v.style(ui.Style { color: .Some(l.t.muted), hover_color: .Some(l.t.text), inherit_hover: true })
+        v.system_symbol_styled("icon", symbol, 16.0, 12.0, 1, ui.IconTint.StyleInk, ink)
+    }
+}
+
+priv fn dot(mut v: ui.View<Msg>, color: ui.Color) {
+    let st = v.style(ui.Style { corners: .Circle, bg: .Some(color) })
+    v.rect("dot", ui.Box { style: st, ..ui.Box.fixed(8.0, 8.0) })
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let l = look(s)
+    let root = v.style(ui.Style { bg: .Some(l.t.bg) })
+    v.stack("window", ui.Box { style: root, ..ui.Box.fill() }) { mut v =>
+        v.row("root", ui.Box.fill()) { mut v =>
+            sidebar(s, l, mut v)
+            ui.kit.divider_v(mut v, "edge", l.theme)
+            v.col("content", ui.Box.fill()) { mut v => content(s, l, mut v) }
+        }
+        confirm(s, l, mut v)
+    }
+    if s.open.is_some() && s.asking.is_none() { v.key(ui.KeyIn.Escape, ui.Mods {}, .Back) }
+    v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, .Show { section: .Containers })
+    v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, .Show { section: .Images })
+    v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { cmd: true }, .Show { section: .Volumes })
+}
+
+priv fn sidebar(s: State, l: Look, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(l.t.surface), pad: ui.Insets.xy(10.0, 12.0) })
+    v.col("sidebar", ui.Box { style: st, w: .Fixed { pt: SIDEBAR }, h: .Fill, gap: 2.0 }) { mut v =>
+        nav(s, l, mut v, .Containers, "Containers", "shippingbox")
+        nav(s, l, mut v, .Images, "Images", "square.stack.3d.up")
+        nav(s, l, mut v, .Volumes, "Volumes", "externaldrive")
+        v.spacer("push", .Fill, .Fill)
+        engine(s, l, mut v)
+    }
+}
+
+priv fn nav(s: State, l: Look, mut v: ui.View<Msg>, section: Section, label: str, symbol: str) {
+    let on = s.section == section
+    let ink = if on { l.t.text } else { l.t.muted }
+    let st = v.style(ui.Style {
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 0.0)
+        bg: .Some(if on { l.t.border } else { ui.Color.clear() })
+        hover_bg: .Some(if on { l.t.border } else { ui.Color.over_srgb(l.t.surface, l.t.text, 0.05) })
+    })
+    v.row(label, ui.Box { style: st, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
+        v.on_click(.Show { section })
+        v.system_symbol("icon", symbol, 18.0, 13.0, 1, ui.IconTint.Color { color: ink })
+        words(mut v, "label", label, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, ink, .Fill)
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    }
+}
+
+priv fn engine(s: State, l: Look, mut v: ui.View<Msg>) {
+    let (label, color) = match s.engine {
+        .Running => ("Running", l.ok)
+        .Starting => ("Starting…", l.t.subtle)
+        .Stopping => ("Stopping…", l.t.subtle)
+        .Stopped => ("Stopped", l.t.subtle)
+        .Failed { reason: _ } => ("Not running", l.danger)
+    }
+    v.row("engine", ui.Box { h: .Fixed { pt: 32.0 }, gap: 8.0, align: .Center, pad: ui.Insets { left: 9.0 } }) { mut v =>
+        dot(mut v, color)
+        words(mut v, "state", label, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
+        if !s.waiting {
+            let on = s.engine is .Running
+            act(l, mut v, "power", if on { "Stop the engine" } else { "Start the engine" }, "power", .Power)
+        }
+    }
+}
+
+priv fn content(s: State, l: Look, mut v: ui.View<Msg>) {
+    if s.problem != "" { banner(s.problem, l, mut v) }
+    match s.engine {
+        .Failed { reason } => { empty(l, mut v, "The engine is not running", reason, "Start engine"); return }
+        .Stopped => { empty(l, mut v, "The engine is stopped", "Containers, images and volumes stay on this Mac.", "Start engine"); return }
+        .Starting | .Running if !s.loaded => { empty(l, mut v, "Starting the engine…", "", ""); return }
+        .Stopping => { empty(l, mut v, "Stopping the engine…", "", ""); return }
+        _ => {}
+    }
+    if s.opened() is .Some(c) { detail(s, c, l, mut v); return }
+    match s.section {
+        .Containers => containers(s, l, mut v)
+        .Images => images(s, l, mut v)
+        .Volumes => volume_list(s, l, mut v)
+    }
+}
+
+priv fn banner(text: str, l: Look, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.t.bg, l.danger, 0.14)), pad: ui.Insets { left: PAD, top: 6.0, right: 12.0, bottom: 6.0 } })
+    v.row("banner", ui.Box { style: st, gap: 12.0, align: .Center }) { mut v =>
+        words(mut v, "text", text, 12.0, ui.FACE_REGULAR, l.t.text, .Fill)
+        v.describe_live_polite()
+        act(l, mut v, "close", "Dismiss", "xmark", .Dismiss)
+    }
+}
+
+priv fn empty(l: Look, mut v: ui.View<Msg>, title: str, detail: str, action: str) {
+    v.col("empty", ui.Box { justify: .Center, align: .Center, gap: 6.0, pad: ui.Insets.all(32.0), ..ui.Box.fill() }) { mut v =>
+        let title_st = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), color: .Some(l.t.text) })
+        v.text_box("title", title, .Fill, .Hug, title_st)
+        if detail != "" {
+            let detail_st = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(l.t.muted) })
+            v.text_box("detail", detail, .Fill, .Hug, detail_st)
+        }
+        if action != "" {
+            v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
+            let st = v.style(ui.Style {
+                font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+                radius: 7.0
+                pad: ui.Insets.xy(14.0, 7.0)
+                color: .Some(l.t.bg)
+                bg: .Some(l.t.text)
+                hover_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.12))
+                pressed_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.22))
+            })
+            v.button_styled("action", action, st, .Power)
+        }
+    }
+}
+
+priv fn heading(l: Look, mut v: ui.View<Msg>, title: str, note: str) {
+    v.row("heading", ui.Box { h: .Fixed { pt: 52.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        words(mut v, "title", title, 16.0, ui.FACE_SEMIBOLD, l.t.text, .Hug)
+        v.describe_heading()
+        words(mut v, "note", note, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
+    }
+}
+
+priv fn line(l: Look, mut v: ui.View<Msg>, clickable: bool) -> ui.StyleId {
+    let hover = ui.Color.over_srgb(l.t.bg, l.t.text, 0.05)
+    v.style(ui.Style { radius: 8.0, pad: ui.Insets { left: 12.0, right: 8.0 }, bg: .Some(ui.Color.clear()), hover_bg: if clickable { .Some(hover) } else { .None } })
+}
+
+priv fn pair(l: Look, mut v: ui.View<Msg>, title: str, note: str, taken: f32) {
+    let room = std.num.max(v.width() - SIDEBAR - taken, 80.0)
+    let first = clipped(mut v, title, ui.Font.sized(13.0, ui.FACE_MEDIUM), room)
+    let second = clipped(mut v, note, ui.Font.sized(12.0, ui.FACE_REGULAR), room)
+    v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+        words(mut v, "title", first, 13.0, ui.FACE_MEDIUM, l.t.text, .Fill)
+        if first != title { v.describe_label(title) }
+        words(mut v, "note", second, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
+    }
+}
+
+priv fn trash(l: Look, mut v: ui.View<Msg>, kind: Kind, move ids: Vec<str>, name: str) {
+    act(l, mut v, "delete", "Delete $name", "trash", .Ask { target: Target { kind, ids: move ids, name: name.clone() } })
+}
+
+priv fn switch(s: State, l: Look, mut v: ui.View<Msg>, on: bool, move ids: Vec<str>, name: str) {
+    let waiting = false
+    for id in ids { if s.busy.contains(id) { waiting = true } }
+    if waiting {
+        v.spacer("switch", .Fixed { pt: ACTION }, .Fixed { pt: ACTION })
+    } else if on {
+        act(l, mut v, "switch", "Stop $name", "stop.fill", .Do { act: .Stop, ids: move ids })
+    } else {
+        act(l, mut v, "switch", "Start $name", "play.fill", .Do { act: .Start, ids: move ids })
+    }
+}
+
+priv fn links(l: Look, mut v: ui.View<Msg>, ports: Vec<u64>) {
+    for port in ports {
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+            radius: 5.0
+            pad: ui.Insets.xy(6.0, 3.0)
+            color: .Some(ui.Color.from_rgb(l.theme.ink(.Link).rgb, 1.0))
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(ui.Color.over_srgb(l.t.bg, l.t.text, 0.08))
+        })
+        v.button_styled("port$port", ":$port", st, .Visit { port })
+        v.describe_label("Open localhost:$port")
+    }
+}
+
+priv fn links_width(ports: Vec<u64>) -> f32 { ports.len().to_f32() * 60.0 }
+
+priv fn containers(s: State, l: Look, mut v: ui.View<Msg>) {
+    if s.loaded && s.containers.is_empty() {
+        empty(l, mut v, "No containers yet", "Containers you run with Docker appear here.", "")
+        return
+    }
+    let running = s.running()
+    heading(l, mut v, "Containers", if s.loaded { "$running running" } else { "" })
+    v.scroll("list", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 }, ..ui.Box.fill() }) { mut v =>
+        let project = ""
+        for c in s.containers {
+            let own = c.project()
+            if own != project {
+                group(s, l, mut v, own)
+                project = own
+            }
+            container(s, c, l, mut v)
+        }
+    }
+}
+
+priv fn group(s: State, l: Look, mut v: ui.View<Msg>, project: str) {
+    if project == "" {
+        v.spacer("ungrouped", .Fill, .Fixed { pt: 12.0 })
+        return
+    }
+    let ids: Vec<str> = []
+    let on = false
+    for c in s.containers {
+        if c.project() == project {
+            ids.push(c.id.clone())
+            if c.running() { on = true }
+        }
+    }
+    v.row("group-$project", ui.Box { h: .Fixed { pt: 36.0 }, gap: 4.0, align: .Center, pad: ui.Insets { left: 12.0, right: 8.0 } }) { mut v =>
+        words(mut v, "name", project, 12.0, ui.FACE_MEDIUM, l.t.muted, .Fill)
+        switch(s, l, mut v, on, ids.clone(), project)
+        trash(l, mut v, .Container, ids.clone(), project)
+    }
+}
+
+priv fn container(s: State, c: Container, l: Look, mut v: ui.View<Msg>) {
+    let st = line(l, mut v, true)
+    let title = c.title()
+    let ports = c.published()
+    v.row(c.id, ui.Box { style: st, h: .Fixed { pt: 50.0 }, gap: 12.0, align: .Center }) { mut v =>
+        v.on_click(.Open { id: c.id.clone() })
+        v.describe_click_label("Open $title")
+        dot(mut v, if c.running() { l.ok } else { l.off })
+        pair(l, mut v, title, "${c.status}  ·  ${c.image}", 150.0 + links_width(ports))
+        v.row("actions", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            links(l, mut v, ports)
+            switch(s, l, mut v, c.running(), [c.id.clone()], title)
+            trash(l, mut v, .Container, [c.id.clone()], title)
+        }
+    }
+}
+
+priv fn images(s: State, l: Look, mut v: ui.View<Msg>) {
+    if s.images.is_empty() {
+        empty(l, mut v, "No images yet", "Images you pull or build with Docker appear here.", "")
+        return
+    }
+    let total: i64 = 0
+    for i in s.images { total += i.size }
+    heading(l, mut v, "Images", bytes(total))
+    v.scroll("list", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 }, ..ui.Box.fill() }) { mut v =>
+        for i in s.images {
+            let st = line(l, mut v, false)
+            let name = i.name()
+            v.row(i.id, ui.Box { style: st, h: .Fixed { pt: 50.0 }, gap: 12.0, align: .Center }) { mut v =>
+                pair(l, mut v, name, "${bytes(i.size)}  ·  ${age(i.created, s.now)}", 150.0)
+                if s.uses_image(i.id) { words(mut v, "use", "In use", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
+                trash(l, mut v, .Image, [i.id.clone()], name)
+            }
+        }
+    }
+}
+
+priv fn volume_list(s: State, l: Look, mut v: ui.View<Msg>) {
+    if s.volumes.is_empty() {
+        empty(l, mut v, "No volumes yet", "Volumes keep a container's data after you delete it.", "")
+        return
+    }
+    heading(l, mut v, "Volumes", "${s.volumes.len()}")
+    v.scroll("list", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 }, ..ui.Box.fill() }) { mut v =>
+        for volume in s.volumes {
+            let st = line(l, mut v, false)
+            v.row(volume.name, ui.Box { style: st, h: .Fixed { pt: 42.0 }, gap: 12.0, align: .Center }) { mut v =>
+                let font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                let room = std.num.max(v.width() - SIDEBAR - 150.0, 80.0)
+                words(mut v, "name", clipped(mut v, volume.name, font, room), 13.0, ui.FACE_MEDIUM, l.t.text, .Fill)
+                if s.uses_volume(volume.name) { words(mut v, "use", "In use", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
+                trash(l, mut v, .Volume, [volume.name.clone()], volume.name)
+            }
+        }
+    }
+}
+
+priv fn detail(s: State, c: Container, l: Look, mut v: ui.View<Msg>) {
+    let title = c.title()
+    let ports = c.published()
+    v.row("top", ui.Box { h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
+        act(l, mut v, "back", "Back to containers", "chevron.left", .Back)
+        dot(mut v, if c.running() { l.ok } else { l.off })
+        pair(l, mut v, title, "${c.status}  ·  ${c.image}", 210.0 + links_width(ports))
+        v.row("actions", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        links(l, mut v, ports)
+        if c.running() {
+            act(l, mut v, "restart", "Restart $title", "arrow.clockwise", .Do { act: .Restart, ids: [c.id.clone()] })
+        }
+        switch(s, l, mut v, c.running(), [c.id.clone()], title)
+        trash(l, mut v, .Container, [c.id.clone()], title)
+        }
+    }
+    ui.kit.divider_h(mut v, "rule", l.theme)
+    if s.logs.is_empty() {
+        empty(l, mut v, "No logs yet", "Output from the container appears here.", "")
+        return
+    }
+    let st = v.style(ui.Style { bg: .Some(l.t.bg) })
+    v.scroll("logs", ui.Box { style: st, pad: ui.Insets.xy(16.0, 12.0), ..ui.Box.fill() }) { mut v =>
+        v.col_rev("lines", s.logs_rev * 2 + if s.dark { 1 } else { 0 }, ui.Box {}) { mut v =>
+            let mono = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(l.t.text) })
+            for i in 0..s.logs.len() { v.item_styled(i, s.logs[i], mono) }
+        }
+    }
+}
+
+priv fn confirm(s: State, l: Look, mut v: ui.View<Msg>) {
+    let .Some(target) = s.asking else { return }
+    let (what, warning) = match target.kind {
+        .Container if target.ids.len() > 1 => ("${target.ids.len()} containers in ${target.name}", "Data outside volumes is lost.")
+        .Container => (target.name.clone(), "Data outside volumes is lost.")
+        .Image => (target.name.clone(), "You can pull or build it again.")
+        .Volume => (target.name.clone(), "Everything stored in it is lost.")
+    }
+    ui.kit.dialog(mut v, "confirm", true, "Delete $what?", l.theme, .Dismiss) { mut v =>
+        words(mut v, "warning", warning, 13.0, ui.FACE_REGULAR, l.t.muted, .Fill)
+        v.row("actions", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 12.0 } }) { mut v =>
+            ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, l.theme, .Dismiss)
+            ui.kit.button(mut v, "delete", "Delete", ui.kit.ButtonStyle { kind: .Danger }, l.theme, .Delete)
+        }
+    }
+}

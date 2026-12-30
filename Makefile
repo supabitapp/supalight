@@ -81,6 +81,38 @@ stream-guest: .build/stream/linux/check all
 test: stream
 
 VERSION := $(shell sed -n 's/^ *version: "\(.*\)"$$/\1/p' package.blood)
+
+APP := .build/Supalight.app
+.PHONY: app
+app: $(APP)/Contents/_CodeSignature/CodeResources
+.build/supalight-app: $(wildcard app/*.blood) workspace.blood
+	mkdir -p .build
+	blood build supalight.app.main --release -o $@.tmp
+	mv $@.tmp $@
+$(APP)/Contents/_CodeSignature/CodeResources: .build/supalight-app .build/supalight .build/supalight-vm .build/guest/.ready app/Info.plist app/Supalight.icns
+	rm -rf $(APP)
+	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources/engine/guest
+	sed 's/VERSION/$(VERSION)/' app/Info.plist > $(APP)/Contents/Info.plist
+	cp app/Supalight.icns $(APP)/Contents/Resources/
+	cp .build/supalight-app $(APP)/Contents/MacOS/Supalight
+	cp .build/supalight .build/supalight-vm $(APP)/Contents/Resources/engine/
+	cp -c .build/guest/Image .build/guest/initrd .build/guest/system.ext4 $(APP)/Contents/Resources/engine/guest/
+	codesign --force --sign - $(APP)
+
+.PHONY: app-preview
+app-preview:
+	mkdir -p .build/previews
+	blood build supalight.app.preview.main -o .build/app-preview
+	for screen in containers logs images volumes confirm problem stopped failed empty starting; do for theme in dark light; do \
+		.build/app-preview $$screen $$theme --headless-render $(CURDIR)/.build/previews/$$screen-$$theme.png --frames 40 >/dev/null & done; done; wait
+
+.PHONY: app-check
+app-check: app
+	mkdir -p .build/app-check/MacOS
+	ln -sfn ../Supalight.app/Contents/Resources .build/app-check/Resources
+	blood build supalight.app.check.main -o .build/app-check/MacOS/check
+	./test/app .build/app-check/MacOS/check
+
 BUNDLE := supalight-$(VERSION)-arm64
 
 .PHONY: bundle

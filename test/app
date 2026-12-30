@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+check=$1
+cli=.build/Supalight.app/Contents/Resources/engine/supalight
+SUPALIGHT_HOME=$(mktemp -d /tmp/supalight.XXXXXX)
+project=$(mktemp -d /tmp/supalight-app.XXXXXX)
+export SUPALIGHT_HOME
+unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER
+DOCKER_HOST=$("$cli" socket)
+export DOCKER_HOST
+cleanup() {
+    rm -rf "$project"
+    if "$cli" stop; then rm -rf "$SUPALIGHT_HOME"; else echo "State left at $SUPALIGHT_HOME" >&2; fi
+}
+trap cleanup EXIT
+"$cli" start
+./test/pull linux/arm64 alpine:3.23
+./test/pull linux/arm64 node:22.23.3-bookworm-slim
+./test/pull linux/arm64 python:3.14-alpine
+cat > "$project/compose.yaml" <<'YAML'
+name: shop
+services:
+  web:
+    image: python:3.14-alpine
+    command: sh -c 'while true; do echo "GET / 200"; sleep .5; done'
+    ports: ["8080"]
+    stop_grace_period: 0s
+  db:
+    image: alpine:3.23
+    command: sleep 100000
+    stop_grace_period: 0s
+    volumes: ["orders:/data"]
+volumes: { orders: {} }
+YAML
+docker compose -f "$project/compose.yaml" up -d --quiet-pull
+docker run --name one-off alpine:3.23 true
+docker volume create scratch >/dev/null
+"$check"

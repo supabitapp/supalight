@@ -37,6 +37,16 @@ docker --host "$(.build/supalight socket)" run --rm --platform linux/amd64 \
 
 The first translation can take seconds. Later containers can reuse the compiled code, even after a VM restart. The device grants access to a shared Rosetta daemon socket. Use it only with trusted images. The cache lives on the data disk under `/var/lib/rosettad` in the guest.
 
+## The app
+
+`make app` builds `.build/Supalight.app`. Copy it to your Applications folder. The app contains the engine, so nothing else needs installing.
+
+Opening the app starts the engine. The window lists containers, images and volumes, and groups containers by Compose project. Click a container to follow its logs, or click its port to open it in the browser. The power button stops and starts the engine. Closing the window quits the app and leaves the engine to [sleep when idle](#when-the-vm-sleeps).
+
+The app and the command line share one engine and one home directory. If you started the engine from the terminal, the app uses it as it is. The window refreshes once a second. In the background it stops asking when no container runs, so an open window does not keep an idle VM awake.
+
+The app is a [Blood package](app) on Blood's native UI toolkit. It talks to `docker.sock` like any other client and never blocks on it. `make app-check` drives its logic against a temporary engine. `make app-preview` renders every screen in both themes to `.build/previews` without a VM.
+
 ## Build from a Git branch
 
 With Supalight running, you can export build artifacts from a public Git repository without a local checkout. In this example, a Git server on [Mac loopback](#networking) port 8080 serves `app.git` and its submodule over HTTP. Both allow anonymous reads.

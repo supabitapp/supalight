@@ -1,0 +1,74 @@
+namespace supalight.app
+
+priv fn listed() -> State {
+    let list = std.json.decode<Vec<Container>>(r#"[{"Id":"web1","Names":["/web"],"Image":"nginx","State":"running","Status":"Up","Ports":[{"PrivatePort":80,"PublicPort":8080,"Type":"tcp"}]},{"Id":"job1","Names":["/job"],"Image":"alpine","State":"exited","Status":"Exited (0)"}]"#) ?? []
+    State { home: "", engine: .Running, loaded: true, containers: arranged(move list) }
+}
+
+priv struct Probe { s: State, sent: Vec<Msg> }
+
+priv fn paint(p: Probe, mut v: ui.View<Msg>) { draw(p.s, mut v) }
+
+priv fn note(mut p: Probe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    p.sent.push(move msg)
+    move cmds
+}
+
+priv fn press(s: State, path: [str]) -> Vec<Msg> {
+    let probe = Probe { s: s.clone(), sent: [] }
+    let scene = ui.Scene.open<Msg>(256, 860.0, 560.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
+    let id = ui.key("window")
+    for part in path { id = id.child(part) }
+    scene.input_with(mut probe, .Activate { id }, paint, note)
+    let Probe { sent, .. } = move probe
+    sent
+}
+
+test "a row opens the container and its buttons act on it" {
+    let s = listed()
+    let list: [str; 4] = ["root", "content", "list", "web1"]
+    let opened = press(s, list)
+    assert opened.len() == 1 && opened[0] is .Open { id } && id == "web1"
+    let stopped = press(s, ["root", "content", "list", "web1", "actions", "switch"])
+    assert stopped.len() == 1 && stopped[0] is .Do { act, ids } && act == .Stop && ids == ["web1"]
+    let started = press(s, ["root", "content", "list", "job1", "actions", "switch"])
+    assert started.len() == 1 && started[0] is .Do { act, ids } && act == .Start && ids == ["job1"]
+    let visited = press(s, ["root", "content", "list", "web1", "actions", "port8080"])
+    assert visited.len() == 1 && visited[0] is .Visit { port } && port == 8080
+    let asked = press(s, ["root", "content", "list", "web1", "actions", "delete"])
+    assert asked.len() == 1 && asked[0] is .Ask { target } && target.name == "web" && target.kind == .Container
+}
+
+test "the power button and the sidebar send their own messages" {
+    let s = listed()
+    assert press(s, ["root", "sidebar", "engine", "power"])[0] is .Power
+    assert press(s, ["root", "sidebar", "Images"])[0] is .Show { section } && section == .Images
+}
+
+test "nothing polls a sleeping engine from the background" {
+    let s = listed()
+    assert s.polls()
+    s.focused = false
+    assert s.polls()
+    s.containers.clear()
+    assert !s.polls()
+    s.focused = true
+    assert s.polls()
+    s.engine = .Stopped
+    assert !s.polls()
+}
+
+test "a failed change is shown and old logs never replace a newer container's" {
+    let s = listed()
+    s.receive(.Change, std.bytes.of_str("HTTP/1.0 409 Conflict\r\n\r\n{\"message\":\"volume is in use\"}"))
+    assert s.problem == "volume is in use"
+    s.open = .Some("web1")
+    s.receive(.Logs { id: "job1" }, std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nold\n"))
+    assert s.logs.is_empty()
+    s.receive(.Logs { id: "web1" }, std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nnew\n"))
+    assert s.logs == ["new"] && s.logs_rev == 1
+    s.receive(.Logs { id: "web1" }, std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nnew\n"))
+    assert s.logs_rev == 1
+}
