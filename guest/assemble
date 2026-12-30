@@ -2,30 +2,10 @@ set -eu
 cp /usr/sbin/dumpe2fs /system/usr/sbin/
 mkdir -p /out /early/bin /early/dev /early/proc /early/sys /early/root
 cp /bin/busybox.static /early/bin/busybox
-for applet in sh mount umount insmod seq sleep switch_root; do
+for applet in sh mount umount seq sleep switch_root; do
     ln -s busybox "/early/bin/$applet"
 done
-if [ -f /system/boot/Image ]; then
-    mv /system/boot/Image /out/Image
-    : >/early/modules
-else
-    kernel=/system/boot/vmlinuz-virt
-    offset=$(od -An -tu4 -j8 -N4 "$kernel")
-    length=$(od -An -tu4 -j12 -N4 "$kernel")
-    tail -c +$((offset+1)) "$kernel" | head -c "$((length))" | gzip -dc >/out/Image
-    version=$(ls /system/lib/modules)
-    for module in virtio_blk ext4; do
-        modprobe -d /system -S "$version" --show-depends "$module" >/dependencies
-        while read -r kind path _; do
-            if [ "$kind" = insmod ]; then
-                file=$(basename "$path" .gz)
-                gzip -dc "$path" >"/early/$file"
-                echo "$file" >>/early/modules
-            fi
-        done </dependencies
-    done
-    test -s /early/modules
-fi
+mv /system/boot/Image /out/Image
 test "$(od -An -tx1 -j56 -N4 /out/Image | tr -d ' ')" = 41524d64
 rm -rf /system/boot
 (cd /early && find . | cpio -o -H newc | gzip -1 >/out/initrd)

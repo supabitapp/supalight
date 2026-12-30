@@ -1,12 +1,6 @@
-ARG KERNEL=stock
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS base
 
-FROM base AS kernel-stock
-RUN apk add --no-cache --no-scripts linux-virt linux-virt-dev gcc make musl-dev binutils
-COPY Kbuild flow.c swap.c swap.h /src/
-RUN make -C /lib/modules/*/build M=/src modules && strip --strip-debug /src/*.ko
-
-FROM base AS kernel-compact
+FROM base AS kernel
 RUN apk add --no-cache build-base bc bison flex perl coreutils findutils openssl openssl-dev elfutils-dev linux-headers kmod xz gmp-dev mpfr-dev mpc1-dev
 ADD --checksum=sha256:8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.xz /linux.tar.xz
 WORKDIR /linux
@@ -21,8 +15,6 @@ RUN tar -xJf /linux.tar.xz --strip-components=1 && \
     rm /lib/modules/*/build && install -Dm644 arch/arm64/boot/Image /boot/Image
 COPY Kbuild flow.c swap.c swap.h /src/
 RUN make -s M=/src modules && strip --strip-debug /src/*.ko
-
-FROM kernel-${KERNEL} AS kernel
 
 FROM base AS network
 RUN apk add --no-cache gcc musl-dev linux-headers libevent-dev nftables-dev json-c-dev
@@ -91,7 +83,7 @@ COPY inittab rosetta.json /etc/
 COPY --chmod=755 boot shutdown lease idle cache-runtime task-image task-bridge /sbin/
 
 FROM base AS builder
-RUN apk add --no-cache busybox-static e2fsprogs e2fsprogs-extra kmod cpio gzip
+RUN apk add --no-cache busybox-static e2fsprogs e2fsprogs-extra cpio gzip
 COPY --from=system / /system/
 COPY --chmod=755 init /early/init
 COPY assemble /assemble

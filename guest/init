@@ -5,7 +5,6 @@ export PATH=/bin
 mount -t proc proc /proc
 mount -t devtmpfs devtmpfs /dev
 mount -t sysfs sysfs /sys
-while read -r module; do insmod "/$module"; done </modules
 for _ in $(seq 100); do [ -b /dev/vda ] && break; sleep .01; done
 mount -r -t ext4 /dev/vda /root
 umount /sys /proc /dev

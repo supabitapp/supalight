@@ -1,4 +1,4 @@
-.PHONY: all host guest compact test smoke
+.PHONY: all host guest test smoke
 all: host guest
 
 host: .build/supalight .build/supalight-vm
@@ -15,17 +15,9 @@ host: .build/supalight .build/supalight-vm
 	mv $@.tmp $@
 
 guest: .build/guest/.ready
-compact: .build/compact/supalight .build/compact/supalight-vm .build/compact/guest/.ready
-
-.build/compact/supalight .build/compact/supalight-vm: .build/compact/%: .build/%
+.build/guest/.ready: $(wildcard guest/* guest/jobs/*)
 	mkdir -p $(@D)
-	cp $< $@.tmp
-	mv $@.tmp $@
-
-.build/compact/guest/.ready: guest/kernel.config
-.build/guest/.ready .build/compact/guest/.ready: $(filter-out guest/kernel.config,$(wildcard guest/* guest/jobs/*))
-	mkdir -p $(@D)
-	docker buildx build --platform linux/arm64 --build-arg KERNEL=$(if $(filter .build/compact/%,$@),compact,stock) --output type=local,dest=$(@D)/../export guest
+	docker buildx build --platform linux/arm64 --output type=local,dest=$(@D)/../export guest
 	cd $(@D) && mv ../export/Image ../export/initrd ../export/system.ext4 .
 	touch $@
 
