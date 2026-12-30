@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/distribution/reference"
@@ -14,7 +16,16 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const maxEnv = 512
+
+type processOptions struct {
+	Env        []string
+	WorkingDir string
+	custom     bool
+}
+
 type config struct {
+	processOptions
 	Image      string
 	Cmd        []string
 	Entrypoint []string
@@ -121,7 +132,7 @@ func decode(r io.Reader) (config, error) {
 	}
 	for key, v := range fields {
 		switch key {
-		case "Image", "Cmd", "Entrypoint", "AttachStdout", "AttachStderr":
+		case "Image", "Cmd", "Entrypoint", "Env", "WorkingDir", "AttachStdout", "AttachStderr":
 			continue
 		case "NetworkingConfig":
 			if defaultEndpoints(cfg.HostConfig.NetworkMode, v) {
@@ -150,7 +161,82 @@ func decode(r io.Reader) (config, error) {
 			return cfg, errors.New("expected bridge, none or container:<id> networking")
 		}
 	}
+	if err := cfg.processOptions.validate(true); err != nil {
+		return cfg, err
+	}
+	if cfg.WorkingDir != "" {
+		cfg.WorkingDir = path.Clean(cfg.WorkingDir)
+	}
 	return cfg, nil
+}
+
+func (opts processOptions) validate(allowUnset bool) error {
+	dir := opts.WorkingDir
+	if dir != "" && (!path.IsAbs(dir) || len(dir) >= 4096 || strings.IndexByte(dir, 0) >= 0 ||
+		strings.HasSuffix(dir, "/..") || strings.Contains(dir, "/../")) {
+		return errors.New("expected an absolute working directory without parent traversal")
+	}
+	if len(opts.Env) > maxEnv {
+		return errors.New("too many environment variables")
+	}
+	size := 0
+	for _, pair := range opts.Env {
+		size += len(pair) + 1
+		if size > 65536 || pair == "" || pair[0] == '=' || strings.IndexByte(pair, 0) >= 0 {
+			return errors.New("invalid or oversized environment")
+		}
+		if !allowUnset && !strings.Contains(pair, "=") {
+			return errors.New("invalid image environment")
+		}
+	}
+	return nil
+}
+
+func (opts *processOptions) inherit(image *imageConfig) error {
+	defaults := processOptions{Env: image.Env, WorkingDir: image.WorkingDir}
+	if err := defaults.validate(false); err != nil {
+		return err
+	}
+	if len(opts.Env) == 0 && opts.WorkingDir == "" {
+		*opts = defaults
+		return nil
+	}
+	opts.custom = true
+	if opts.WorkingDir == "" {
+		opts.WorkingDir = image.WorkingDir
+	}
+	supplied := make(map[string]bool, len(opts.Env))
+	for _, pair := range opts.Env {
+		key, _, _ := strings.Cut(pair, "=")
+		supplied[key] = true
+	}
+	for _, pair := range image.Env {
+		key, _, _ := strings.Cut(pair, "=")
+		if !supplied[key] {
+			opts.Env = append(opts.Env, pair)
+		}
+	}
+	return opts.validate(true)
+}
+
+func (opts processOptions) sandbox() processOptions {
+	env := make([]string, 0, len(opts.Env))
+	seen := make(map[string]bool, len(opts.Env))
+	for _, pair := range slices.Backward(opts.Env) {
+		key, _, set := strings.Cut(pair, "=")
+		if set && !seen[key] {
+			env = append(env, pair)
+		}
+		if set || key == "PATH" || key == "HOSTNAME" {
+			seen[key] = true
+		}
+	}
+	slices.Reverse(env)
+	opts.Env = env
+	if opts.WorkingDir == "" {
+		opts.WorkingDir = "/"
+	}
+	return opts
 }
 
 type unknownImage struct{ error }
@@ -182,7 +268,7 @@ func prepareImage(ctx context.Context, ref string) (string, *mountedImage, error
 	return id, image, current(ctx, id, image)
 }
 
-func resolve(ctx context.Context, cfg config) (string, []string, error) {
+func resolve(ctx context.Context, cfg *config) (string, []string, error) {
 	id, image, err := prepareImage(ctx, cfg.Image)
 	if err != nil {
 		return "", nil, err
@@ -202,7 +288,7 @@ func resolve(ctx context.Context, cfg config) (string, []string, error) {
 	} else if len(prefix) == 1 && prefix[0] == "" {
 		prefix = nil
 	}
-	args := append(prefix, cmd...)
+	args := slices.Concat(prefix, cmd)
 	if len(args) == 0 || args[0] == "" || len(args) > 1022 {
 		return "", nil, errors.New("missing command or too many arguments")
 	}
@@ -213,5 +299,5 @@ func resolve(ctx context.Context, cfg config) (string, []string, error) {
 			return "", nil, errors.New("invalid or oversized command")
 		}
 	}
-	return id, args, nil
+	return id, args, cfg.inherit(&image.imageConfig)
 }

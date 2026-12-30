@@ -92,6 +92,7 @@ static int sandbox(char **request, const char *config, const char *job) {
         !json_object_object_get_ex(image, "WorkingDir", &cwd) || !json_object_is_type(cwd, json_type_string) ||
         json_object_array_length(env) > MAX_ENV) return 125;
     const char *directory = json_object_get_string(cwd);
+    if (job && ((*directory && *directory != '/') || strlen(directory) != (size_t)json_object_get_string_len(cwd))) return 125;
     char upper[128], work[128];
     if (job) {
         snprintf(upper, sizeof(upper), "/run/jobs/%s/upper", job);
@@ -139,6 +140,10 @@ static int sandbox(char **request, const char *config, const char *job) {
     bool shared = job && !strcmp(request[1], "inherited");
     if (setgroups(0, NULL) || (shared ? setns(4, CLONE_NEWNET) : task_network(request[1]))) {
         dprintf(2, "Cannot enter the requested network\n");
+        return 125;
+    }
+    if (job && !strcmp(request[1], "bridge") && control("/proc/sys/net/ipv4/ip_unprivileged_port_start", "0")) {
+        dprintf(2, "Cannot configure job ports\n");
         return 125;
     }
     if (job && dup2(3, 4) < 0) return 125;
@@ -248,10 +253,13 @@ static int jobs(void) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "jobs")) return jobs();
     if (argc != 1) {
+        bool custom = argc > 1 && !strcmp(argv[1], "--job-config");
+        if (custom) { ++argv; --argc; }
         if (argc < 5 || argc > MAX_ARGS + 2 || !hex_id(argv[1]) ||
             strncmp(argv[2], "sha256:", 7) || !hex_id(argv[2] + 7)) return 125;
         char config[128];
-        snprintf(config, sizeof(config), "/run/tasks/%s/config", argv[2]);
+        if (custom) snprintf(config, sizeof(config), "/run/jobs/%s/config", argv[1]);
+        else snprintf(config, sizeof(config), "/run/tasks/%s/config", argv[2]);
         if (signal(SIGINT, SIG_DFL) == SIG_ERR) return 125;
         return sandbox(argv + 2, config, argv[1]);
     }

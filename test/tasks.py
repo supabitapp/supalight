@@ -57,6 +57,11 @@ def check_placement():
         if mount -t tmpfs tmpfs /tmp 2>/dev/null; then exit 1; fi
         ip route | grep -q 'default via .* dev eth0'
     """)
+    out, err = run(IMAGE, "sh", "-ec", """
+        cat /proc/sys/net/ipv4/ip_unprivileged_port_start
+        exec timeout -s KILL 3 nc -l -s 127.0.0.1 -p 80
+    """, status=1)
+    check(out == b"1024\n" and b"Permission denied" in err, "one-shot bridge must deny port 80")
     run("--network=none", IMAGE, "sh", "-ec", 'test -z "$(ip route)"; ! ip link show eth0')
     for network in ["bridge", "host"]:
         container = docker("run", "-d", "--network", network, IMAGE, "sleep", "120")

@@ -78,6 +78,7 @@ func pending() *attempt { return &attempt{done: make(chan struct{}), code: -1} }
 type job struct {
 	id, name, image, ref, mode string
 	args                       []string
+	options                    processOptions
 	created                    time.Time
 	output                     output
 	mu                         sync.Mutex
@@ -117,6 +118,14 @@ func lookup(key string) *job {
 }
 
 func create(ctx context.Context, name string, cfg config, image string, args []string) (*job, error) {
+	var data []byte
+	if cfg.custom {
+		var err error
+		data, err = json.Marshal(cfg.sandbox())
+		if err != nil {
+			return nil, err
+		}
+	}
 	var random [32]byte
 	rand.Read(random[:])
 	id := hex.EncodeToString(random[:])
@@ -148,6 +157,9 @@ func create(ctx context.Context, name string, cfg config, image string, args []s
 			err = os.Mkdir(dir+root, 0700)
 		}
 	}
+	if err == nil && data != nil {
+		err = os.WriteFile(dir+"/config", data, 0600)
+	}
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -158,6 +170,7 @@ func create(ctx context.Context, name string, cfg config, image string, args []s
 	}
 	j := &job{
 		id: id, name: name, ref: cfg.Image, image: image, args: args, mode: cfg.HostConfig.NetworkMode,
+		options: cfg.processOptions,
 		created: time.Now().UTC(), state: "created", next: pending(), removed: pending(), autoRemove: cfg.HostConfig.AutoRemove,
 	}
 	registry.jobs[id] = j
@@ -248,7 +261,12 @@ func (j *job) launch(netns *os.File) error {
 		return err
 	}
 	defer r.Close()
-	args := append([]string{j.id, j.image, mode}, j.args...)
+	args := make([]string, 0, len(j.args)+4)
+	if j.options.custom {
+		args = append(args, "--job-config")
+	}
+	args = append(args, j.id, j.image, mode)
+	args = append(args, j.args...)
 	cmd := exec.Command("/sbin/tasks", args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(group.Fd())}
 	cmd.Stdout = stream{&j.output, 1, j.live}

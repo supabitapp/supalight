@@ -121,11 +121,28 @@ docker --host "$jobs_host" rm "$id"
 
 Expect `37` from `wait` and `finished` from `logs`. Starting an exited job again preserves its writable files. Jobs use the same sandbox as one-shot tasks, with a private writable layer in guest memory. Creation resolves the current image tag and pins that image for the job. The image's entrypoint and command apply unless overridden.
 
+Jobs inherit the image environment and working directory. Jobs leave `PATH`, `HOSTNAME` and `HOME` unset unless the image or request supplies them. Use `--env KEY=value` to override a variable or `--env KEY=` to set an empty value. With `--env KEY`, the Docker CLI sends the value from your local environment if set and a bare key otherwise. Anyone who can inspect the job can read supplied values.
+
+Give `--workdir` an existing absolute directory without `..` components. The same rule applies to an image working directory. Jobs collapse repeated slashes and `.` components in requested paths. Jobs do not create missing directories. A start can succeed before the sandbox reports a directory error in the logs and exits with a nonzero status. Omit `--rm` when debugging a detached job. With `-d --rm`, the job and its logs disappear on exit.
+
+```sh
+docker --host "$jobs_host" run --rm --network=none --env NODE_ENV=production --workdir /tmp \
+  alpine:3.23 sh -c 'printf "%s %s\n" "$NODE_ENV" "$PWD"'
+```
+
+This command prints `production /tmp`. Omit `--rm` to keep the job and reuse its settings on restart. `docker inspect` shows the merged `Config.Env` and `Config.WorkingDir`. An empty working directory in inspect means the process starts in `/`.
+
+Inspect keeps bare keys and repeated entries in request order, followed by image entries for names the request omitted. A bare key suppresses the image value. For ordinary names the last assignment still takes effect, so `A=1` followed by `A` launches with `A=1`. For `PATH` and `HOSTNAME`, a final bare key also clears earlier assignments.
+
+The image environment and the merged list each have a limit of 512 entries and 64 KiB, including one terminator per entry. Image entries must contain `=`.
+
 The default network is a private bridge. Use `--network=none` to work offline or `--network=container:ID` to share a running job's network. A full Docker container ID works too, unless the container uses host networking.
+
+Jobs on the default bridge can bind TCP and UDP ports below 1024. Jobs with `--network=none` and one-shot tasks on their own networks cannot. A job or task that joins another network follows that network's port rules.
 
 After an interrupted start, check `docker ps -a` on the jobs socket for a job left in `created`. Remove unused jobs with `docker rm`. Even an exited job keeps the VM awake. An instance can hold 256 jobs. `docker logs` returns a snapshot of up to 1 MiB of recent combined output. Explicitly stopping Supalight discards all jobs, their files and their logs.
 
-Use `.build/supalight socket` for durable containers, Compose, builds, non-root images, volumes, ports, resource limits, custom environment variables, health checks, stdin (`-i`), TTYs (`-t`), attaching to running containers, `docker logs -f` and translated images. The jobs socket implements a subset of Docker API v1.48. It never routes a container operation to the full engine.
+Use `.build/supalight socket` for durable containers, Compose, builds, non-root images, volumes, ports, resource limits, health checks, stdin (`-i`), TTYs (`-t`), attaching to running containers, `docker logs -f` and translated images. The jobs socket implements a subset of Docker API v1.48. It never routes a container operation to the full engine.
 
 ### Reuse an image without Docker
 
