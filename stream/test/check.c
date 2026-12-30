@@ -47,6 +47,7 @@ struct env {
 struct engine {
     const char *name;
     long (*receive)(void *state);
+    bool traps;
 };
 
 struct run {
@@ -209,8 +210,8 @@ static long old_receive(void *state) {
 }
 
 static const struct engine engines[] = {
-    {"reference", old_receive},
-    {"blood", blood_receive},
+    {"reference", old_receive, false},
+    {"blood", blood_receive, true},
 };
 static struct run runs[2];
 static const char *fixture;
@@ -269,8 +270,132 @@ static void fragmented(struct run *run) {
     EXPECT(s->input[WINDOW - 1] == pattern(~2u, 99) && s->input[0] == pattern(~2u, 100));
 }
 
+static void malformed(struct run *run) {
+    static const struct { unsigned frame; size_t outstanding; bool got_stop, got_fin; } cases[] = {
+        {0x0000, 0, false, false}, {0x0001, WINDOW, false, false}, {0x7fff, WINDOW, false, false},
+        {0xfffd, WINDOW, false, false}, {ACK, 0, false, false}, {ACK, GRANT - 1, false, false},
+        {STOP, 0, false, false}, {STOP, GRANT, true, false}, {DATA, 0, false, true}, {DATA + 1, 0, false, true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        sl_Stream *s = fresh(run, 3);
+        s->outstanding = cases[i].outstanding;
+        s->got_stop = cases[i].got_stop;
+        s->got_fin = cases[i].got_fin;
+        emit(cases[i].frame);
+        EXPECT(receive(run) == 0);
+        EXPECT(s->outstanding == cases[i].outstanding && s->got_stop == cases[i].got_stop && !s->remaining);
+        EXPECT(!s->buffered && !env->ends[1].shut[0]);
+    }
+}
+
+static void end_of_input(struct run *run) {
+    sl_Stream *s = fresh(run, 4);
+    env->ends[0].eof = true;
+    EXPECT(receive(run) == 1 && s->wire_eof);
+
+    s = fresh(run, 4);
+    push(DATA >> 8);
+    env->ends[0].eof = true;
+    EXPECT(receive(run) == 1 && s->header == 1);
+    EXPECT(receive(run) == 0 && !s->wire_eof);
+
+    s = fresh(run, 4);
+    emit(DATA + 4);
+    payload(2);
+    env->ends[0].eof = true;
+    EXPECT(receive(run) == 2);
+    EXPECT(receive(run) == 2 && s->remaining == 2);
+    EXPECT(receive(run) == 0 && !s->wire_eof && s->remaining == 2);
+}
+
+static void credit_limits(struct run *run) {
+    sl_Stream *s = fresh(run, 5);
+    s->consumed = WINDOW - GRANT;
+    emit(DATA + GRANT);
+    EXPECT(receive(run) == 2 && s->remaining == GRANT);
+
+    s = fresh(run, 5);
+    s->consumed = WINDOW - GRANT + 1;
+    emit(DATA + GRANT);
+    EXPECT(receive(run) == 0 && !s->remaining);
+
+    s = fresh(run, 5);
+    s->buffered = WINDOW;
+    emit(DATA + 1);
+    EXPECT(receive(run) == 0 && !s->remaining);
+
+    s = fresh(run, 5);
+    s->buffered = WINDOW - 1;
+    s->head = 1;
+    data(1);
+    EXPECT(receive(run) == 2 && s->remaining == 1);
+    EXPECT(receive(run) == 1 && s->buffered == WINDOW);
+
+    s = fresh(run, 5);
+    s->buffered = WINDOW;
+    emit(DATA);
+    EXPECT(receive(run) == 2 && s->got_fin);
+
+    s = fresh(run, 5);
+    s->outstanding = GRANT;
+    emit(ACK);
+    EXPECT(receive(run) == 2 && !s->outstanding);
+
+    s = fresh(run, 5);
+    s->outstanding = WINDOW;
+    for (int i = 0; i < 5; ++i) emit(ACK);
+    for (int i = 0; i < 4; ++i) EXPECT(receive(run) == 2);
+    EXPECT(!s->outstanding);
+    EXPECT(receive(run) == 0 && !s->outstanding);
+
+    s = fresh(run, 5);
+    s->outstanding = 1;
+    emit(STOP);
+    EXPECT(receive(run) == 2 && s->got_stop);
+    EXPECT(env->ends[1].shut[0] == STOP_SHUTDOWNS);
+}
+
+static void oversized(struct run *run) {
+    for (unsigned frame = DATA + GRANT + 1; frame < STOP; frame += frame < DATA + GRANT + 4 ? 1 : 2731) {
+        sl_Stream *s = fresh(run, 6);
+        emit(frame);
+        payload(64);
+        EXPECT(receive(run) == 0 && !s->remaining && !s->buffered);
+    }
+    sl_Stream *s = fresh(run, 6);
+    data(GRANT);
+    EXPECT(receive(run) == 2 && s->remaining == GRANT);
+    EXPECT(receive(run) == GRANT && s->buffered == GRANT);
+}
+
+static void trap_then_valid(struct run *run) {
+    if (!run->engine->traps) return;
+    sl_Stream *s = fresh(run, 7);
+    s->header = 5;
+    data(8);
+    long count = run->engine->receive(s);
+    printf("trap: sl_receive on a corrupt header offset returned %ld, code %d, %zu I/O calls\n", count, trapped, env->calls);
+    EXPECT(trapped && count == 0);
+    EXPECT(!env->calls && !s->remaining && !s->buffered && s->header == 5);
+
+    count = run->engine->receive(NULL);
+    EXPECT(trapped && count == 0 && !env->calls);
+
+    s = fresh(run, 7);
+    data(8);
+    count = receive(run);
+    printf("trap: the next valid request returned %ld, code %d\n", count, trapped);
+    EXPECT(count == 2 && s->remaining == 8);
+    EXPECT(receive(run) == 8 && s->buffered == 8);
+}
+
 static const struct { const char *name; void (*body)(struct run *run); } fixtures[] = {
     {"fragmented input", fragmented},
+    {"malformed input", malformed},
+    {"end of input", end_of_input},
+    {"exact credit limits", credit_limits},
+    {"oversized frames", oversized},
+    {"trap then valid request", trap_then_valid},
 };
 
 static void *check_fixtures(void *thread) {
