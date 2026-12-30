@@ -17,6 +17,7 @@ from pathlib import Path
 from cycles import ALPINE, Engine, spans
 
 PYTHON = "python:3.14-alpine"
+PULL = Path(__file__).resolve().parent.parent / "test" / "pull"
 PHASES = ["create", "start", "wait", "remove"]
 LINE = re.compile(r"\s*(.+?)-(\d+)\s+\(\s*([\d-]+)\)\s+\[\d+\]\s+\S+\s+(\d+\.\d+): (.*)")
 ARGUMENT = re.compile(r'a\d+="(.*?)"(?= a\d+=|$)')
@@ -93,7 +94,7 @@ def collect(args, out):
         url = subprocess.check_output([args.cli, "socket"], env=env, text=True).strip()
         docker = ["docker", "--host", url]
         for image in (ALPINE, PYTHON):
-            subprocess.run([*docker, "pull", "--quiet", "--platform", "linux/arm64", image], env=env, check=True)
+            subprocess.run([PULL, "--platform", "linux/arm64", image], env={**env, "DOCKER_HOST": url}, check=True)
         with contextlib.ExitStack() as stack:
             mac = Engine("mac=" + url)
             stack.callback(mac.close)
