@@ -31,7 +31,7 @@ if grep -qw supalight.swap /proc/cmdline; then
 fi
 marker=supalight-empty-v1
 if printf %s "$marker" | cmp -s -n "${#marker}" /dev/vdb -; then
-    mkfs.ext4 -q -F -O fast_commit,verity -E nodiscard,lazy_journal_init=1 /dev/vdb
+    mkfs.ext4 -q -F -O ^fast_commit,verity -E nodiscard,lazy_journal_init=1 /dev/vdb
     dd if=/dev/zero of=/dev/vdb bs=512 count=1 2>/dev/null
 fi
 mount -o noatime -t ext4 /dev/vdb /var/lib

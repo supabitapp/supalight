@@ -1,11 +1,26 @@
 import os
 import platform
+import struct
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 from network import IMAGE, callback, docker, listen
+
+
+def fresh_disk():
+    with (Path(os.environ["SUPALIGHT_HOME"]) / "data.raw").open("rb") as disk:
+        disk.seek(1024)
+        superblock = disk.read(1024)
+    if struct.unpack_from("<H", superblock, 0x38)[0] != 0xef53:
+        raise RuntimeError("Expected an ext4 data disk")
+    compat, _, ro_compat = struct.unpack_from("<III", superblock, 0x5c)
+    has_journal = bool(compat & 0x4)
+    fast_commit = bool(compat & 0x400)
+    verity = bool(ro_compat & 0x8000)
+    if not has_journal or fast_commit or not verity:
+        raise RuntimeError(f"Unexpected ext4 features: {has_journal=}, {fast_commit=}, {verity=}")
 
 
 def restart(**settings):
@@ -84,6 +99,7 @@ def sharing():
 
 
 if __name__ == "__main__":
+    fresh_disk()
     host_ports()
     sharing()
     swap()

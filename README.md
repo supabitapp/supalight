@@ -123,7 +123,11 @@ The read-only Alpine system runs stock `dockerd` with [embedded containerd](http
 
 The guest [rebuilds the containerd task shim](guest/shim) with a [Go scheduler backport](https://go.dev/cl/873403) for a race that can stall container starts. The build also disables transparent huge pages for the shim’s Go heap with `disablethp=1`. Containers do not inherit this setting. Remove the backport when Alpine’s Go toolchain includes the [fix](https://go.dev/issue/83882). Before switching to Alpine’s packaged shim, verify it includes the fix and compare heap mappings and memory use with several containers running.
 
-A sparse 24 GiB ext4 disk holds `/var/lib`. New disks enable fast commits and support file verity. Existing disks keep their format. The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
+A sparse 24 GiB ext4 disk holds `/var/lib`. New disks use the ext4 journal and support file verity. Supalight disables fast commits on new disks because replaying them after an abrupt VM stop can prevent the disk from mounting.
+
+Existing disks keep their format. Disks with fast commits enabled remain at risk. Use `.build/supalight stop` for a graceful shutdown and keep backups of important data.
+
+The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
 The first jobs connection starts a [Go service](guest/jobs) inside Linux. It accepts only host connections over vsock, looks up images through containerd and uses the [task launcher](guest/tasks.c) for isolation. The guest build installs the Go toolchain in a build stage. The Mac needs no Go installation.
 
