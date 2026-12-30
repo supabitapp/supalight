@@ -270,6 +270,75 @@ free:
     return ret;
 }
 
+static size_t located(struct inode *inode, char *scratch, char *names, size_t space)
+{
+    struct dentry *alias = d_find_any_alias(inode);
+    char *name = alias ? dentry_path_raw(alias, scratch, PATH_MAX) : NULL;
+    size_t length = IS_ERR_OR_NULL(name) ? 0 : strlen(name);
+
+    dput(alias);
+    if (!length) return 0;
+    if (length == 1) name = "/.";
+    if (length + (length == 1) > space) return SIZE_MAX;
+    memcpy(names, name + 1, length + (length == 1));
+    return length + (length == 1);
+}
+
+static ssize_t watched(struct file *file, char __user *output, size_t size, loff_t *offset)
+{
+    struct path root;
+    struct super_block *sb;
+    struct inode *inode, *kept = NULL;
+    char *names, *scratch;
+    size_t used = 0;
+    loff_t seen = 0;
+    bool full = false;
+    ssize_t ret;
+
+    size = min_t(size_t, size, SL_SHARE_BATCH);
+    names = kvmalloc(size + PATH_MAX, GFP_KERNEL);
+    if (!names) return -ENOMEM;
+    scratch = names + size;
+    ret = kern_path(SL_SHARE_ROOT, LOOKUP_DIRECTORY, &root);
+    if (ret) goto free;
+    sb = root.dentry->d_sb;
+    if (strcmp(sb->s_type->name, "virtiofs") || !sb_rdonly(sb) || !fsnotify_sb_has_watchers(sb)) goto put;
+    spin_lock(&sb->s_inode_list_lock);
+    list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
+        size_t length;
+
+        if (!READ_ONCE(inode->i_fsnotify_mask) || seen++ < *offset) continue;
+        spin_lock(&inode->i_lock);
+        if (inode_state_read(inode) & (I_FREEING | I_WILL_FREE | I_NEW)) {
+            spin_unlock(&inode->i_lock);
+            continue;
+        }
+        __iget(inode);
+        spin_unlock(&inode->i_lock);
+        spin_unlock(&sb->s_inode_list_lock);
+        iput(kept);
+        kept = inode;
+        length = located(inode, scratch, names + used, size - used);
+        full = length == SIZE_MAX;
+        if (!full) used += length;
+        cond_resched();
+        spin_lock(&sb->s_inode_list_lock);
+        if (full) {
+            seen--;
+            break;
+        }
+    }
+    spin_unlock(&sb->s_inode_list_lock);
+    iput(kept);
+    *offset = used ? seen : 0;
+    ret = copy_to_user(output, names, used) ? -EFAULT : used;
+put:
+    path_put(&root);
+free:
+    kvfree(names);
+    return ret;
+}
+
 static int admit(struct inode *inode, struct file *file)
 {
     return capable(CAP_SYS_ADMIN) ? 0 : -EPERM;
@@ -278,6 +347,7 @@ static int admit(struct inode *inode, struct file *file)
 static const struct file_operations operations = {
     .owner = THIS_MODULE,
     .open = admit,
+    .read = watched,
     .write = apply,
 };
 
@@ -285,7 +355,7 @@ static struct miscdevice refresher = {
     .minor = MISC_DYNAMIC_MINOR,
     .name = "refresh",
     .fops = &operations,
-    .mode = 0200,
+    .mode = 0600,
 };
 module_misc_device(refresher);
 MODULE_LICENSE("GPL");

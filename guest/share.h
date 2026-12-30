@@ -1,6 +1,6 @@
 #pragma once
 
-enum { SL_SHARE_PORT = 2381, SL_SHARE_BATCH = 65536 };
+enum { SL_SHARE_PORT = 2381, SL_SHARE_BATCH = 65536, SL_SHARE_CHECK_MS = 1000 };
 
 enum {
     SL_SHARE_CONTENT = 0x01,
