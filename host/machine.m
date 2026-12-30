@@ -335,11 +335,8 @@ static VZMACAddress *networkAddress(NSString *home, NSError **error) {
     return nil;
 }
 
-static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu, uint64_t mib, bool full, NSString *images, VZSharedDirectory *directory, NSError **error) {
+static bool configure(VZVirtualMachineConfiguration *config, NSString *home, bool full, NSString *images, VZSharedDirectory *directory, NSError **error) {
     NSURL *guest = [NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"guest"];
-    VZVirtualMachineConfiguration *config = [[VZVirtualMachineConfiguration alloc] init];
-    config.CPUCount = cpu;
-    config.memorySize = mib * 1024 * 1024;
     VZLinuxBootLoader *loader = [[VZLinuxBootLoader alloc] initWithKernelURL:[guest URLByAppendingPathComponent:@"Image"]];
     loader.initialRamdiskURL = [guest URLByAppendingPathComponent:@"initrd"];
     NSMutableString *args = [@"console=hvc0 loglevel=4 panic=-1 swiotlb=512 rcupdate.rcu_expedited=1 "
@@ -347,7 +344,7 @@ static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu
     if (VZLinuxRosettaDirectoryShare.availability == VZLinuxRosettaAvailabilityInstalled) {
         VZVirtioFileSystemDeviceConfiguration *share = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:@"rosetta"];
         VZLinuxRosettaDirectoryShare *rosetta = [[VZLinuxRosettaDirectoryShare alloc] initWithError:error];
-        if (!rosetta) return nil;
+        if (!rosetta) return false;
         if (@available(macOS 14.0, *)) {
             rosetta.options = [[VZLinuxRosettaUnixSocketCachingOptions alloc] init];
             [args appendString:@" supalight.cache"];
@@ -370,19 +367,19 @@ static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu
     VZDiskImageStorageDeviceAttachment *systemDisk = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:root
         readOnly:YES cachingMode:VZDiskImageCachingModeCached
         synchronizationMode:VZDiskImageSynchronizationModeFsync error:error];
-    if (!systemDisk) return nil;
+    if (!systemDisk) return false;
     VZDiskImageStorageDeviceAttachment *dataDisk = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:data
         readOnly:NO cachingMode:VZDiskImageCachingModeCached
         synchronizationMode:full ? VZDiskImageSynchronizationModeFull : VZDiskImageSynchronizationModeFsync
         error:error];
-    if (!dataDisk) return nil;
+    if (!dataDisk) return false;
     config.storageDevices = @[
         [[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:systemDisk],
         [[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:dataDisk],
     ];
     VZVirtioNetworkDeviceConfiguration *net = [[VZVirtioNetworkDeviceConfiguration alloc] init];
     VZMACAddress *address = networkAddress(home, error);
-    if (!address) return nil;
+    if (!address) return false;
     net.MACAddress = address;
     net.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
     config.networkDevices = @[net];
@@ -391,7 +388,7 @@ static VZVirtualMachineConfiguration *configuration(NSString *home, uint64_t cpu
     VZVirtioConsoleDeviceSerialPortConfiguration *serial = [[VZVirtioConsoleDeviceSerialPortConfiguration alloc] init];
     serial.attachment = [[VZFileHandleSerialPortAttachment alloc] initWithFileHandleForReading:nil fileHandleForWriting:NSFileHandle.fileHandleWithStandardOutput];
     config.serialPorts = @[serial];
-    return config;
+    return true;
 }
 
 static bool isUnixSocket(int fd) {
@@ -418,14 +415,11 @@ static int statusSocket(NSString *home, int backlog) {
     return -1;
 }
 
-int sl_worker(void) {
+int sl_worker(VZVirtualMachineConfiguration *config) {
     @autoreleasepool {
         NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
-        bool eager = args.count == 16 && [args[15] isEqualToString:@"--eager"];
-        if (args.count != 15 && !eager) return 2;
-        signal(SIGPIPE, SIG_IGN);
+        bool eager = args.count == 16;
         NSString *home = args[1];
-        uint64_t cpu = args[2].longLongValue, mib = args[3].longLongValue;
         BOOL full = [args[4] isEqualToString:@"full"];
         uint32_t idle = (uint32_t)args[5].longLongValue;
         NSString *images = args[6], *policy = args[7], *path = args[8];
@@ -455,13 +449,13 @@ int sl_worker(void) {
             }
             directory = [[VZSharedDirectory alloc] initWithURL:url readOnly:!writable];
         }
-        VZVirtualMachineConfiguration *config = configuration(home, cpu, mib, full, images, directory, &error);
+        bool configured = configure(config, home, full, images, directory, &error);
         Machine *delegate = [Machine new];
-        if (config && eager) {
+        if (configured && eager) {
             VZLinuxBootLoader *loader = (VZLinuxBootLoader *)config.bootLoader;
             loader.commandLine = [loader.commandLine stringByAppendingString:@" supalight.eager"];
         }
-        if (config && swap) {
+        if (configured && swap) {
             delegate.swap = sl_swap(config, swap << 20);
             if (!delegate.swap) {
                 fprintf(stderr, "Host-backed swap requires macOS 27 and its SDK\n");
@@ -470,7 +464,7 @@ int sl_worker(void) {
             VZLinuxBootLoader *loader = (VZLinuxBootLoader *)config.bootLoader;
             loader.commandLine = [loader.commandLine stringByAppendingString:@" supalight.swap"];
         }
-        if (!config || ![config validateWithError:&error]) {
+        if (!configured || ![config validateWithError:&error]) {
             fprintf(stderr, "VM configuration: %s\n", error.localizedDescription.UTF8String);
             return 1;
         }

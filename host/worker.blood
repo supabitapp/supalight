@@ -1,11 +1,57 @@
 namespace supalight.vm
 
+@derive(Copy)
+@repr(transparent)
+priv struct Class { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent)
+priv struct Configuration { priv raw: u64 }
+
+priv extern service Virtualization {
+    @objc_class("VZVirtualMachineConfiguration") fn configuration_class() -> Class
+    @objc("new") fn configuration(class: Class) -> Configuration
+    @objc("setCPUCount:") fn set_cpus(config: Configuration, count: u64)
+    @objc("setMemorySize:") fn set_memory(config: Configuration, bytes: u64)
+    fn release(config: Configuration) = "objc_release"
+}
+
 priv extern service Worker {
-    fn run() -> i32 = "sl_worker"
+    fn run(config: Configuration) -> i32 = "sl_worker"
+}
+
+priv fn number(text: str) -> u64 {
+    std.num.parse_u64(text) ?? 0
+}
+
+priv fn memory_bytes(mib: u64) -> u64 {
+    if mib > std.u64.MAX >> 20 { std.u64.MAX } else { mib << 20 }
 }
 
 pub fn main() -> u8 {
-    provide { Worker } {
-        Worker.run().to_u8()
+    provide { std.sys.Host, Virtualization, Worker } {
+        let args = std.os.args()
+        if args.len() != 14 && !(args.len() == 15 && args[14] == "--eager") { return 2 }
+        std.sys.Process.ignore_sigpipe()
+        let config = Virtualization.configuration(Virtualization.configuration_class())
+        defer Virtualization.release(config)
+        Virtualization.set_cpus(config, number(args[1]))
+        Virtualization.set_memory(config, memory_bytes(number(args[2])))
+        Worker.run(config).to_u8()
     }
+}
+
+test "a memory size too large for the host stays too large" {
+    assert memory_bytes(4096) == 4294967296
+    assert memory_bytes(17592186044415) == 18446744073708503040
+    assert memory_bytes(17592186044416) == std.u64.MAX
+    assert memory_bytes(std.u64.MAX) == std.u64.MAX
+}
+
+test "a malformed number configures nothing" {
+    assert number("4") == 4
+    assert number("") == 0
+    assert number("4x") == 0
+    assert number("-1") == 0
+    assert number("99999999999999999999") == 0
 }
