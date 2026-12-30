@@ -202,7 +202,7 @@ static void accept_stream(struct evconnlistener *listener, int fd, struct sockad
         struct pending *pending = malloc(sizeof(*pending));
         if (!pending) return release(ends);
         *pending = (struct pending){target, ends, microseconds() + SL_TCP_WAIT_MS * 1000, 2000};
-        return check_client(-1, 0, pending);
+        return connect_container(-1, 0, pending);
     }
     if (bufferevent_socket_connect(ends[1].io, (struct sockaddr *)&target->address, target->size) ||
         (request.port && bufferevent_write(ends[1].io, &request, sizeof(request)))) release(ends);

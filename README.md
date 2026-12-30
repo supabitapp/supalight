@@ -102,6 +102,8 @@ Ports below 1024 work on every interface, as in `-p 80:80`. macOS refuses them o
 
 For TCP, the Mac looks up this VM's DHCP lease and opens a connection on the matching virtual bridge. Linux routes that connection to the published container through Docker's firewall. The route accepts traffic only from the Mac gateway and disappears when the port closes. If the lease or route is unavailable, or a burst exceeds the direct connection budget, Supalight uses virtio sockets. Applications may see different source addresses on the two paths.
 
+The budget is 256 direct connections, refilled at 48 a second. A new connection opens faster on virtio sockets and a large transfer runs many times faster on the direct route, so a storm of new connections stays on virtio sockets. The [path comparison](bench/README.md#published-tcp-ports) has the numbers.
+
 The build includes a small [Linux module](guest/flow.c) that restores segmentation information on large TCP packets from the virtual network. The guest keeps the bridge MTU and firewall in place. If the guest cannot load the module, Linux uses its usual packet processing. The module runs only in the VM.
 
 UDP forwarding keeps up to 512 peers per mapping and expires idle peers after 90 seconds. Packets can drop under load. The Mac only sends replies to clients that contacted the published port. On a Mac with several interfaces, a reply to a port published on every interface leaves from the address macOS routes it through.

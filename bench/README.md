@@ -103,6 +103,21 @@ docker --host "$host" pull --platform linux/arm64 node:22.23.3-bookworm-slim
 python3 bench/ports.py "Supalight=$host" --rounds 120 > ports.csv
 ```
 
+`bench/paths.py` compares the two TCP paths on one instance. It publishes one server on the default bridge, which the direct route serves, and one on an IPv6-only network, which always uses virtio sockets. It moves 1 GiB each way with a SHA-256 check and opens new HTTP connections one after another. Each reply carries the peer address the container saw, so the output shows which path every connection took. Run it with `DOCKER_HOST` set to the instance socket.
+
+On an Apple M5 Max with macOS 27.2.1, four virtual CPUs and the Mac in normal use, three rounds gave these ranges.
+
+| | Direct route | Virtio sockets |
+| --- | ---: | ---: |
+| 1 GiB download, MiB/s | 4,382 to 7,426 | 514 to 528 |
+| 1 GiB upload, MiB/s | 1,443 to 4,985 | 282 to 352 |
+| New connection, median | about 1.0 ms | 0.39 to 0.40 ms |
+| 1,000 new connections, per second | about 1,000 | 2,359 to 2,452 |
+
+The direct figures for new connections come from the first 100 connections of a run and from the 99th percentile of a mixed run, because the budget moves the rest to virtio sockets. Before the guest stopped asking the Mac to confirm each new virtio connection, that path ran at 1,768 to 2,001 connections a second.
+
+The budget of 256 direct connections and 48 more a second stays, for two reasons. A storm of new connections opens about 2.4 times faster on virtio sockets, so the budget sends it down the faster path. The second reason is unverified. The commit that added the budget gives none. A limit of the same kind elsewhere is explained by the Mac's packet filter table of 10,000 entries, which every program on the Mac shares. We could not read that table without root. We saw no Mac sockets left behind by 100 closed direct connections. The budget keeps direct connections below about 4,600 in any 90 seconds.
+
 ## Startup
 
 Use an existing test disk with the native image preloaded. Stop the instance before measuring it. Each trial starts the engine, checks for a successful Docker `/_ping`, waits for the start command to finish, then stops the engine. With `--first-container` it also completes a native bridge cycle before stopping. Both readiness and first-cycle times start at CLI launch. Repeat `--engine` with separate test instances to rotate the order. The script will start and stop each named instance repeatedly.
