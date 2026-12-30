@@ -364,7 +364,7 @@ def direct(out):
 def main():
     parser = argparse.ArgumentParser(description="Locate the cost of one Docker container cycle in a disposable VM.")
     parser.add_argument("out", type=Path, help="directory for raw samples and summary.md")
-    parser.add_argument("--cli", default=".build/compact/supalight")
+    parser.add_argument("--cli", default=".build/supalight")
     parser.add_argument("--rounds", type=int, default=180, help="matched Docker and direct cycles")
     parser.add_argument("--relay-rounds", type=int, default=90)
     parser.add_argument("--trace-cycles", type=int, default=20)
