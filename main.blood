@@ -1,7 +1,7 @@
 namespace supalight
 
 @derive(Copy)
-priv enum Health { Unbound, Ready, DockerDormant }
+priv enum Health { Unbound, Ready, DockerDormant, Parking }
 
 priv fn declared(head: str) -> Option<str> {
     let lines = head.split("\r\n")
@@ -33,6 +33,23 @@ priv fn ping_headers(text: str, jobs: bool) -> Option<Health> {
     .Some(health)
 }
 
+priv fn pong(text: str, jobs: bool) -> Option<Health> {
+    let .Ok(end) = try text.find("\r\n\r\n") else { return .None }
+    if text[end + 4..text.len()] != "OK" { return .None }
+    ping_headers(text[0..end], jobs)
+}
+
+priv fn verdict(text: str) -> Option<Health> {
+    if text == "sleeping\n" { return .Some(Health.Parking) }
+    let .Ok(line) = try text.find("\n") else { return .None }
+    let jobs = text[0..line] == "dormant"
+    if !jobs && text[0..line] != "docker" { return .None }
+    if text.len() - line > 8185 { return .None }
+    let .Some(health) = pong(text[line + 1..text.len()], jobs) else { return .None }
+    if jobs && health is .Ready { return .None }
+    .Some(health)
+}
+
 priv fn ping(path: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
     if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
     let fd = std.os.unix_connect_nonblocking(path) catch {
@@ -52,33 +69,32 @@ priv fn ping(path: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Cl
         let text = reply.to_str() ?? ""
         let .Ok(end) = try text.find("\r\n\r\n") else { continue }
         if text.len() < end + 6 { continue }
-        if text[end + 4..text.len()] != "OK" { break }
-        let .Some(health) = ping_headers(text[0..end], path.ends_with("/jobs.sock")) else { break }
+        let .Some(health) = pong(text, path.ends_with("/jobs.sock")) else { break }
         return health
     }
     fail std.sys.io(.Invalid, path)
 }
 
-priv fn status(home: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
-    let path = "$home/run.sock"
+priv fn probe(home: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let path = "$home/probe.sock"
+    if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
     let fd = std.os.unix_connect_nonblocking(path) catch {
-        e => { fail std.sys.io_of(e.code, path) },
+        e => {
+            if e.code == std.os.ENOENT { return .Unbound }
+            if e.code == std.os.ECONNREFUSED { return .Parking }
+            fail std.sys.io_of(e.code, path)
+        },
     }
     defer { std.sys.Net.close(move fd) ?? () }
-    std.sys.Net.send(fd, "\x00\x00\x00\x00")?
-    let legacy = "\x02\x00\x00\x15Invalid task request\n\x03\x00\x00\x7d"
     let reply = std.bytes.Bytes.new()
-    while reply.len() <= legacy.len() {
+    while reply.len() <= 8192 {
         let now = std.sys.Clock.now()
         if now >= deadline { fail std.sys.io(.TimedOut, path) }
         if std.sys.read_fd_within(fd.borrow().raw_fd(), path, mut reply, deadline - now, false)? != 0 { continue }
-        let state = reply.to_str() ?? ""
-        if state == "docker" { return ping("$home/docker.sock", deadline)? }
-        if state != "dormant" && state != legacy { break }
-        let jobs = ping("$home/jobs.sock", deadline)?
-        if jobs is .DockerDormant { return jobs }
-        if state == legacy && jobs is .Ready { return ping("$home/docker.sock", deadline)? }
-        break
+        if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
+        let text = reply.to_str() ?? ""
+        let .Some(health) = verdict(text) else { break }
+        return health
     }
     fail std.sys.io(.Invalid, path)
 }
@@ -104,7 +120,7 @@ priv fn remove_socket(path: str) needs { std.sys.Fs } fails { std.sys.IoError } 
 }
 
 priv fn locked(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.with_lock(path, .ExclusiveNonBlocking, || { false }) catch {
+    std.sys.Fs.with_lock(path, .SharedNonBlocking, || { false }) catch {
         e => {
             if e.kind is .WouldBlock { return true }
             fail e
@@ -297,6 +313,7 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
         remove_socket("$home/stop.sock")?
         remove_socket("$home/run.sock")?
         remove_socket("$home/jobs.sock")?
+        remove_socket("$home/probe.sock")?
         return true
     }
     let fd = std.sys.Unix.connect("$home/stop.sock")?
@@ -308,7 +325,10 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
     }
     let started = std.sys.Clock.now()
     while std.sys.Clock.now() - started < 30000000000 {
-        if !locked("$home/machine.lock")? { return true }
+        if !locked("$home/machine.lock")? {
+            remove_socket("$home/probe.sock")?
+            return true
+        }
         std.time.sleep(std.time.millis(20))
     }
     false
@@ -330,19 +350,32 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         return 0
     }
     if command == "status" {
-        if std.sys.Fs.exists("$home/sleep.lock")? && locked("$home/sleep.lock")? {
-            std.sys.Stdio.write_out("Sleeping at $host\n")?
-            return 0
-        }
         let deadline = std.sys.Clock.now() + 5000000000
-        let health = try status(home, deadline)
-        if health is .Ok(.DockerDormant) {
-            std.sys.Stdio.write_out("Jobs ready at unix://$home/jobs.sock (Docker dormant)\n")?
-            return 0
-        }
-        if health is .Ok(.Ready) {
-            std.sys.Stdio.write_out("Running at $host\n")?
-            return 0
+        let parked = false
+        loop {
+            let health = try probe(home, deadline)
+            if health is .Ok(.DockerDormant) {
+                std.sys.Stdio.write_out("Jobs ready at unix://$home/jobs.sock (Docker dormant)\n")?
+                return 0
+            }
+            if health is .Ok(.Ready) {
+                std.sys.Stdio.write_out("Running at $host\n")?
+                return 0
+            }
+            let asleep = std.sys.Fs.exists("$home/sleep.lock")? && locked("$home/sleep.lock")?
+            let now = std.sys.Clock.now()
+            if now >= deadline { break }
+            if asleep {
+                std.sys.Stdio.write_out("Sleeping at $host\n")?
+                return 0
+            }
+            let supervised = std.sys.Fs.exists("$home/docker.sock")?
+            if supervised && !parked && health is .Ok(.Unbound) {
+                std.sys.Stdio.eprintln("No status endpoint at $home/probe.sock. An older VM process may still be running.")
+            }
+            if !supervised || !(health is .Ok(.Parking)) || deadline - now <= 20000000 { break }
+            parked = true
+            std.time.sleep(std.time.millis(20))
         }
         std.sys.Stdio.write_out("Stopped or starting\n")?
         return 1
@@ -502,4 +535,22 @@ test "the host callback policy accepts only explicit ports or a named policy" {
     assert !valid_ports("01")
     assert !valid_ports("80,65536")
     assert !valid_ports("none,8080")
+}
+
+test "a status reply counts only when its token matches a complete answer" {
+    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+    let dormant = "HTTP/1.1 200 OK\r\nSupalight-Engine: dormant\r\nContent-Length: 2\r\n\r\nOK"
+    assert verdict("docker\n$ok") is .Some(.Ready)
+    assert verdict("dormant\n$dormant") is .Some(.DockerDormant)
+    assert verdict("sleeping\n") is .Some(.Parking)
+    assert verdict("dormant\n$ok") is .None
+    assert verdict("docker\n$dormant") is .None
+    assert verdict("docker\n${ok}K") is .None
+    assert verdict("docker\n${ok[0..39]}") is .None
+    assert verdict("docker$ok") is .None
+    assert verdict("running\n$ok") is .None
+    assert verdict("sleeping\n$ok") is .None
+    assert verdict("sleeping") is .None
+    assert verdict(ok) is .None
+    assert verdict("") is .None
 }

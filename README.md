@@ -184,7 +184,9 @@ By default, Supalight checks for work after 60 seconds without a connected clien
 
 When idle, the guest stops Docker if it is running and unmounts the disk. A small Blood process holds the Mac sockets open. The next connection to the Docker, jobs or task socket wakes the VM.
 
-`supalight status` checks readiness without waking a sleeping VM or starting Docker. It reports `Docker dormant` when the jobs API is ready and Docker hasn't started.
+`supalight status` checks readiness without waking a sleeping VM, starting Docker or resetting the idle timer. It reports `Docker dormant` when the jobs API is ready and Docker hasn't started.
+
+During a transition, the check can take up to five seconds. `Stopped or starting` (exit code 1) means the check couldn't confirm the VM's state. A running VM started by an older version can also give this result. To switch the VM to the new version, run `supalight stop` and then `supalight start` when you can interrupt your workloads. Save any job files and logs you need before stopping.
 
 Supalight can defer Docker on a new disk or after a verified clean, idle shutdown. It starts Docker at boot for older disks without that record, pending recovery, saved containers (even stopped ones), Swarm data or plugin state. Docker applies restart policies when it starts.
 
