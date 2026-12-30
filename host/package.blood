@@ -29,7 +29,6 @@ Package {
                 "ports.m",
                 "route.m",
                 "share.m",
-                "swap.m",
                 "transport.m",
             ]
             c_flags: ["-O2", "-std=c17", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"]

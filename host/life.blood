@@ -20,7 +20,7 @@ priv enum Step { Stay, Arm, Ask, Part }
 
 priv extern service Adapter {
     fn unix_socket(fd: i32) -> bool = "sl_unix_socket"
-    fn run(config: Configuration, mut life: Life, api: i32, stop: i32, tasks: i32, home: [u8], host_ports: [u8]) -> bool = "sl_run"
+    fn run(config: Configuration, mut life: Life, api: i32, stop: i32, home: [u8], host_ports: [u8]) -> bool = "sl_run"
     @objc("listen") fn listen(machine: Machine)
     @objc("part") fn part(machine: Machine)
     @objc("arm:") fn arm(machine: Machine, seconds: u32)

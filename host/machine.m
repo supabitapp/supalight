@@ -61,14 +61,12 @@ static NSUInteger answerEnd(NSData *reply) {
 @interface Machine : NSObject <VZVirtualMachineDelegate>
 @property(nonatomic) struct sl_life *life;
 @property(nonatomic) int api;
-@property(nonatomic) int tasks;
 @property(nonatomic) int status;
 @property(nonatomic) NSString *home;
-@property(nonatomic) NSDictionary<NSString *, NSNumber *> *nodes;
+@property(nonatomic) NSNumber *node;
 @property(nonatomic) NSMutableSet<Probe *> *probing;
 @property(nonatomic) unsigned connecting;
 @property(nonatomic) dispatch_source_t prober;
-@property(nonatomic) dispatch_source_t runner;
 @property(nonatomic) SLNetwork *network;
 @property(nonatomic) VZVirtioSocketDevice *device;
 @property(nonatomic) dispatch_source_t listener;
@@ -93,16 +91,13 @@ static NSUInteger answerEnd(NSData *reply) {
                               DISPATCH_TIME_FOREVER, 100 * NSEC_PER_MSEC);
 }
 
-- (void)accept:(int)client port:(uint32_t)port {
+- (void)accept:(int)client {
     sl_client_arrived(self.life);
     dispatch_block_t finished = ^{ sl_client_left(self.life, self); };
-    [self.device connectToPort:port completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
-        if (socket && port == 2375) sl_engine(client, socket, finished);
-        else if (socket) sl_forward(client, socket, finished);
-        else {
-            close(client);
-            finished();
-        }
+    [self.device connectToPort:2375 completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
+        if (socket) return sl_engine(client, socket, finished);
+        close(client);
+        finished();
     }];
 }
 
@@ -115,21 +110,20 @@ static NSUInteger answerEnd(NSData *reply) {
     close(client);
 }
 
-- (BOOL)kept:(NSString *)name {
-    NSNumber *node = socketNode([self.home stringByAppendingPathComponent:name]);
-    return node && [node isEqual:self.nodes[name]];
+- (NSNumber *)served {
+    return socketNode([self.home stringByAppendingPathComponent:@"docker.sock"]);
 }
 
-- (void)reply:(Probe *)probe state:(NSData *)state answer:(NSData *)answer {
+- (void)reply:(Probe *)probe answer:(NSData *)answer {
     if (probe.done) return;
     probe.done = YES;
-    BOOL ready = state && waiting(probe.client) && self.listener == probe.listener && [self kept:@"run.sock"] &&
-        [self kept:@"docker.sock"];
+    BOOL ready = answer && waiting(probe.client) && self.listener == probe.listener && self.node &&
+        [self.node isEqual:[self served]];
     if (!probe.timely) {
         close(probe.client);
     } else if (ready) {
-        struct iovec parts[] = {{(void *)state.bytes, state.length}, {"\n", 1}, {(void *)answer.bytes, answer.length}};
-        struct msghdr message = {.msg_iov = parts, .msg_iovlen = 3};
+        struct iovec parts[] = {{"docker\n", 7}, {(void *)answer.bytes, answer.length}};
+        struct msghdr message = {.msg_iov = parts, .msg_iovlen = 2};
         sendmsg(probe.client, &message, MSG_DONTWAIT);
         close(probe.client);
     } else {
@@ -142,32 +136,27 @@ static NSUInteger answerEnd(NSData *reply) {
 
 - (void)cut:(Probe *)probe {
     if (probe.reader) dispatch_source_cancel(probe.reader);
-    else [self reply:probe state:nil answer:nil];
+    else [self reply:probe answer:nil];
 }
 
-- (void)ask:(Probe *)probe port:(uint32_t)port then:(void (^)(NSData *))then {
-    if (self.connecting == SL_PROBES || ![self live:probe]) {
-        then(nil);
-        return;
-    }
+- (void)ask:(Probe *)probe {
+    if (self.connecting == SL_PROBES || ![self live:probe]) return [self reply:probe answer:nil];
     self.connecting++;
-    [self.device connectToPort:port completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
+    [self.device connectToPort:2375 completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
         self.connecting--;
         int ends[2];
         if (!socket || ![self live:probe] || socketpair(AF_UNIX, SOCK_STREAM, 0, ends)) {
             [socket close];
-            then(nil);
-            return;
+            return [self reply:probe answer:nil];
         }
         int relay = ends[0], local = ends[1];
-        BOOL state = port == 2379;
         NSMutableData *reply = [NSMutableData data];
         __block BOOL complete = NO, relayed = NO;
         __block int halves = 2;
         dispatch_block_t left = ^{
             if (--halves) return;
             probe.reader = nil;
-            then(complete ? reply : nil);
+            [self reply:probe answer:complete ? reply : nil];
         };
         dispatch_source_t reader = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, local, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(reader, ^{
@@ -175,8 +164,8 @@ static NSUInteger answerEnd(NSData *reply) {
             ssize_t count = recv(local, buffer, sizeof(buffer), MSG_DONTWAIT);
             if (count < 0 && (errno == EINTR || errno == EAGAIN)) return;
             if (count > 0) [reply appendBytes:buffer length:count];
-            NSUInteger end = state ? 0 : answerEnd(reply);
-            complete = count >= 0 && reply.length <= SL_ANSWER && (state ? !count : end && end == reply.length);
+            NSUInteger end = answerEnd(reply);
+            complete = count >= 0 && reply.length <= SL_ANSWER && end && end == reply.length;
             if (count <= 0 || end || reply.length > SL_ANSWER) dispatch_source_cancel(reader);
         });
         dispatch_source_set_cancel_handler(reader, ^{
@@ -190,11 +179,9 @@ static NSUInteger answerEnd(NSData *reply) {
             relayed = YES;
             left();
         };
-        if (state) sl_forward(relay, socket, finished);
-        else sl_engine(relay, socket, finished);
-        const char *request = state ? "\0\0\0\0" : SL_PING;
-        size_t size = state ? 4 : sizeof(SL_PING) - 1;
-        if (send(local, request, size, MSG_DONTWAIT) != (ssize_t)size) dispatch_source_cancel(reader);
+        sl_engine(relay, socket, finished);
+        size_t size = sizeof(SL_PING) - 1;
+        if (send(local, SL_PING, size, MSG_DONTWAIT) != (ssize_t)size) dispatch_source_cancel(reader);
     }];
 }
 
@@ -209,29 +196,16 @@ static NSUInteger answerEnd(NSData *reply) {
     dispatch_resume(probe.timer);
     [self.probing addObject:probe];
     if (self.probing.count == SL_PROBES) dispatch_suspend(self.prober);
-    [self ask:probe port:2379 then:^(NSData *state) {
-        if (state.length == 7 && !memcmp(state.bytes, "dormant", 7)) {
-            [self reply:probe state:state answer:nil];
-        } else if (state.length == 6 && !memcmp(state.bytes, "docker", 6)) {
-            [self ask:probe port:2375 then:^(NSData *answer) {
-                [self reply:probe state:answer ? state : nil answer:answer];
-            }];
-        } else {
-            [self reply:probe state:nil answer:nil];
-        }
-    }];
+    [self ask:probe];
 }
 
 - (void)listen {
     __weak Machine *weak = self;
-    self.listener = sl_listen(self.api, ^(int client) { [weak accept:client port:2375]; });
-    self.runner = sl_listen(self.tasks, ^(int client) { [weak accept:client port:2379]; });
+    self.listener = sl_listen(self.api, ^(int client) { [weak accept:client]; });
 }
 
 - (void)part {
     dispatch_source_cancel(self.listener);
-    dispatch_source_cancel(self.runner);
-    self.runner = nil;
     self.listener = nil;
     for (Probe *probe in self.probing.copy) [self cut:probe];
     [self.device connectToPort:2376 completionHandler:^(VZVirtioSocketConnection *socket, NSError *error) {
@@ -290,12 +264,7 @@ static NSUInteger answerEnd(NSData *reply) {
         self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(self.timer, ^{ [weak idleElapsed]; });
         dispatch_resume(self.timer);
-        NSMutableDictionary<NSString *, NSNumber *> *nodes = [NSMutableDictionary dictionary];
-        for (NSString *name in @[@"docker.sock", @"run.sock"]) {
-            NSNumber *node = socketNode([self.home stringByAppendingPathComponent:name]);
-            if (node) nodes[name] = node;
-        }
-        self.nodes = nodes;
+        self.node = [self served];
         self.probing = [NSMutableSet set];
         self.prober = sl_listen(self.status, ^(int client) { [weak probe:client]; });
         sl_relay_ready(self.life, self);
@@ -306,8 +275,7 @@ static NSUInteger answerEnd(NSData *reply) {
     if (self.timer) dispatch_source_cancel(self.timer);
     if (self.listener) dispatch_source_cancel(self.listener);
     if (self.control) dispatch_source_cancel(self.control);
-    if (self.runner) dispatch_source_cancel(self.runner);
-    for (Probe *probe in self.probing.copy) [self reply:probe state:nil answer:nil];
+    for (Probe *probe in self.probing.copy) [self reply:probe answer:nil];
     if (self.prober) dispatch_source_cancel(self.prober);
     int client;
     for (int left = SL_QUEUE; left && (client = accept(self.status, NULL, NULL)) >= 0; left--) [self turnAway:client];
@@ -349,7 +317,7 @@ static NSString *watchedShare(VZVirtualMachineConfiguration *config) {
     return nil;
 }
 
-bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api, int stop, int tasks,
+bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api, int stop,
             const uint8_t *homePath, size_t homeSize, const uint8_t *hostPorts, size_t hostPortsSize) {
     NSString *home = sl_text(homePath, homeSize), *policy = sl_text(hostPorts, hostPortsSize);
     NSString *endpoint = [home stringByAppendingPathComponent:@"probe.sock"];
@@ -360,7 +328,6 @@ bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api
     VZVirtualMachine *vm = [[VZVirtualMachine alloc] initWithConfiguration:config];
     vm.delegate = delegate;
     delegate.api = api;
-    delegate.tasks = tasks;
     delegate.status = status;
     delegate.home = home;
     delegate.life = life;

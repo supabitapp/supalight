@@ -35,26 +35,19 @@ def wait_for_sleep(cli):
     raise RuntimeError("Supalight did not sleep after the last client left")
 
 
-def wake_listeners(image):
+def wake_together():
     with contextlib.ExitStack() as clients:
-        def send(service, request):
+        pings = []
+        for _ in range(12):
             stream = clients.enter_context(socket.socket(socket.AF_UNIX))
             stream.settimeout(15)
-            stream.connect(os.path.join(os.environ["SUPALIGHT_HOME"], service + ".sock"))
-            stream.sendall(request)
-            return stream
-
-        ping = b"GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        task = image.encode() + b"\0none\0/bin/sh\0-c\0exit 37\0"
-        pings = [send("docker", ping) for _ in range(6)]
-        tasks = [send("run", len(task).to_bytes(4, "big") + task) for _ in range(6)]
+            stream.connect(os.environ["DOCKER_HOST"].removeprefix("unix://"))
+            stream.sendall(b"GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            pings.append(stream)
         for stream in pings:
             with http.client.HTTPResponse(stream) as reply:
                 reply.begin()
                 check(reply.status == 200 and reply.read() == b"OK", "Docker ping failed on wake")
-        for stream in tasks:
-            with stream.makefile("rb") as reply:
-                check(reply.read(4) == bytes([3, 0, 0, 37]), "Wrong task exit status on wake")
 
 
 def main(cli):
@@ -62,7 +55,6 @@ def main(cli):
     output(cli, "start")
     initial = boot_id()
     address = mac_address()
-    image = output("docker", "image", "inspect", "--format", "{{.Id}}", "alpine:3.23")
     name = output("docker", "run", "-d", "--rm", "alpine:3.23", "sleep", "120")
     try:
         time.sleep(2)
@@ -99,15 +91,11 @@ def main(cli):
           "Stopped container missing after wake")
     output("docker", "rm", stopped)
     wait_for_sleep(cli)
-    wake_listeners(image)
-    wait_for_sleep(cli)
-    task_boot = output(cli, "run", image, "sh", "-ec", "cat /proc/sys/kernel/random/boot_id; sleep 3")
-    check(task_boot != boots[0] and task_boot == boot_id(), "Task failed to wake or keep the VM awake")
+    wake_together()
     wait_for_sleep(cli)
     output(cli, "stop")
     check(not os.path.exists(os.environ["DOCKER_HOST"].removeprefix("unix://")),
           "Socket survived an explicit stop while asleep")
-    check(not os.path.exists(os.path.join(os.environ["SUPALIGHT_HOME"], "run.sock")), "Task socket survived stop")
 
 
 if __name__ == "__main__":

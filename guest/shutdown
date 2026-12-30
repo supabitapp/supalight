@@ -6,7 +6,6 @@ flock -n 3 || exit 0
 
 failed_shutdown() {
     echo "Guest shutdown failed, forcing power off" >&2
-    if [ -n "${written-}" ]; then rm -f "$marker" || :; fi
     sync || :
     poweroff -f
 }
@@ -57,31 +56,11 @@ cleanup_engine() {
     echo $$ >/sys/fs/cgroup/cgroup.procs
     stop_containers cleanup
     echo 1 >/sys/fs/cgroup/engine/cgroup.kill
-    /sbin/images unmount
+    awk '$5 == "/var/lib/docker" || index($5, "/var/lib/docker/") == 1 { print $5 }' /proc/self/mountinfo |
+        sort -r | while read -r path; do umount "$path"; done
 }
 
 state=${1-}
-stop tasks
-stop images
-if [ -d /sys/fs/cgroup/supalight ]; then
-    echo 1 >/sys/fs/cgroup/supalight/cgroup.kill
-    for _ in $(seq 250); do
-        grep -qx 'populated 0' /sys/fs/cgroup/supalight/cgroup.events && break
-        sleep .01
-    done
-    grep -qx 'populated 0' /sys/fs/cgroup/supalight/cgroup.events || state=failed
-    if [ "$state" != failed ] && ! timeout -k 1 8 /sbin/task-image unmount; then
-        echo "Image cleanup failed" >&2
-        state=failed
-    fi
-fi
-eligible=false
-if [ -s /run/current-mount ]; then
-    case "$state" in
-        dormant) eligible=true ;;
-        running) if [ "$(timeout 3 /sbin/idle engine)" = 1 ]; then eligible=true; fi ;;
-    esac
-fi
 if [ "$#" = 0 ]; then
     stop engine
 else
@@ -89,23 +68,14 @@ else
     read -r clean || clean=0
     if [ "$clean" = force ]; then
         echo "Owner requested termination of remaining Docker containers" >&2
-        eligible=false
         stop_containers force
         read -r clean || clean=0
     fi
     if [ "$clean" != 1 ]; then state=failed; fi
 fi
-if [ "$state" = failed ] || mountpoint -q /var/lib/docker; then
-    eligible=false
-    cleanup_engine
-fi
+if [ "$state" = failed ] || mountpoint -q /var/lib/docker; then cleanup_engine; fi
 stop rosettad
 stop udhcpc
-marker=/var/lib/supalight/engine-idle
-if "$eligible" && [ ! -e /run/docker.pid ] && [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
-    written=1
-    mkdir -p /var/lib/supalight && cp /run/current-mount "$marker" || echo "Cannot mark disk idle" >&2
-fi
 sync
 umount /var/lib
 trap - EXIT

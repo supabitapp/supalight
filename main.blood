@@ -1,7 +1,7 @@
 namespace supalight
 
 @derive(Copy)
-priv enum Health { Unbound, Ready, DockerDormant, Parking }
+priv enum Health { Unbound, Ready, Parking }
 
 priv fn declared(head: str) -> Option<str> {
     let lines = head.split("\r\n")
@@ -27,7 +27,6 @@ priv fn pong(text: str) -> bool {
 
 priv fn verdict(text: str) -> Option<Health> {
     if text == "sleeping\n" { return .Some(Health.Parking) }
-    if text == "dormant\n" { return .Some(Health.DockerDormant) }
     let .Ok(line) = try text.find("\n") else { return .None }
     if text[0..line] != "docker" || text.len() - line > 8185 || !pong(text[line + 1..text.len()]) { return .None }
     .Some(Health.Ready)
@@ -111,13 +110,12 @@ priv fn locked(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError }
     }
 }
 
-priv fn wait_for_client(api: std.os.BorrowedFd, stop: std.os.BorrowedFd, tasks: std.os.BorrowedFd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+priv fn wait_for_client(api: std.os.BorrowedFd, stop: std.os.BorrowedFd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     let read = std.sys.Interest.of(.Readable)
     std.sys.Poll.register_fd(mut poller, api, std.sys.Token { raw: 1 }, read)?
     std.sys.Poll.register_fd(mut poller, stop, std.sys.Token { raw: 2 }, read)?
-    std.sys.Poll.register_fd(mut poller, tasks, std.sys.Token { raw: 3 }, read)?
     let events: Vec<std.sys.PollEvent> = Vec.new()
     while std.sys.Poll.wait(mut poller, mut events, .None)? == 0 {}
     for event in events {
@@ -162,30 +160,21 @@ priv fn serve(home: str, record: str, move worker: std.sys.Command, move control
     defer { std.sys.Fs.remove(record_path) ?? () }
     let api_path = "$home/docker.sock"
     let stop_path = "$home/stop.sock"
-    let task_path = "$home/run.sock"
     remove_socket(api_path)?
     remove_socket(stop_path)?
-    remove_socket(task_path)?
     let api = std.sys.Unix.listen_with_mode(api_path, 128, 0o600)?
     defer { std.sys.Net.close(move api) ?? () }
     defer { std.sys.Fs.remove(api_path) ?? () }
     let stop = std.sys.Unix.listen_with_mode(stop_path, 4, 0o600)?
     defer { std.sys.Net.close(move stop) ?? () }
     defer { std.sys.Fs.remove(stop_path) ?? () }
-    let tasks = std.sys.Unix.listen_with_mode(task_path, 128, 0o600)?
-    defer { std.sys.Net.close(move tasks) ?? () }
-    defer { std.sys.Fs.remove(task_path) ?? () }
     disk(home)?
     if handoff.take() is .Some(fd) { std.sys.Fs.close(move fd)? }
     let _ = inherit(lock.borrow())?
     let api_fd = inherit(api.borrow())?
     let stop_fd = inherit(stop.borrow())?
-    let task_fd = inherit(tasks.borrow())?
     worker.args.push("$api_fd")
     worker.args.push("$stop_fd")
-    worker.args.push("$task_fd")
-    worker.args.push("--eager")
-    let eager = true
     worker.stdout = .Inherit
     worker.stderr = .Inherit
     loop {
@@ -194,12 +183,8 @@ priv fn serve(home: str, record: str, move worker: std.sys.Command, move control
             .Code { code: 2 } => (),
             _ => { return 1 },
         }
-        if eager {
-            let _ = worker.args.pop() ?? ""
-            eager = false
-        }
         let wake = std.sys.Fs.with_lock("$home/sleep.lock", .Exclusive, || {
-            wait_for_client(api.borrow(), stop.borrow(), tasks.borrow())?
+            wait_for_client(api.borrow(), stop.borrow())?
         })?
         if !wake { return 0 }
     }
@@ -270,7 +255,6 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
     if !locked("$home/machine.lock")? {
         remove_socket("$home/docker.sock")?
         remove_socket("$home/stop.sock")?
-        remove_socket("$home/run.sock")?
         remove_socket("$home/probe.sock")?
         std.sys.Fs.remove("$home/settings") ?? ()
         return true
@@ -293,21 +277,18 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
     false
 }
 
-priv struct Settings { cpus: u64, memory: u64, swap: u32, idle: u32, sync: str, ports: str, share: str, mode: str }
+priv struct Settings { cpus: u64, memory: u64, idle: u32, sync: str, ports: str, share: str, mode: str }
 
 priv enum Request { Accepted { settings: Settings }, Refused { reason: str } }
 
 priv fn Settings.record(s: Settings) -> str {
-    "SUPALIGHT_CPUS=${s.cpus}\nSUPALIGHT_MEMORY_MIB=${s.memory}\nSUPALIGHT_SWAP_MIB=${s.swap}\nSUPALIGHT_IDLE_SECONDS=${s.idle}\nSUPALIGHT_DISK_SYNC=${s.sync}\nSUPALIGHT_HOST_PORTS=${s.ports}\nSUPALIGHT_SHARE=${s.share}\nSUPALIGHT_SHARE_MODE=${s.mode}\n"
+    "SUPALIGHT_CPUS=${s.cpus}\nSUPALIGHT_MEMORY_MIB=${s.memory}\nSUPALIGHT_IDLE_SECONDS=${s.idle}\nSUPALIGHT_DISK_SYNC=${s.sync}\nSUPALIGHT_HOST_PORTS=${s.ports}\nSUPALIGHT_SHARE=${s.share}\nSUPALIGHT_SHARE_MODE=${s.mode}\n"
 }
 
 priv fn requested() -> Request needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let cpus = setting("SUPALIGHT_CPUS", 4)
     let memory = setting("SUPALIGHT_MEMORY_MIB", 4096)
     if cpus == 0 || memory < 512 || memory > 1048576 { return .Refused { reason: "Invalid CPU count or memory size" } }
-    let amount: Option<u32> = try std.num.parse_u32(std.sys.Env.var_non_empty("SUPALIGHT_SWAP_MIB") ?? "0")
-    let .Some(swap) = amount else { return .Refused { reason: "SUPALIGHT_SWAP_MIB must be a non-negative integer" } }
-    if swap > 8192 || swap % 2 != 0 { return .Refused { reason: "SUPALIGHT_SWAP_MIB must be an even number between 0 and 8192" } }
     let sync = std.sys.Env.var_non_empty("SUPALIGHT_DISK_SYNC") ?? "fsync"
     if sync != "fsync" && sync != "full" { return .Refused { reason: "SUPALIGHT_DISK_SYNC must be fsync or full" } }
     let seconds: Option<u32> = try std.num.parse_u32(std.sys.Env.var_non_empty("SUPALIGHT_IDLE_SECONDS") ?? "60")
@@ -322,7 +303,7 @@ priv fn requested() -> Request needs { std.sys.Env, std.sys.Fs } fails { std.sys
     if !share.is_empty() && (!share.starts_with("/") || share.contains("\n") || !(std.sys.Fs.stat(share)?.kind is .Dir)) {
         return .Refused { reason: "SUPALIGHT_SHARE must be an absolute path to a directory" }
     }
-    .Accepted { settings: Settings { cpus, memory, swap, idle, sync, ports, share, mode } }
+    .Accepted { settings: Settings { cpus, memory, idle, sync, ports, share, mode } }
 }
 
 priv fn conflict(active: str, wanted: str) -> Option<str> {
@@ -358,15 +339,22 @@ priv fn grants(record: str) -> str {
     "Host callback ports: $ports\nShared directory: $shared\n"
 }
 
-priv fn retired(command: str, option: Option<str>, cache_images: bool) -> Option<str> {
+priv fn retired(command: str, option: Option<str>, cache_images: bool, swap: bool) -> Option<str> {
     if command == "jobs" {
-        return .Some("The jobs socket was removed. Use the Docker socket from supalight socket for named containers, stdin and lifecycle commands, or supalight run for a foreground command. See Breaking changes in README.md.")
+        return .Some("The jobs socket was removed. Use docker with the Docker socket from supalight socket. See Breaking changes in README.md.")
     }
-    if command == "start" && option == .Some("--jobs") {
-        return .Some("start --jobs was removed. Run supalight start, then use the Docker socket or supalight run. See Breaking changes in README.md.")
+    if command == "run" {
+        return .Some("supalight run was removed. Use docker run --rm with the Docker socket from supalight socket. See Breaking changes in README.md.")
     }
-    if command == "start" && cache_images {
+    if command != "start" { return .None }
+    if option == .Some("--jobs") {
+        return .Some("start --jobs was removed. Run supalight start, then use the Docker socket. See Breaking changes in README.md.")
+    }
+    if cache_images {
         return .Some("SUPALIGHT_CACHE_IMAGES was removed. Unset it and add --device=supalight.dev/rosetta=cached to each trusted AMD64 container. See Breaking changes in README.md.")
+    }
+    if swap {
+        return .Some("SUPALIGHT_SWAP_MIB was removed. Unset it and give the VM the memory its jobs need with SUPALIGHT_MEMORY_MIB. See Breaking changes in README.md.")
     }
     .None
 }
@@ -377,7 +365,6 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         std.sys.Stdio.eprintln("SUPALIGHT_HOME must be an absolute path of at most 90 bytes")
         return 2
     }
-    if command == "run" { return run_image(home)? }
     if command == "socket" {
         std.sys.Stdio.write_out("$host\n")?
         return 0
@@ -388,10 +375,6 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         loop {
             let health = try probe(home, deadline)
             let effective = grants(std.sys.Fs.read_text("$home/settings") ?? "")
-            if health is .Ok(.DockerDormant) {
-                std.sys.Stdio.write_out("Running at $host (Docker dormant)\n$effective")?
-                return 0
-            }
             if health is .Ok(.Ready) {
                 std.sys.Stdio.write_out("Running at $host\n$effective")?
                 return 0
@@ -415,7 +398,9 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         return 1
     }
     let option = std.sys.Env.arg(1)
-    if retired(command, option, std.sys.Env.var_non_empty("SUPALIGHT_CACHE_IMAGES").is_some()) is .Some(guidance) {
+    let cache_images = std.sys.Env.var_non_empty("SUPALIGHT_CACHE_IMAGES").is_some()
+    let swap = std.sys.Env.var_non_empty("SUPALIGHT_SWAP_MIB").is_some()
+    if retired(command, option, cache_images, swap) is .Some(guidance) {
         std.sys.Stdio.eprintln(guidance)
         return 2
     }
@@ -423,7 +408,7 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
     let force = option == .Some("--force") && std.sys.Env.arg(2).is_none()
     let stopping = command == "stop" && (option.is_none() || force)
     if command != "serve" && !start && !stopping {
-        std.sys.Stdio.write_out("Usage: supalight start | status | socket | stop [--force] | run [--network=MODE] IMAGE COMMAND [ARG...]\n")?
+        std.sys.Stdio.write_out("Usage: supalight start | status | socket | stop [--force]\n")?
         return if command == "help" { 0 } else { 2 }
     }
     if !std.sys.Fs.exists(home)? {
@@ -456,7 +441,7 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         let worker = std.sys.command(std.path.join(directory, "supalight-vm"))
         worker.args = [
             home.clone(), "${settings.cpus}", "${settings.memory}", settings.sync.clone(), "${settings.idle}",
-            settings.ports.clone(), settings.share.clone(), settings.mode.clone(), "${settings.swap}",
+            settings.ports.clone(), settings.share.clone(), settings.mode.clone(),
         ]
         let control = control_lock(home, option)?
         return serve(home, record, move worker, move control)?
@@ -536,10 +521,8 @@ test "the host callback policy accepts only explicit ports or a named policy" {
 test "a status reply counts only when its token matches a complete answer" {
     let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
     assert verdict("docker\n$ok") is .Some(.Ready)
-    assert verdict("dormant\n") is .Some(.DockerDormant)
     assert verdict("sleeping\n") is .Some(.Parking)
-    assert verdict("dormant\n$ok") is .None
-    assert verdict("dormant") is .None
+    assert verdict("dormant\n") is .None
     assert verdict("docker\n") is .None
     assert verdict("docker\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\nOK") is .None
     assert verdict("docker\nHTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\nOK") is .None
@@ -554,16 +537,18 @@ test "a status reply counts only when its token matches a complete answer" {
 }
 
 test "retired commands explain where their use moved" {
-    assert retired("jobs", .None, false).unwrap_or("").contains("supalight socket")
-    assert retired("start", .Some("--jobs"), false).unwrap_or("").contains("supalight start")
-    assert retired("start", .None, true).unwrap_or("").contains("--device=supalight.dev/rosetta=cached")
-    assert retired("start", .None, false) is .None
-    assert retired("stop", .Some("--force"), true) is .None
-    assert retired("status", .None, true) is .None
+    assert retired("jobs", .None, false, false).unwrap_or("").contains("supalight socket")
+    assert retired("run", .Some("alpine"), false, false).unwrap_or("").contains("docker run --rm")
+    assert retired("start", .Some("--jobs"), false, false).unwrap_or("").contains("supalight start")
+    assert retired("start", .None, true, false).unwrap_or("").contains("--device=supalight.dev/rosetta=cached")
+    assert retired("start", .None, false, true).unwrap_or("").contains("SUPALIGHT_MEMORY_MIB")
+    assert retired("start", .None, false, false) is .None
+    assert retired("stop", .Some("--force"), true, true) is .None
+    assert retired("status", .None, true, true) is .None
 }
 
 test "a repeated start names every setting that differs from the active instance" {
-    let active = Settings { cpus: 4, memory: 4096, swap: 0, idle: 60, sync: "fsync", ports: "all", share: "", mode: "ro" }
+    let active = Settings { cpus: 4, memory: 4096, idle: 60, sync: "fsync", ports: "all", share: "", mode: "ro" }
     let record = active.record()
     assert conflict(record, record) is .None
     let closed = Settings { ports: "none", ..active.clone() }.record()
@@ -579,7 +564,7 @@ test "a repeated start names every setting that differs from the active instance
 }
 
 test "status describes the grants in the active record" {
-    let open = Settings { cpus: 4, memory: 4096, swap: 0, idle: 60, sync: "fsync", ports: "all", share: "", mode: "ro" }
+    let open = Settings { cpus: 4, memory: 4096, idle: 60, sync: "fsync", ports: "all", share: "", mode: "ro" }
     assert grants(open.record()) == "Host callback ports: all\nShared directory: none\n"
     assert grants(Settings { ports: "3000,8080", share: "/work", ..open.clone() }.record()) == "Host callback ports: 3000,8080\nShared directory: /work (read-only)\n"
     assert grants(Settings { ports: "none", share: "/work", mode: "rw", ..open.clone() }.record()) == "Host callback ports: none\nShared directory: /work (read and write)\n"

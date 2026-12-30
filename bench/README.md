@@ -60,27 +60,6 @@ python3 bench/cycles.py "Supalight=$host" --arm64-node > control.csv
 python3 bench/cycles.py "Supalight=$host" --cache-for Supalight > cached.csv
 ```
 
-## One-shot tasks
-
-Compare a complete `run.sock` exchange with a Docker create, start, wait and remove cycle. Both paths run the same command directly, with the image entrypoint disabled. Each task opens a new connection, receives the exit code and waits for EOF. The Docker client reuses its HTTP connection. The two interfaces provide different lifecycle guarantees.
-
-```sh
-python3 bench/tasks.py "$host" --rounds 60 > tasks.csv
-python3 bench/tasks.py "$host" --cli .build/supalight --rounds 30 > commands.csv
-```
-
-The socket test resolves image IDs before timing. The CLI test times the full command, including process startup and tag resolution. Both include a second workload that checks for a clean filesystem, writes and reads the round number, then exits with code 37. Add `--node` after pulling the ARM64 Node image. Pass additional Docker sockets as `NAME=unix:///absolute/path` after the instance socket. Use the same CPU and memory limits for each VM and omit round zero from warm statistics.
-
-To measure first use, stop the test instance and supply its home explicitly. The [first-task benchmark](first_task.py) starts the instance, then times two tasks from each image by tag and alternates which image goes first. The first task from an image mounts its files for this boot and can [reuse a view](../guest/images/images.go) from an earlier boot. The timers exclude VM startup and shutdown.
-
-```sh
-.build/supalight stop
-python3 bench/first_task.py "${SUPALIGHT_HOME:-$HOME/.supalight}" \
-  --engine updated .build/supalight --rounds 12 > first-task.csv
-```
-
-Pass another `--engine NAME CLI` to compare two builds on the same disk. Use a multiple of four rounds for a balanced two-build comparison.
-
 ## Where one Docker cycle goes
 
 One command boots a disposable instance in a new home under `/tmp`, measures an Alpine `/bin/true` cycle three ways and stops the instance. It needs registry access for `alpine:3.23` and `python:3.14-alpine`, the default four CPUs and 4 GiB, and about 30 seconds after the pulls.
@@ -155,19 +134,6 @@ docker --host "$host" run --rm --pull=never --platform linux/arm64 --shm-size 38
   alpine:3.23 sh -ec 'dd if=/dev/urandom of=/dev/shm/data bs=1M count=256 2>/dev/null; wc -c </dev/shm/data; sleep 5'
 ```
 
-### Memory with a service running
-
-Use a stopped test instance with Alpine already on disk. The script leaves one container running while each job writes random data to shared memory, checks the byte count and reads it back to verify the digest. It checks the service and boot ID after every job. The timer includes the Docker CLI. Sampling every 50 ms can miss a short peak and adds up to one sample interval to the duration.
-
-```sh
-home=${SUPALIGHT_HOME:-$HOME/.supalight}
-for resident in 128 1024 1024 128; do
-  SUPALIGHT_SWAP_MIB=1024 .build/supalight start
-  python3 bench/paging.py "$home" --resident-mib "$resident" --rounds 4
-  .build/supalight stop
-done
-```
-
 ## M5 Max results
 
 These tests ran on an 18-core M5 Max with 128 GiB and macOS 27.2.1 (26B131). The guest ran Alpine's packaged Linux 7.3.11 kernel, Docker Engine 29.10.2 with embedded containerd, and crun 1.32. These results predate the [kernel Supalight builds from source](../README.md#kernel-maintenance) and have not been repeated on it.
@@ -191,54 +157,9 @@ Run both builds with different `SUPALIGHT_HOME` directories and the same CPU and
 python3 bench/cycles.py "baseline=$baseline" "updated=$updated" --native-only --rounds 90
 ```
 
-### Warm managed jobs
-
-This section and the next measured the jobs API, a second container endpoint that Supalight has since [removed](../README.md#breaking-changes). The results stay for comparison with [one-shot tasks](#arm64-commands). The current scripts cannot reproduce them.
-
-The [job and Docker samples](results/jobs.csv) cover [the same build](https://github.com/supabitapp/supalight/commit/8402d69e94a35b9ff2ede39ec34b6954c610f93d) with two CPUs and 8 GiB. The two endpoints shared a VM. A third endpoint in a separate VM participated in the rotation. The CSV contains both Supalight endpoints. Each row below pools two 90-round passes with the initial endpoint order reversed. Times are milliseconds, excluding round zero in each pass.
-
-| Command | Network | Jobs median | Jobs p95 | Docker median | Docker p95 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `/bin/true` | Bridge | 3.01 | 4.34 | 44.57 | 64.83 |
-| `/bin/true` | Shared | 2.38 | 3.88 | 28.55 | 46.48 |
-| Write, read and exit 37 | Bridge | 3.09 | 4.68 | 44.41 | 70.96 |
-| Write, read and exit 37 | Shared | 2.52 | 3.97 | 28.48 | 46.38 |
-| Node | Bridge | 13.45 | 17.24 | 54.66 | 74.21 |
-| Node | Shared | 12.94 | 17.23 | 38.94 | 56.77 |
-
-All six cases use separate create, start, wait and remove requests. Jobs retain files across starts but lose them on VM shutdown. Use full Docker when you need persistent container state, mounts, published ports or resource limits.
-
-### First job after boot
-
-The [first-use comparison](results/first-job.csv) alternated the [previous build](https://github.com/supabitapp/supalight/commit/4cbd2b2a0960fabb00560ffae5d2def5155a41be) and [direct image preparation](https://github.com/supabitapp/supalight/commit/8402d69e94a35b9ff2ede39ec34b6954c610f93d) over 24 boots. The VM had two CPUs and 8 GiB. Both images were already unpacked. Each median covers six bridge cycles in milliseconds.
-
-| First use of an image | Jobs service | Previous | Updated |
-| --- | --- | ---: | ---: |
-| Alpine | Starts with this job | 63.17 | 25.26 |
-| Node | Starts with this job | 106.50 | 63.74 |
-| Alpine | Already running | 35.83 | 11.25 |
-| Node | Already running | 67.15 | 42.17 |
-
-The updated build asks containerd for a read-only view of the existing layers. Images that still need unpacking take a different path and can take longer.
-
-### ARM64 commands
-
-The following command, HTTP and memory results use the [split CLI and worker](https://github.com/supabitapp/supalight/commit/faffd857d63f0acf9725180a129d0f5b9c077324) with two virtual CPUs and 8 GiB. The command and HTTP tests rotated with another engine on this Mac. Their CSVs contain only this instance's rows. The tables show warm times in milliseconds.
-
-The [socket tests](results/tasks.csv) used 60 rounds per case. The task socket runs one command and discards its filesystem. The Docker API creates a managed container, starts it, waits for exit, then removes it. Both paths used the same image IDs. The first task on a new VM took 39.2 ms to prepare the Alpine image and run `/bin/true` on a bridge. That observation is in round zero.
-
-| Workload | Network | Task median | Task p95 | Docker median | Docker p95 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `/bin/true` | Bridge | 1.92 | 2.13 | 48.77 | 54.98 |
-| `/bin/true` | Shared | 1.44 | 1.56 | 36.65 | 54.70 |
-| Write, read and exit 37 | Bridge | 2.14 | 2.30 | 48.21 | 56.28 |
-| Write, read and exit 37 | Shared | 1.73 | 1.93 | 36.71 | 46.59 |
-| Node | Bridge | 11.03 | 12.18 | 57.82 | 67.99 |
-| Node | Shared | 10.45 | 11.34 | 45.63 | 51.25 |
-
-The [CLI tests](results/commands.csv) include process startup and tag lookup. Across 30 rounds on the bridge, the write-and-read command took a median 9.12 ms with `supalight run` and 57.74 ms with `docker run --rm`. The Node command took 19.58 ms and 67.86 ms respectively.
-
 ### HTTP over Mac loopback
+
+The HTTP and memory results use the [split CLI and worker](https://github.com/supabitapp/supalight/commit/faffd857d63f0acf9725180a129d0f5b9c077324) with two virtual CPUs and 8 GiB. The HTTP test rotated with another engine on this Mac. Its CSV contains only this instance's rows. The table shows warm times in milliseconds.
 
 The [HTTP samples](results/ports.csv) include two 200-round passes with the initial engine order reversed. The table pools both passes after excluding each warmup. Upload timing varied across passes. The medians were 2.16 ms and 1.82 ms.
 
@@ -251,18 +172,7 @@ The [HTTP samples](results/ports.csv) include two 200-round passes with the init
 
 ### Memory and wake
 
-In [one allocation test](results/footprint-m5-max.csv), macOS charged the three Supalight processes a combined 494 MiB after running Alpine. Writing 256 MiB into a container's shared memory raised the footprint to 759 MiB. It stayed near 760 MiB after the container exited. With the default 60-second idle setting, the VM worker and virtualization service exited and the remaining listener used 1.47 MiB. The next `supalight run` woke the VM, resolved the Alpine tag and printed the architecture in 546 ms. That last time is a single observation.
-
-### Paging with a service running
-
-In [16 jobs across four fresh boots](results/paging.csv), each container wrote and verified 768 MiB under a 1 GiB total limit. The VM had four CPUs, 4 GiB of RAM and 1 GiB of host-backed swap in both cases. The resident limit determined whether the job used the pool. Each boot ran four jobs. The second pair of boots reversed the order.
-
-| Resident limit | Median swap peak | Median job time | Median peak Mac footprint | Median footprint 3 s after exit |
-| ---: | ---: | ---: | ---: | ---: |
-| 1024 MiB | 0 MiB | 5.77 s | 1274 MiB | 1274 MiB |
-| 128 MiB | 644 MiB | 6.19 s | 1325 MiB | 676 MiB |
-
-The smaller resident limit saved about 597 MiB three seconds after exit. Jobs took 7% longer and peak Mac memory rose by 52 MiB. This test forces paging. Enabling the pool alone does not force Linux to move ordinary resident pages into it.
+In [one allocation test](results/footprint-m5-max.csv), macOS charged the three Supalight processes a combined 494 MiB after running Alpine. Writing 256 MiB into a container's shared memory raised the footprint to 759 MiB. It stayed near 760 MiB after the container exited. With the default 60-second idle setting, the VM worker and virtualization service exited and the remaining listener used 1.47 MiB.
 
 ## M5 Pro results
 

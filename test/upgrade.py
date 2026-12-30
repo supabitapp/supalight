@@ -18,6 +18,11 @@ def survives(docker, images, earlier):
     for image in images:
         check(image in listed, f"{image} is missing from {listed}")
         docker("rm", docker("create", "--pull=never", image, "true"))
+    ctr = "ctr -a /run/docker/containerd/containerd.sock -n moby"
+    left = docker("run", "--rm", "--pull=never", "--privileged", "--pid=host", IMAGE, "nsenter", "-t", "1", "-m", "--",
+                  "sh", "-c", f"ls -d /var/lib/supalight 2>/dev/null; {ctr} snapshots ls | grep ^/run/tasks/; "
+                  f"{ctr} leases ls -q | grep -e ^/run/tasks/ -e ^supalight-; true")
+    check(not left, f"the removed run command left {left!r}")
     known = docker("run", "--rm", "--pull=never", "-v", "fixture:/data:ro", IMAGE, "cat", "/data/known")
     check(known == "fixture-volume-v1", f"the volume holds {known!r}")
     check(docker("inspect", "-f", "{{.State.Status}}", "stopped") == "exited", "the stopped container is not stopped")

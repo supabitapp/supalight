@@ -1,5 +1,4 @@
 import os
-import platform
 import struct
 import subprocess
 import sys
@@ -85,50 +84,18 @@ def repeated_start():
 
 def retired():
     subprocess.run([sys.argv[1], "stop"], check=True, timeout=35)
-    image = "sha256:" + "0" * 64
+    moved = {"SUPALIGHT_CACHE_IMAGES": "--device=supalight.dev/rosetta=cached", "SUPALIGHT_SWAP_MIB": "SUPALIGHT_MEMORY_MIB"}
     for active in (False, True):
-        result = start(SUPALIGHT_CACHE_IMAGES=image)
-        reason = result.stderr
-        if (result.returncode != 2 or result.stdout or reason.count("\n") != 1 or
-                "SUPALIGHT_CACHE_IMAGES was removed" not in reason or "--device=supalight.dev/rosetta=cached" not in reason):
-            raise RuntimeError(f"retired setting accepted or unexplained: {result!r}")
+        for name, instead in moved.items():
+            result = start(**{name: "1024"})
+            reason = result.stderr
+            if (result.returncode != 2 or result.stdout or reason.count("\n") != 1 or
+                    f"{name} was removed" not in reason or instead not in reason):
+                raise RuntimeError(f"retired setting accepted or unexplained: {result!r}")
         if not active:
             if status() != ["Stopped or starting"]:
                 raise RuntimeError("a retired setting started the VM")
             subprocess.run([sys.argv[1], "start"], check=True, timeout=35, stdout=subprocess.DEVNULL)
-
-
-def swap():
-    for value in ("-2", "abc", "3", "8194"):
-        result = subprocess.run([sys.argv[1], "start"], capture_output=True, timeout=35,
-                                env={**os.environ, "SUPALIGHT_SWAP_MIB": value})
-        if result.returncode != 2 or b"SUPALIGHT_SWAP_MIB" not in result.stderr:
-            raise RuntimeError(f"Invalid swap size accepted: {value}")
-    sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-version"], text=True)
-    if any(int(version.split(".")[0]) < 27 for version in (platform.mac_ver()[0], sdk)):
-        return
-    restart(SUPALIGHT_SWAP_MIB="512")
-    service = docker("run", "--rm", "-d", IMAGE, "sleep", "120")
-    try:
-        boot = ("exec", service, "cat", "/proc/sys/kernel/random/boot_id")
-        initial = docker(*boot)
-        for _ in range(2):
-            docker("run", "--rm", "--memory=64m", "--memory-swap=384m", "--shm-size=224m", IMAGE,
-                   "sh", "-ec", """
-                set -o pipefail
-                test "$(cat /sys/fs/cgroup/memory.swap.max)" = 335544320
-                dd if=/dev/urandom bs=1M count=192 2>/dev/null | tee /dev/shm/data | sha256sum >/tmp/digest
-                test "$(stat -c %s /dev/shm/data)" = 201326592
-                test "$(cat /sys/fs/cgroup/memory.swap.current)" -gt 100000000
-                test "$(sha256sum </dev/shm/data)" = "$(cat /tmp/digest)"
-            """)
-            if docker(*boot) != initial:
-                raise RuntimeError("VM restarted while paging")
-    finally:
-        docker("rm", "-f", service)
-    restart()
-    if "/dev/slmem" in docker("run", "--rm", IMAGE, "cat", "/proc/swaps"):
-        raise RuntimeError("Swap stayed enabled after restarting without it")
 
 
 def sharing():
@@ -163,4 +130,3 @@ if __name__ == "__main__":
     repeated_start()
     host_ports()
     sharing()
-    swap()

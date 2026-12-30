@@ -13,7 +13,8 @@ import threading
 import time
 from pathlib import Path
 
-from tasks import IMAGE, check, docker
+from idle import check
+from network import IMAGE, docker
 
 NODE = "node:22.23.3-bookworm-slim"
 WATCH = """

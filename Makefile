@@ -16,7 +16,7 @@ host: .build/supalight .build/supalight-vm
 	mv $@.tmp $@
 
 guest: .build/guest/.ready
-.build/guest/.ready: $(wildcard guest/* guest/images/*) .build/stream/linux/libstream.a $(STREAM_NATIVE)
+.build/guest/.ready: $(wildcard guest/*) .build/stream/linux/libstream.a $(STREAM_NATIVE)
 	mkdir -p $(@D)
 	docker buildx build --platform linux/arm64 --build-context stream=stream --build-context blood=.build/stream/linux \
 		--output type=local,dest=$(@D)/../export guest

@@ -8,8 +8,10 @@ import tempfile
 import urllib.parse
 from pathlib import Path
 
+from idle import check
+from network import IMAGE, docker
+from settings import restart
 from streams import get
-from tasks import IMAGE, check, docker, run
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 from cycles import Engine
@@ -21,13 +23,13 @@ SERVICE = ["sh", "-ec", "trap 'exit 0' TERM; while :; do sleep .1; done"]
 def check_sockets():
     home = Path(os.environ["SUPALIGHT_HOME"])
     found = sorted(path.name for path in home.iterdir() if path.is_socket())
-    check(found == ["docker.sock", "probe.sock", "run.sock", "stop.sock"], f"unexpected sockets: {found}")
+    check(found == ["docker.sock", "probe.sock", "stop.sock"], f"unexpected sockets: {found}")
     for name in found:
         check((home / name).stat().st_mode & 0o777 == 0o600, f"{name} must be private")
 
 
 def check_retired(cli):
-    for args in (["jobs"], ["start", "--jobs"]):
+    for args in (["jobs"], ["start", "--jobs"], ["run", IMAGE, "true"]):
         result = subprocess.run([cli, *args], capture_output=True, timeout=10)
         guidance = result.stderr.decode()
         check(result.returncode == 2 and not result.stdout and guidance.count("\n") == 1 and
@@ -115,14 +117,28 @@ def check_compose(api, actions):
         shutil.rmtree(project)
 
 
-def check_tasks_stay_private():
-    before = docker("ps", "-aq", "--no-trunc")
-    start = docker("info", "--format", "{{.SystemTime}}")
-    out, _ = run(IMAGE, "echo", "task")
-    check(out == b"task\n", "task lost its output")
-    end = docker("info", "--format", "{{.SystemTime}}")
-    recorded = docker("events", "--since", start, "--until", end, "--filter", "type=container")
-    check(not recorded and docker("ps", "-aq", "--no-trunc") == before, f"a task appeared in Docker: {recorded}")
+def check_limits(service):
+    mib = 1024 * 1024
+    fields = "{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.PidsLimit}}"
+    config = docker("inspect", "-f", fields, service)
+    check(config == f"{64 * mib} {96 * mib} 48", f"wrong Docker limits: {config}")
+    limits = docker("exec", service, "cat", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.swap.max",
+                    "/sys/fs/cgroup/pids.max")
+    check(limits == f"{64 * mib}\n{32 * mib}\n48", f"wrong service limits: {limits}")
+
+
+def check_service():
+    service = docker("run", "-d", "--pull=never", "--restart=always", IMAGE,
+                     "sh", "-ec", "trap 'exit 0' TERM; sleep 120 & wait")
+    try:
+        docker("exec", service, "sh", "-ec", "echo saved >/proof")
+        docker("update", "--memory=64m", "--memory-swap=96m", "--pids-limit=48", service)
+        check_limits(service)
+        restart()
+        check(docker("exec", service, "cat", "/proof") == "saved", "service did not resume with its files")
+        check_limits(service)
+    finally:
+        docker("rm", "-f", service)
 
 
 def main(cli):
@@ -131,7 +147,7 @@ def main(cli):
         check_cli_container(api, actions)
         check_api_container(api, actions)
         check_compose(api, actions)
-    check_tasks_stay_private()
+    check_service()
 
 
 if __name__ == "__main__":

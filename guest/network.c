@@ -8,7 +8,6 @@
 #include <event2/event.h>
 #include <fcntl.h>
 #include <json-c/json.h>
-#include <limits.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/vm_sockets.h>
 #include <poll.h>
@@ -209,14 +208,10 @@ static void accept_stream(struct evconnlistener *listener, int fd, struct sockad
         (request.port && bufferevent_write(ends[1].io, &request, sizeof(request)))) release(ends);
 }
 
-enum phase { DORMANT, STARTING, RUNNING, FAILED };
-
 struct supervisor {
     struct event_base *loop;
-    char **args;
-    enum phase phase;
     pid_t daemon;
-    pid_t probe;
+    int running;
     int owner;
 };
 
@@ -310,55 +305,14 @@ static void reap(int sig, short events, void *ctx) {
     (void)sig;
     (void)events;
     struct supervisor *s = ctx;
-    int status;
     pid_t pid;
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-        if (pid == s->daemon) {
-            s->daemon = 0;
-        } else if (pid == s->probe) {
-            s->probe = 0;
-            if (WIFEXITED(status) && !WEXITSTATUS(status)) {
-                s->phase = RUNNING;
-                continue;
-            }
-            fprintf(stderr, "Docker did not answer its startup ping\n");
-        } else {
-            continue;
-        }
-        s->phase = FAILED;
+    while ((pid = waitpid(-1, NULL, WNOHANG)) > 0) {
+        if (pid != s->daemon) continue;
+        s->daemon = 0;
+        s->running = 0;
         event_base_loopbreak(s->loop);
         return;
     }
-}
-
-static void activate(int fd, short events, void *ctx) {
-    (void)events;
-    struct supervisor *s = ctx;
-    if (unlink("/run/docker.waiting")) goto fail;
-    s->phase = STARTING;
-    s->daemon = fork();
-    if (!s->daemon) {
-        char pid[32];
-        snprintf(pid, sizeof(pid), "%d", getpid());
-        if (dup2(fd, 3) < 0 || syscall(SYS_close_range, 4, ~0U, 0) ||
-            setenv("LISTEN_FDS", "1", 1) || setenv("LISTEN_PID", pid, 1)) _exit(1);
-        signal(SIGPIPE, SIG_DFL);
-        execvp(*s->args, s->args);
-        perror("start dockerd");
-        _exit(1);
-    }
-    close(fd);
-    if (s->daemon < 0) goto fail;
-    s->probe = fork();
-    if (!s->probe) {
-        if (syscall(SYS_close_range, 3, ~0U, 0)) _exit(1);
-        execl("/sbin/idle", "idle", "ready", NULL);
-        _exit(1);
-    }
-    if (s->probe > 0) return;
-fail:
-    s->phase = FAILED;
-    event_base_loopbreak(s->loop);
 }
 
 static int64_t stop_timeout(const char *id, json_object *grants) {
@@ -407,7 +361,7 @@ static int64_t container_stop_timeout(json_object *grants) {
 static int wait_engine(const struct supervisor *s, int fd, int gate, json_object *grants) {
     struct pollfd events[] = {{.fd = fd, .events = POLLIN}, {.fd = gate, .events = POLLIN},
                               {.fd = s->owner, .events = POLLIN}};
-    int seconds = s->phase == RUNNING ? 20 : 2;
+    int seconds = s->running ? 20 : 2;
     int64_t elapsed = 0, limit = 0;
     for (;;) {
         int rc = poll(events, elapsed ? 3 : 1, seconds * 1000);
@@ -425,7 +379,7 @@ static int wait_engine(const struct supervisor *s, int fd, int gate, json_object
             events[2].fd = -1;
             continue;
         }
-        if (s->phase != RUNNING || gate < 0) return 0;
+        if (!s->running || gate < 0) return 0;
         siginfo_t stopped = {0};
         if (waitid(P_PID, s->daemon, &stopped, WSTOPPED | WNOHANG | WNOWAIT) || stopped.si_pid) return 0;
         elapsed += seconds;
@@ -443,7 +397,7 @@ static int wait_engine(const struct supervisor *s, int fd, int gate, json_object
 }
 
 static int stop_engine(const struct supervisor *s, int gate) {
-    if (s->daemon <= 0) return s->phase == DORMANT;
+    if (s->daemon <= 0) return 0;
     struct pollfd p = {.fd = syscall(SYS_pidfd_open, s->daemon, 0), .events = POLLIN};
     if (p.fd < 0 || poll(&p, 1, 0) || syscall(SYS_pidfd_send_signal, p.fd, SIGTERM, NULL, 0)) return 0;
     json_object *grants = json_object_new_object();
@@ -455,14 +409,12 @@ static int stop_engine(const struct supervisor *s, int gate) {
         return 0;
     }
     int status;
-    return waitpid(s->daemon, &status, 0) == s->daemon && s->phase == RUNNING &&
+    return waitpid(s->daemon, &status, 0) == s->daemon && s->running &&
         WIFEXITED(status) && !WEXITSTATUS(status);
 }
 
 static int finish(struct supervisor *s) {
-    const char *state = s->phase == DORMANT ? "dormant" : s->phase == RUNNING ? "running" : "failed";
-    if (s->phase == FAILED) fprintf(stderr, "Docker engine or relay stopped unexpectedly\n");
-    if (s->probe > 0) kill(s->probe, SIGKILL);
+    if (!s->running) fprintf(stderr, "Docker engine or relay stopped unexpectedly\n");
     signal(SIGCHLD, SIG_DFL);
     if (s->owner >= 0) s->owner = dup2(s->owner, STDIN_FILENO);
     syscall(SYS_close_range, 3, ~0U, 0);
@@ -472,7 +424,7 @@ static int finish(struct supervisor *s) {
     child = fork();
     if (!child) {
         if (dup2(pair[1], STDIN_FILENO) < 0 || syscall(SYS_close_range, 3, ~0U, 0)) _exit(1);
-        execl("/sbin/shutdown", "shutdown", state, NULL);
+        execl("/sbin/shutdown", "shutdown", s->running ? "running" : "failed", NULL);
         _exit(1);
     }
     close(pair[1]);
@@ -490,50 +442,20 @@ emergency:
     fprintf(stderr, "Guest cleanup failed, forcing power off\n");
     if (child > 0) kill(child, SIGKILL);
     if (s->daemon > 0) stop_engine(s, -1);
-    unlink("/var/lib/supalight/engine-idle");
     sync();
     execl("/sbin/poweroff", "poweroff", "-f", NULL);
     return 1;
 }
 
-static int listen_engine(struct supervisor *s) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    char owner[48];
-    snprintf(owner, sizeof(owner), "/proc/%d", getpid());
-    mode_t mask = umask(0117);
-    int bound = fd >= 0 && !bind(fd, (const struct sockaddr *)&engine, sizeof(engine));
-    umask(mask);
-    if (!bound) return 0;
-    if (!listen(fd, INT_MAX) && !event_base_once(s->loop, fd, EV_READ, activate, s, NULL) &&
-        !symlink(owner, "/run/docker.waiting")) return 1;
-    unlink(engine.sun_path);
-    return 0;
-}
-
-static int relay(char **args, int aborting) {
-    struct supervisor s = {.loop = event_base_new(), .args = args, .phase = FAILED, .owner = -1};
+static int relay(const char *daemon, int aborting) {
+    struct supervisor s = {.loop = event_base_new(), .daemon = atoi(daemon), .owner = -1};
     struct event *children = s.loop ? evsignal_new(s.loop, SIGCHLD, reap, &s) : NULL;
-    if (!children || event_add(children, NULL)) return finish(&s);
-    if (args[1]) {
-        if (!listen_engine(&s)) return 2;
-        s.phase = DORMANT;
-    } else {
-        s.daemon = atoi(*args);
-        siginfo_t info = {0};
-        if (s.daemon <= 0 || waitid(P_PID, s.daemon, &info, WEXITED | WNOHANG | WNOWAIT) || info.si_pid) {
-            s.daemon = 0;
-            return finish(&s);
-        }
-        if (aborting) return finish(&s);
-        s.phase = RUNNING;
-    }
-    if (s.phase != FAILED && bind_service(s.loop, 2376, control, &s) &&
-        bind_service(s.loop, 2377, control, NULL) &&
-        bind_service(s.loop, 2375, accept_engine, (void *)&engine)) {
-        if (event_base_dispatch(s.loop)) s.phase = FAILED;
-    } else {
-        s.phase = FAILED;
-    }
+    siginfo_t info = {0};
+    if (s.daemon <= 0 || waitid(P_PID, s.daemon, &info, WEXITED | WNOHANG | WNOWAIT) || info.si_pid) s.daemon = 0;
+    s.running = !aborting && s.daemon && children && !event_add(children, NULL) &&
+        bind_service(s.loop, 2376, control, &s) && bind_service(s.loop, 2377, control, NULL) &&
+        bind_service(s.loop, 2375, accept_engine, (void *)&engine);
+    if (s.running && event_base_dispatch(s.loop)) s.running = 0;
     return finish(&s);
 }
 
@@ -644,7 +566,7 @@ static int publish(char **args) {
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
-    if (argc > 2 && !strcmp(argv[1], "relay")) return relay(argv + 2, 0);
-    if (argc == 3 && !strcmp(argv[1], "abort")) return relay(argv + 2, 1);
+    if (argc == 3 && !strcmp(argv[1], "relay")) return relay(argv[2], 0);
+    if (argc == 3 && !strcmp(argv[1], "abort")) return relay(argv[2], 1);
     return argc == 1 ? gateway() : publish(argv);
 }

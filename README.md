@@ -16,7 +16,7 @@ docker --host "$(.build/supalight socket)" run --rm alpine:3.23 uname -m
 
 The container should print `aarch64`. For multiple Docker commands in one shell, start Supalight, unset `DOCKER_CONTEXT`, then run `export DOCKER_HOST=$(.build/supalight socket)`. Use `unset DOCKER_HOST` when finished.
 
-`.build/supalight start` waits for Docker to answer. The `socket` command prints the socket address without starting the VM. Every Docker client uses that one socket. If you used the jobs API, see [Breaking changes](#breaking-changes).
+`.build/supalight start` waits for Docker to answer. The `socket` command prints the socket address without starting the VM. Every Docker client uses that one socket. If you used the jobs API, `supalight run` or `SUPALIGHT_SWAP_MIB`, see [Breaking changes](#breaking-changes).
 
 If `stop` times out, see [Stop the VM](#stop-the-vm).
 
@@ -58,46 +58,15 @@ docker --host "$(.build/supalight socket)" buildx build --builder default \
 
 BuildKit reads the Dockerfile from the `release` branch and checks out the submodule at the commit that branch records. The files from the final build stage appear in `./out`.
 
-## Run a one-shot command
-
-Use `supalight run` for short, non-interactive commands in an existing Linux ARM64 image. Pull or build the image in the same instance first.
-
-```sh
-.build/supalight start
-host=$(.build/supalight socket)
-docker --host "$host" pull --platform linux/arm64 alpine:3.23
-.build/supalight run alpine:3.23 sh -ec 'echo "$$"; uname -m'
-id=$(docker --host "$host" image inspect alpine:3.23 --format '{{.Id}}')
-.build/supalight run --network=none "$id" echo offline
-```
-
-The command runs as PID 1 with the image's environment and working directory. It replaces the image entrypoint and command. Standard input is closed. The CLI streams stdout and stderr and returns the exit code. Disconnecting cancels the task and its descendants.
-
-Each task gets a fresh writable overlay, PID, user, mount, IPC, UTS and cgroup namespaces, a 512-process limit, no capabilities, and a seccomp allowlist. The default bridge gives the task its own network namespace. Use `--network=none` for loopback only or `--network=container:ID` with the full ID of a running Docker container to share its network. Sharing the VM's host network is disabled.
-
-Preparing a new image starts Docker, even with a full image ID. Supalight mounts a read-only view from containerd and keeps it on the data disk. On a later boot or wake that leaves Docker dormant, a tag or full image ID runs from that view without starting Docker. [Reuse has conditions](#reuse-an-image-without-docker). Supalight resolves a tag again on every invocation, so a moved tag applies to the next run. Within one boot, a full image ID can keep working even after Docker removes the tag.
-
-One-shot tasks use a private `run.sock` and never appear in `docker ps`. Use `docker run -d` on the Docker socket if a command needs to outlive its client. Keep every instance socket private.
-
-### Reuse an image without Docker
-
-While Docker is dormant, one-shot tasks can reuse a prepared image by tag or full image ID. The image must be a single image, or an index with exactly one Linux ARM64 image, and Docker's store must still hold its manifest, config and every layer. Supalight reads the store without changing it and follows the current tag on every task. Anything else starts Docker and takes the usual path. That covers an image that is new, removed, changed or has several ARM64 variants, and a guest built with a different Docker release than Supalight expects.
-
-While Docker runs, a task named by tag is refused if Docker removed or replaced the ARM64 files an earlier task used in this boot. A task given the full `sha256:` image ID still runs from the mounted view until the VM stops. Restart Supalight to use the image again.
-
-During [cleanup](guest/images/pins.go), Supalight tries to keep at most 512 views and drop views for images Docker no longer offers. Cleanup runs when the VM stops or sleeps with Docker running or when Docker starts at boot. The cache can exceed that target between cleanups or if cleanup is delayed. A removed image's layers can still occupy disk space that `docker system df` does not count. An older Supalight build can discard these views when it boots.
-
 ## When the VM sleeps
 
-By default, Supalight checks for work after 60 seconds without a connected client. A running task or an open Docker event stream keeps the VM awake. So do running or paused containers, containers with a restart policy, enabled plugins and an active Swarm. Stopped containers without a restart policy can stay on disk.
+By default, Supalight checks for work after 60 seconds without a connected client. An open Docker event stream keeps the VM awake. So do running or paused containers, containers with a restart policy, enabled plugins and an active Swarm. Stopped containers without a restart policy can stay on disk.
 
-When idle, the guest stops Docker if it is running and unmounts the disk. A small Blood process holds the Mac sockets open. The next connection to the Docker or task socket wakes the VM.
+When idle, the guest stops Docker and unmounts the disk. A small Blood process holds the Mac socket open. The next connection to the Docker socket wakes the VM. Docker starts on every boot and wake, and applies restart policies when it starts.
 
-`supalight status` checks readiness without waking a sleeping VM, starting Docker or resetting the idle timer. It reports `Docker dormant` when a one-shot task woke the VM and Docker hasn't started. The first connection to the Docker socket starts it.
+`supalight status` checks readiness without waking a sleeping VM or resetting the idle timer.
 
 During a transition, the check can wait about five seconds before giving up. `Stopped or starting` (exit code 1) means the check couldn't confirm the VM's state. A running VM started by an older version can also give this result. To switch the VM to the new version, run `supalight stop` and then `supalight start` when you can interrupt your workloads.
-
-Supalight can defer Docker on a new disk or after a verified clean, idle shutdown. It starts Docker at boot for older disks without that record, pending recovery, saved containers (even stopped ones), Swarm data or plugin state. Docker applies restart policies when it starts.
 
 ## Stop the VM
 
@@ -123,8 +92,6 @@ The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets an
 
 For a read-only share, the Mac worker [watches the directory](host/share.m) and sends changed paths to the guest over vsock. A small [Linux module](guest/refresh.c) looks each path up again, drops its cached pages and notifies its watchers. The module also lists the watched paths, which the guest sends back every second for the Mac to check.
 
-The [task launcher](guest/tasks.c) accepts one-shot tasks over vsock only from the host and isolates each one. To prepare an image, it asks a [Go service](guest/images) on a Unix socket that never leaves the guest. The first request starts that service. It looks up images through containerd. While Docker is dormant it reads containerd's store read-only instead. The guest build installs the Go toolchain in a build stage. The Mac needs no Go installation.
-
 ## Networking
 
 Docker publishes TCP and UDP ports on Mac loopback. Both fixed and dynamically allocated ports work. Try `docker run --rm -p 127.0.0.1:8080:80 nginx:alpine` with the instance's Docker socket selected. A Mac port conflict fails container startup. An explicit guest interface address keeps the mapping inside Linux.
@@ -135,7 +102,7 @@ The build includes a small [Linux module](guest/flow.c) that restores segmentati
 
 UDP forwarding keeps up to 512 peers per mapping and expires idle peers after 90 seconds. Packets can drop under load. The Mac only sends replies to local clients that contacted the published port.
 
-Use `host.docker.internal` for a TCP callback to Mac localhost. The guest DNS server resolves it to `192.0.2.254` on default and named bridges and in bridged tasks. A container with custom DNS can use `--add-host=host.docker.internal:host-gateway`.
+Use `host.docker.internal` for a TCP callback to Mac localhost. The guest DNS server resolves it to `192.0.2.254` on default and named bridges. A container with custom DNS can use `--add-host=host.docker.internal:host-gateway`.
 
 **By default, containers can reach every TCP port on Mac loopback through this gateway.** Set `SUPALIGHT_HOST_PORTS=none` to disable it or list the services you want to expose. The Mac enforces the policy even if a container uses the IP directly. It applies to the callback gateway only. It does not filter ordinary outbound traffic.
 
@@ -206,46 +173,6 @@ Use a running instance with the service image already loaded. From the Supalight
 
 Wait for Watch to start before editing. Stopping Watch leaves `web` running.
 
-## Return memory while services stay up
-
-On macOS 27 or later, Supalight can use Mac memory as temporary Linux swap. This helps when a short job needs much more memory than a service you want to keep running. Set the swap pool at startup, then limit the job's resident memory with Docker. The feature requires a build with the macOS 27 SDK or later.
-
-```sh
-SUPALIGHT_SWAP_MIB=1024 .build/supalight start
-docker --host "$(.build/supalight socket)" run --rm \
-  --memory=128m --memory-swap=1024m --shm-size=784m alpine:3.23 \
-  sh -ec 'dd if=/dev/urandom of=/dev/shm/data bs=1M count=768 2>/dev/null; sha256sum /dev/shm/data'
-```
-
-Here the job can use 128 MiB of guest RAM and up to 896 MiB of swap. Docker counts both toward `--memory-swap`. The VM shares the swap pool across containers. Linux can also use it under VM-wide pressure. When Linux discards a free 2 MiB block, Supalight releases its Mac memory. The pool disappears when the VM stops and never uses the guest data disk.
-
-Paging can slow down a job and raise peak memory use. The benefit is a smaller footprint after the job exits. Unused pages in ordinary guest RAM may still count against the Mac until the VM sleeps. Leave swap disabled for workloads that fit comfortably in memory.
-
-### Try 1 GiB of RAM with 3 GiB of swap
-
-A smaller guest can reduce Supalight's footprint on the Mac. Some swap can stay in use after a job exits, and a large job can still run out of memory.
-
-On one Mac, we compared this setup with the default 4 GiB guest without swap. We ran three 1.5 GiB jobs per setup on this kernel and on Alpine's packaged kernel, which earlier builds booted. The smaller guest's median Mac footprint was about 1.3 GiB lower, measured 5 to 8 seconds after each job. Reading back and verifying the data took 0.40 to 0.47 seconds longer. The smaller guest's footprint rose by about 50 MiB from the first job to the third.
-
-Run this from the Supalight directory to check the guest totals. The new instance needs registry access to pull `alpine:3.23`.
-
-```sh
-env -i PATH="$PATH" /bin/sh -eu <<'SH'
-SUPALIGHT_HOME=$(mktemp -d /tmp/supalight.XXXXXX)
-export SUPALIGHT_HOME HOME="${SUPALIGHT_HOME:?}"
-trap '.build/supalight stop || exit 1' EXIT
-trap 'exit 1' HUP INT TERM
-printf 'SUPALIGHT_HOME=%s\n' "$SUPALIGHT_HOME"
-SUPALIGHT_MEMORY_MIB=1024 SUPALIGHT_SWAP_MIB=3072 SUPALIGHT_HOST_PORTS=none \
-    .build/supalight start
-host=$(.build/supalight socket)
-docker --host "${host:?}" run --rm alpine:3.23 \
-    awk '/^(MemTotal|SwapTotal):/' /proc/meminfo
-SH
-```
-
-Expect `MemTotal` just under 1 GiB and `SwapTotal` near 3 GiB. The shell requests shutdown on exit and leaves the printed directory on disk. If shutdown fails, retry `.build/supalight stop` with the printed `SUPALIGHT_HOME`.
-
 ## Current limits
 
 [Shut down the VM gracefully](#stop-the-vm) and keep backups of data you can't recreate. An abrupt VM stop can lose unfinished writes.
@@ -254,26 +181,27 @@ Docker removes a container's directory without syncing its parent. If the VM sto
 
 ## Breaking changes
 
-Supalight serves one Docker socket with one container list. The jobs API, the `jobs.sock` socket and its separate container list no longer exist. `supalight jobs` and `supalight start --jobs` exit with status 2 and name this section. Nothing listens at `jobs.sock`. Supalight never forwards a jobs request to Docker.
+Supalight serves one Docker socket with one container list. The jobs API, the `jobs.sock` socket and its separate container list no longer exist. Neither do `supalight run` and its `run.sock` socket. `supalight jobs`, `supalight start --jobs` and `supalight run` exit with status 2 and name this section. Nothing listens at `jobs.sock` or `run.sock`. Supalight never forwards a jobs request to Docker.
 
-Move each use of the jobs socket as follows.
+Move each use of the jobs socket or `supalight run` as follows.
 
 | Earlier use | Use now |
 | --- | --- |
 | `supalight start --jobs` | `supalight start`. It waits for Docker. |
-| A foreground command without input, such as `docker --host "$(supalight jobs)" run --rm IMAGE COMMAND` | `supalight run IMAGE COMMAND`. Name the command, because `run` ignores the image entrypoint and command. |
-| Piped input with `docker run --rm -i` | `docker run --rm -i` with `--host "$(supalight socket)"`. `supalight run` closes standard input. |
+| A foreground command, such as `supalight run IMAGE COMMAND` or `docker --host "$(supalight jobs)" run --rm IMAGE COMMAND` | `docker run --rm IMAGE COMMAND` with `--host "$(supalight socket)"`. Add `--entrypoint` where a script relied on `supalight run` replacing the image entrypoint. |
+| Piped input with `docker run --rm -i` | The same command with `--host "$(supalight socket)"`. |
 | A named or detached job, and `docker start`, `wait`, `logs`, `inspect`, `ps`, `stop`, `kill` or `rm` on it | The same Docker commands with `--host "$(supalight socket)"`. |
-| `--env`, `--workdir`, `--user` or `--add-host` | The same flags with `--host "$(supalight socket)"`. `supalight run` takes none of them. It uses the image's environment and working directory and requires the default root user. |
-| `--network=none` or `--network=container:ID` | `supalight run --network=none` or `--network=container:ID` with the full ID of a running Docker container. Docker accepts the same flags. |
+| `--env`, `--workdir`, `--user`, `--add-host`, `--network=none` or `--network=container:ID` | The same flags with `--host "$(supalight socket)"`. |
 
-Review isolation before you move a script to the Docker socket. A job ran without capabilities, behind a seccomp allowlist, in its own user namespace, with a writable layer in guest memory. A Docker container gets Docker's default capabilities and keeps its writable layer on the data disk until you remove it. Add `--rm`, `--cap-drop=ALL` and `--security-opt=no-new-privileges` where a script relied on those limits. `supalight run` keeps the restricted sandbox.
+Review isolation before you move a script to the Docker socket. A job or a `supalight run` task ran without capabilities, behind a seccomp allowlist, with a writable layer in guest memory. A Docker container gets Docker's default capabilities and keeps its writable layer on the data disk until you remove it. Add `--rm`, `--cap-drop=ALL` and `--security-opt=no-new-privileges` where a script relied on those limits.
 
 `SUPALIGHT_CACHE_IMAGES` no longer exists. `supalight start` exits with status 2 while the variable is set. Unset it and add `--device=supalight.dev/rosetta=cached` to each trusted AMD64 container, as shown in [Try it](#try-it). Supalight no longer adds the Rosetta cache socket to a container on its own.
 
+`SUPALIGHT_SWAP_MIB` and the Mac-backed swap pool no longer exist. `supalight start` exits with status 2 while the variable is set. Unset it and give the VM the memory its jobs need with `SUPALIGHT_MEMORY_MIB`. The VM returns its memory to the Mac when it sleeps.
+
 A repeated `supalight start` with different [settings](#settings) fails instead of reporting success. Stop the instance first to change them.
 
-Jobs held their files and logs in guest memory. On an instance started by an earlier build, read the logs you need from the jobs socket with that build before you run `supalight stop`. Images prepared for jobs stay on the data disk and work with `supalight run`.
+Jobs held their files and logs in guest memory. On an instance started by an earlier build, read the logs you need from the jobs socket with that build before you run `supalight stop`. Images stay on the data disk. The first boot of this build removes the read-only views `supalight run` kept of them and leaves Docker's data as it was.
 
 ## Settings
 
@@ -291,7 +219,6 @@ Set these before starting a stopped VM. Use the same home for each command that 
 | `SUPALIGHT_SHARE_MODE` | `ro` | Use `rw` for read and write access. |
 | `SUPALIGHT_CPUS` | `4` | Virtual CPU count |
 | `SUPALIGHT_MEMORY_MIB` | `4096` | Guest memory limit in MiB |
-| `SUPALIGHT_SWAP_MIB` | `0` | Optional [host-backed swap](#return-memory-while-services-stay-up) in MiB. Use an even number from 0 to 8192. |
 | `SUPALIGHT_IDLE_SECONDS` | `60` | Seconds to wait before checking for idle. Use `0` to keep the VM running. |
 | `SUPALIGHT_DISK_SYNC` | `fsync` | Use `full` to flush the drive's internal cache on guest sync requests. |
 
@@ -320,7 +247,7 @@ Alpine updates do not update this kernel. For a security fix, change the Linux v
 
 ## Verify
 
-`make test` runs Blood tests, checks ownership and types, and runs the linter. `make guest` runs the Go tests of the [image service](guest/images) while it builds. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, task isolation, both OCI runtimes, a local image build, disk persistence, Mac edits reaching watchers on a share, sleep and concurrent wake. The share check pulls the Linux ARM64 `node:22.23.3-bookworm-slim` image. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
+`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, both OCI runtimes, a local image build, disk persistence, Mac edits reaching watchers on a share, sleep and concurrent wake. The share check pulls the Linux ARM64 `node:22.23.3-bookworm-slim` image. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
 
 `make test` also runs `make stream`. It builds the [stream package](stream) as a static library, runs its frame fixtures, and replays 4,152 generated event traces against a scripted peer. The harness checks every payload byte and every buffer address, then compares one digest of all I/O calls, results and state with the value pinned in [the harness](stream/test/check.c). A deliberate protocol change updates the pin for both targets in the same commit. `make stream-linux` builds the package for `aarch64-linux-musl`, then links and runs the harness in an Alpine build stage. `make stream-guest` runs that Linux harness inside a temporary VM. The build fails if the generated [C header](stream/stream_abi.h) differs from the committed copy.
 

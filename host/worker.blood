@@ -31,7 +31,6 @@ priv extern service Virtualization {
     fn add_disk(config: Configuration, image: [u8], writable: bool, full_sync: bool) -> bool = "sl_disk"
     fn random_address(mut text: [u8]) -> u64 = "sl_address"
     fn add_network(config: Configuration, address: [u8]) -> bool = "sl_network"
-    fn add_swap(config: Configuration, bytes: u64) -> bool = "sl_swap"
     fn boot_linux(config: Configuration, kernel: [u8], initrd: [u8], command_line: [u8]) = "sl_linux"
     fn validate(config: Configuration) -> bool = "sl_validate"
 }
@@ -45,8 +44,6 @@ priv struct Settings {
     host_ports: str
     share: str
     writable: bool
-    swap_mib: u64
-    eager: bool
 }
 
 priv fn number(text: str) -> u64 {
@@ -58,8 +55,7 @@ priv fn memory_bytes(mib: u64) -> u64 {
 }
 
 priv fn settings(args: [str]) -> Option<Settings> {
-    let eager = args.len() == 13 && args[12] == "--eager"
-    if args.len() != 12 && !eager { return .None }
+    if args.len() != 10 { return .None }
     .Some(Settings {
         home: args[0].clone(),
         cpus: number(args[1]),
@@ -69,8 +65,6 @@ priv fn settings(args: [str]) -> Option<Settings> {
         host_ports: args[5].clone(),
         share: args[6].clone(),
         writable: args[7] == "rw",
-        swap_mib: number(args[8]),
-        eager,
     })
 }
 
@@ -78,8 +72,6 @@ priv fn command_line(settings: Settings, rosetta: bool) -> str {
     let line = BOOT.clone()
     if rosetta { line.push(" supalight.cache supalight.rosetta") }
     if !settings.share.is_empty() { line.push(if settings.writable { " supalight.share=rw" } else { " supalight.share=ro" }) }
-    if settings.eager { line.push(" supalight.eager") }
-    if settings.swap_mib != 0 { line.push(" supalight.swap") }
     line
 }
 
@@ -110,10 +102,6 @@ priv fn configure(config: Configuration, settings: Settings, guest: str) -> bool
         std.sys.Stdio.eprintln("VM configuration: Invalid MAC address in $path")
         return false
     }
-    if settings.swap_mib != 0 && !Virtualization.add_swap(config, settings.swap_mib << 20) {
-        std.sys.Stdio.eprintln("Host-backed swap requires macOS 27 and its SDK")
-        return false
-    }
     Virtualization.boot_linux(config, "$guest/Image", "$guest/initrd", command_line(settings, rosetta))
     Virtualization.validate(config)
 }
@@ -123,7 +111,7 @@ priv fn sockets(args: [str]) -> Option<Vec<i32>> needs { Adapter, std.sys.Stdio 
     for text in args {
         let fd = std.num.parse_i32(text) ?? -1
         if fd < 3 || !Adapter.unix_socket(fd) {
-            std.sys.Stdio.eprintln("Expected three listening Unix sockets")
+            std.sys.Stdio.eprintln("Expected two listening Unix sockets")
             return .None
         }
         if fds.contains(fd) { return .None }
@@ -135,7 +123,7 @@ priv fn sockets(args: [str]) -> Option<Vec<i32>> needs { Adapter, std.sys.Stdio 
 priv fn work(args: [str]) -> u8 needs { Virtualization, Adapter, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(settings) = settings(args) else { return 2 }
     std.sys.Process.ignore_sigpipe()
-    let .Some(fds) = sockets(args[9..12]) else { return 2 }
+    let .Some(fds) = sockets(args[8..10]) else { return 2 }
     if !settings.share.is_empty() && Virtualization.encloses(settings.share, settings.home) {
         std.sys.Stdio.eprintln("Cannot share a directory containing Supalight's private state")
         return 1
@@ -145,7 +133,7 @@ priv fn work(args: [str]) -> u8 needs { Virtualization, Adapter, std.sys.Fs, std
     defer Virtualization.release(config)
     if !configure(config, settings, guest) { return 1 }
     let life = Life.new(settings.idle)
-    if !Adapter.run(config, mut life, fds[0], fds[1], fds[2], settings.home, settings.host_ports) {
+    if !Adapter.run(config, mut life, fds[0], fds[1], settings.home, settings.host_ports) {
         std.sys.Stdio.eprintln("Cannot listen at ${settings.home}/probe.sock")
         return 1
     }
@@ -160,19 +148,15 @@ pub fn main() -> u8 {
     }
 }
 
-test "the worker takes nine settings, three sockets and an optional eager flag" {
-    let args: Vec<str> = ["/state", "6", "8192", "full", "30", "none", "/work", "rw", "512", "7", "8", "9"]
+test "the worker takes eight settings and two sockets" {
+    let args: Vec<str> = ["/state", "6", "8192", "full", "30", "none", "/work", "rw", "7", "8"]
     let .Some(parsed) = settings(args) else { fail std.Malformed { at: 0 } }
     assert parsed.home == "/state" && parsed.cpus == 6 && parsed.memory_mib == 8192 && parsed.full_sync
     assert parsed.idle == 30 && parsed.host_ports == "none"
-    assert parsed.share == "/work" && parsed.writable && parsed.swap_mib == 512 && !parsed.eager
-    args.push("--eager")
-    assert (settings(args) ?? parsed).eager
+    assert parsed.share == "/work" && parsed.writable
     args.push("extra")
     assert settings(args).is_none()
-    assert settings(args[0..11]).is_none()
-    args[12] = "--lazy"
-    assert settings(args[0..13]).is_none()
+    assert settings(args[0..9]).is_none()
 }
 
 test "a malformed number configures nothing" {
@@ -191,16 +175,14 @@ test "a memory size too large for the host stays too large" {
 }
 
 test "the kernel command line names each enabled feature once" {
-    let args: Vec<str> = ["/state", "4", "4096", "fsync", "60", "all", "", "ro", "0", "7", "8", "9"]
+    let args: Vec<str> = ["/state", "4", "4096", "fsync", "60", "all", "", "ro", "7", "8"]
     let .Some(plain) = settings(args) else { fail std.Malformed { at: 0 } }
     assert command_line(plain, false) == BOOT
     assert command_line(plain, true) == "$BOOT supalight.cache supalight.rosetta"
     args[6] = "/work"
-    args[8] = "512"
-    args.push("--eager")
     let .Some(full) = settings(args) else { fail std.Malformed { at: 0 } }
-    assert command_line(full, true) == "$BOOT supalight.cache supalight.rosetta supalight.share=ro supalight.eager supalight.swap"
+    assert command_line(full, true) == "$BOOT supalight.cache supalight.rosetta supalight.share=ro"
     args[7] = "rw"
     let .Some(writable) = settings(args) else { fail std.Malformed { at: 0 } }
-    assert command_line(writable, false) == "$BOOT supalight.share=rw supalight.eager supalight.swap"
+    assert command_line(writable, false) == "$BOOT supalight.share=rw"
 }

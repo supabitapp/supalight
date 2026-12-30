@@ -6,32 +6,19 @@ ready() {
     [ "$reply" = OK200 ]
 }
 
-case "${1-}" in
-    ready) ready; exit ;;
-    listeners)
-        until [ -d /run/listeners/tasks ] && [ -d /run/listeners/images ]; do
-            kill -0 "$2"
-            kill -0 "$3"
-            sleep .001
-        done
-        exit ;;
-    eager)
-        until [ -S /run/docker.sock ] && ready; do
-            kill -0 "$2"
-            sleep .005
-        done
-        exit ;;
-esac
+if [ "${1-}" = ready ]; then
+    until [ -S /run/docker.sock ] && ready; do
+        kill -0 "$2"
+        sleep .005
+    done
+    exit
+fi
 
 get() {
     curl --unix-socket /run/docker.sock --max-time 3 -fsS "http://localhost/$1"
 }
 
 idle() {
-    if [ "${1-}" != engine ]; then
-        grep -qx 'populated 0' /sys/fs/cgroup/supalight/cgroup.events || return 1
-    fi
-    if [ -d /run/docker.waiting ]; then return 0; fi
     get info | jq -e '.ContainersRunning == 0 and .ContainersPaused == 0 and .Swarm.LocalNodeState == "inactive"' >/dev/null || return 1
     get plugins | jq -e 'all(.[]; .Enabled == false)' >/dev/null || return 1
     ids=$(get 'containers/json?all=true' | jq -er '
@@ -43,4 +30,4 @@ idle() {
     done
 }
 
-if idle "$@"; then printf 1; else printf 0; fi
+if idle; then printf 1; else printf 0; fi

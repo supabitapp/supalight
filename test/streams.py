@@ -13,7 +13,8 @@ import tarfile
 import threading
 import time
 
-from tasks import IMAGE, check, docker
+from idle import check
+from network import IMAGE, docker
 
 BLOCK = bytes(range(256)) * 256
 RELAY = "ls /proc/$(pgrep -f '^/sbin/network relay ')/fd | wc -l"
