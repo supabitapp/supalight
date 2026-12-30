@@ -1,5 +1,5 @@
 .PHONY: all host guest test smoke bench
-STREAM_BLOOD := $(wildcard stream/*.blood)
+STREAM_BLOOD := $(wildcard stream/*.blood) workspace.blood
 STREAM_NATIVE := stream/stream.h stream/stream_abi.h stream/io.c
 all: host guest
 

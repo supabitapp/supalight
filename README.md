@@ -4,7 +4,7 @@ Run Docker Engine in a small Linux VM on Apple silicon. Supalight serves a priva
 
 ## Try it
 
-Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.26, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to compile the kernel and assemble the guest. It also downloads a pinned LLVM archiver, about 52 MB, to package the stream library for the guest. Once built, Supalight runs independently. The [benchmarks](bench/README.md) cover macOS 27.0 and 27.2.1.
+Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.28, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to compile the kernel and assemble the guest. It also downloads a pinned LLVM archiver, about 52 MB, to package the stream library for the guest. Once built, Supalight runs independently. The [benchmarks](bench/README.md) cover macOS 27.0 and 27.2.1.
 
 ```sh
 make
