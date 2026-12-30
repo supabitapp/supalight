@@ -59,7 +59,7 @@ func createJob(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, err.Error())
 		return
 	}
-	j, err := create(name, cfg, image, args)
+	j, err := create(r.Context(), name, cfg, image, args)
 	if err != nil {
 		fail(w, 409, err.Error())
 		return

@@ -69,7 +69,7 @@ func TestOnlyShippedReadOnlyLayerMountsAreReplayed(t *testing.T) {
 		"second lowerdir":     {{Type: "overlay", Source: "overlay", Options: []string{lower, lower}}},
 		"overlay elsewhere":   {{Type: "overlay", Source: "overlay", Options: []string{"lowerdir=/etc:/usr", "index=off"}}},
 		"other filesystem":    {{Type: "tmpfs", Source: "tmpfs", Options: []string{"ro"}}},
-		"absent layer":        {{Type: "overlay", Source: "overlay", Options: []string{lower, "index=off"}}},
+		"absent layer":        {{Type: "overlay", Source: "overlay", Options: []string{"lowerdir=" + layerRoot + "/snapshots/18446744073709551615/fs", "index=off"}}},
 	}
 	for name, mounts := range cases {
 		if imageMount(mounts) == nil {

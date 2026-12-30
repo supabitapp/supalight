@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -115,7 +116,7 @@ func lookup(key string) *job {
 	return lookupLocked(key)
 }
 
-func create(name string, cfg config, image string, args []string) (*job, error) {
+func create(ctx context.Context, name string, cfg config, image string, args []string) (*job, error) {
 	var random [32]byte
 	rand.Read(random[:])
 	id := hex.EncodeToString(random[:])
@@ -130,6 +131,9 @@ func create(name string, cfg config, image string, args []string) (*job, error) 
 	if len(registry.jobs) >= 256 {
 		return nil, errors.New("remove unused jobs before creating more")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dir := jobsRoot + id
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return nil, err
@@ -143,6 +147,9 @@ func create(name string, cfg config, image string, args []string) (*job, error) 
 		if err == nil {
 			err = os.Mkdir(dir+root, 0700)
 		}
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	if err != nil {
 		os.Remove(groups + id)
