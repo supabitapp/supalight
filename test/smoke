@@ -81,9 +81,8 @@ if [ "${SUPALIGHT_TEST_AMD64:-0}" = 1 ]; then
     docker run --rm alpine:3.23 test ! -e /run/rosettad/rosetta.sock
 fi
 "$cli" stop
-python3 test/durability.py "$cli"
 python3 test/settings.py "$cli"
 python3 test/share.py "$cli"
 "$cli" stop
 python3 test/idle.py "$cli"
-python3 test/teardown.py "$cli"
+

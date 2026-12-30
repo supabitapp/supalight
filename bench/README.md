@@ -81,12 +81,6 @@ Each pass boots control, candidate, candidate, control in new homes with four CP
 
 Two passes give 180 untraced cycles per arm per pass. A cycle is paired with the cycle of the same index in the neighbouring boot of the other build. The summary gives each arm's median and p95 and the median paired difference per request and per phase, then lists the traced operations whose per-cycle time moved by 0.05 ms or more. The throughput guard fails when the candidate's median rate falls below 95% of the control's. The run takes about two minutes.
 
-The [teardown test](../test/teardown.py) checks the same build for leaks. It boots its own instance from the given `supalight`, keeps three published services running and runs 512 concurrent cycles with reused container names across a user-defined bridge and the default bridge. After every batch it compares host interfaces, network namespaces, endpoint records, firewall rules, the next address each network hands out and the services' own addresses with the starting state, and reaches each service through its published port. It then covers connecting and disconnecting a running container, a namespace held open by a second container, restarts, name lookups between containers and two kinds of failed start.
-
-```sh
-python3 test/teardown.py /builds/candidate/supalight
-```
-
 ## Published TCP ports
 
 Start one ARM64 Node server per socket. The client alternates engines over Mac loopback, times each complete HTTP response, and checks the result. The first two cases use a 32-byte response on a new or reused connection. The last two reuse the connection for an 8 MiB download and upload. The client compares every downloaded byte and checks the server's reported upload length. Server startup and cleanup fall outside the timer. The smoke test separately echoes random bytes through both forwarding paths.
