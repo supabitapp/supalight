@@ -103,8 +103,8 @@ func (j *job) inspect() object {
 	}
 	return object{
 		"Id": j.id, "Image": j.image, "Name": "/" + j.name, "Path": j.args[0], "Args": j.args[1:], "Created": j.created,
-		"Config":          object{"Image": j.ref, "Cmd": j.args, "Env": j.options.Env, "WorkingDir": j.options.WorkingDir, "Tty": false},
-		"HostConfig":      object{"NetworkMode": j.mode, "AutoRemove": j.autoRemove},
+		"Config":          object{"Image": j.ref, "Cmd": j.args, "Env": j.options.Env, "WorkingDir": j.options.WorkingDir, "User": j.user, "Tty": false},
+		"HostConfig":      object{"NetworkMode": j.mode, "AutoRemove": j.autoRemove, "ExtraHosts": j.extraHosts},
 		"State":           object{"Status": j.state, "Running": j.state == "running", "ExitCode": code, "Pid": pid, "StartedAt": j.started, "FinishedAt": j.finished},
 		"NetworkSettings": object{"Networks": object{}},
 	}

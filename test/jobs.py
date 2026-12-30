@@ -178,6 +178,123 @@ def check_api_environment():
             client.remove(identifier)
 
 
+def check_hosts():
+    alias = "npm.internal:127.0.0.1"
+    lookup = """
+        getent hosts npm.internal | grep -Eq '^127[.]0[.]0[.]1[[:space:]]'
+        if (echo bad >> /etc/hosts) 2>/dev/null; then exit 1; fi
+    """
+    with container("--network=none", "--add-host", alias, IMAGE, "sh", "-ec", lookup) as standalone:
+        jobs("start", standalone)
+        check(jobs("wait", standalone) == "0", "missing local host entry")
+    with container("--add-host", alias, IMAGE, "sleep", "120") as target:
+        jobs("start", target)
+        entries = json.loads(jobs("inspect", "-f", "{{json .HostConfig.ExtraHosts}}", target))
+        check(entries == [alias], "wrong extra hosts in inspect")
+        with container("--network=container:" + target, "--env=NODE_ENV=production", "--workdir=/tmp",
+                       IMAGE, "sh", "-ec", lookup + 'test "$PWD/$NODE_ENV" = /tmp/production') as child:
+            for _ in range(2):
+                jobs("start", child)
+                check(jobs("wait", child) == "0", "missing network target host entry")
+    with container("--network=none", IMAGE, "sh", "-ec", "! grep -q npm.internal /etc/hosts") as other:
+        jobs("start", other)
+        check(jobs("wait", other) == "0", "host entry leaked into an unrelated job")
+
+
+def check_user():
+    command = """
+        test "$(id -u):$(id -g):$(id -G)" = 1000:1000:1000
+        test "$HOME" = /
+        test "$$" = 1
+        test "$(stat -c %a:%u /)" = 755:65534
+        ls / >/dev/null
+        if touch /mine 2>/dev/null; then exit 1; fi
+        if test -f /tmp/mine; then exit 37; fi
+        touch /tmp/mine
+        test "$(stat -c %u:%g /tmp/mine)" = 1000:1000
+        test "$(stat -c %u /etc)" = 65534
+        if touch /etc/mine 2>/dev/null; then exit 1; fi
+        if (echo bad >> /etc/resolv.conf) 2>/dev/null; then exit 1; fi
+        grep -q '^nameserver ' /etc/resolv.conf
+        getent hosts host.docker.internal | grep -q '^192.0.2.254 '
+        test ! -e /run/jobs
+        test ! -e /run/docker.sock
+        test ! -e /dev/vdb
+        test "$(cat /proc/self/cgroup)" = 0::/
+        test "$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start)" = 0
+        grep -Eq '^Uid:([[:space:]]+1000){4}$' /proc/1/status
+        grep -Eq '^Gid:([[:space:]]+1000){4}$' /proc/1/status
+        grep -Eq '^CapEff:[[:space:]]+0+$' /proc/1/status
+        grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/1/status
+        grep -Eq '^Seccomp:[[:space:]]+2$' /proc/1/status
+        if unshare -U true 2>/dev/null; then exit 1; fi
+        if mount -t tmpfs tmpfs /tmp 2>/dev/null; then exit 1; fi
+        echo out >/dev/stdout
+        echo err >/dev/stderr
+    """
+    with container("--user=1000:1000", IMAGE, "sh", "-ec", command) as identifier:
+        check(jobs("inspect", "-f", "{{.Config.User}}", identifier) == "1000:1000",
+              "job user missing from inspect")
+        for status in ("0", "37"):
+            jobs("start", identifier)
+            check(jobs("wait", identifier) == status, "job user lost access or its writable files")
+        result = subprocess.run([*cli, "logs", identifier], capture_output=True, timeout=10, check=True)
+        check(result.stdout == b"out\n" and result.stderr == b"err\n", "job user cannot write its own output")
+    named = 'test "$(id -un):$(id -gn):$HOME" = ftp:ftp:/var/lib/ftp'
+    for flags, script in ((["--user=ftp"], named), (["--user=21"], named), (["--user=ftp", "--env=HOME="], named),
+                          (["--user=ftp", "--env=HOME=/x"], 'test "$HOME" = /x'),
+                          (["--user=1234"], 'test "$(id -u):$(id -g):$HOME" = 1234:0:/'),
+                          (["--user=root"], 'test "$(id -u)" = 0'), (["--user=0:0"], 'test "$(id -u)" = 0')):
+        with container("--network=none", *flags, IMAGE, "sh", "-ec", script) as identifier:
+            jobs("start", identifier)
+            check(jobs("wait", identifier) == "0", f"wrong identity or home for {flags}")
+    with container("--network=none", "--user=1000:1000", "--workdir=/root", IMAGE,
+                   "/bin/echo", "payload-ran") as identifier:
+        start = subprocess.run([*cli, "start", identifier], capture_output=True, timeout=10)
+        if start.returncode:
+            check(b"Error response from daemon" in start.stderr, "job start request failed")
+        else:
+            check(int(jobs("wait", identifier)) != 0, "job started in a directory its user cannot enter")
+        logs = subprocess.run([*cli, "logs", identifier], capture_output=True, timeout=10, check=True)
+        check(b"payload-ran" not in logs.stdout + logs.stderr, "job ran in a directory its user cannot enter")
+    for flag in ("--user=nobody", "--user=65534", "--user=games", "--user=missing", "--user=root:bin",
+                 "--user=ftp:", "--group-add=5"):
+        rejected("create", flag, IMAGE, "true")
+    with container("--add-host", "npm.internal:127.0.0.1", IMAGE, "sleep", "120") as target:
+        jobs("start", target)
+        lookup = "getent hosts npm.internal | grep -Eq '^127[.]0[.]0[.]1[[:space:]]'; "
+        joined = lookup + 'test "$(id -u)$PWD$NODE_ENV" = 1000/tmpproduction; sleep 120'
+        with container("--network=container:" + target, "--user=1000:1000", "--env=NODE_ENV=production",
+                       "--workdir=/tmp", IMAGE, "sh", "-ec", joined) as child:
+            jobs("start", child)
+            pid = jobs("inspect", "-f", "{{.State.Pid}}", child)
+            guest = docker("run", "--rm", "--privileged", "--pid=host", IMAGE, "sh", "-ec", f"""
+                grep -E '^[UG]id:' /proc/{pid}/status | tr -s '\\t\\n' ' '
+                parent=$(awk '$1 == "PPid:" {{ print $2 }}' /proc/{pid}/status)
+                awk '{{ print $5 }}' "/proc/$parent/mountinfo" | sort | tr '\\n' ' '
+                if grep -q 'upperdir=/run/jobs' /proc/1/mountinfo; then echo leaked; fi
+            """)
+            kept = "/ /dev /proc /tmp /tmp/etc/hosts /tmp/etc/resolv.conf"
+            check(guest == "Uid: 1000 1000 1000 1000 Gid: 1000 1000 1000 1000 " + kept,
+                  f"job user is not a kernel user or its launcher kept guest mounts: {guest}")
+    node = "node:22.23.3-bookworm-slim"
+    if subprocess.run(["docker", "image", "inspect", node], capture_output=True, timeout=20).returncode == 0:
+        script = """
+            import assert from "node:assert/strict";
+            import {writeFileSync} from "node:fs";
+            import {homedir, userInfo} from "node:os";
+            assert.equal(userInfo().username, "node");
+            assert.deepEqual([process.getuid(), process.getgid(), process.getgroups()], [1000, 1000, [1000]]);
+            assert.deepEqual([homedir(), process.env.HOME, process.cwd()], ["/home/node", "/home/node", "/tmp"]);
+            for (const path of ["/home/node/mine", "/tmp/mine"]) writeFileSync(path, "ok", {flag: "wx"});
+            assert.throws(() => writeFileSync("/usr/local/mine", "no"), {code: "EACCES"});
+        """
+        with container("--network=none", "--user=node", "--workdir=/tmp", node, "node", "--input-type=module",
+                       "-e", script) as identifier:
+            jobs("start", identifier)
+            check(jobs("wait", identifier) == "0", "Node job did not run as the image's node user")
+
+
 def check_callback():
     with listen() as server:
         port = server.getsockname()[1]
@@ -287,7 +404,7 @@ def check_images():
     for image in ("local/nonroot", "local/volume"):
         rejected("create", image, "true")
     for flag in ("--privileged", "--net=host", "--memory=128m", "--volume=/tmp", "-t", "-i",
-                 "--user=1000", "--add-host=example.test:127.0.0.1"):
+                 "--add-host=example.test:host-gateway"):
         rejected("create", flag, IMAGE, "true")
 
 
@@ -320,6 +437,8 @@ def main():
     check_workdir_errors()
     check_api_environment()
     check_cli_environment()
+    check_hosts()
+    check_user()
     check_foreground()
     check_network()
     check_bridge_ports()

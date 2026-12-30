@@ -89,9 +89,7 @@ func (image *imageConfig) admit(system, architecture string) error {
 	if system != "linux" || architecture != "arm64" || len(image.Volumes) > 0 {
 		return errors.New("need a local Linux ARM64 image without declared volumes")
 	}
-	switch image.User {
-	case "", "0", "root", "0:0", "root:root":
-	default:
+	if !defaultUser(image.User) {
 		return errors.New("need an image with the default root user")
 	}
 	if image.Env == nil {

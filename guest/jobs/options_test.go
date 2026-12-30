@@ -75,7 +75,7 @@ func TestInvalidJobOptions(t *testing.T) {
 		`"WorkingDir":"relative"`, `"WorkingDir":"/tmp/./..//data"`, `"WorkingDir":"` + strings.Repeat("/", 4096) + `"`,
 		`"WorkingDir":"/` + strings.Repeat("a", 4095) + `"`, `"WorkingDir":"/tmp/../etc"`, `"WorkingDir":"/tmp\u0000etc"`,
 		`"Env":[""]`, `"Env":["=value"]`, `"Env":["KEY=bad\u0000value"]`, `"Env":[null]`, `"Env":{}`,
-		`"User":"node"`, `"HostConfig":{"ExtraHosts":["example.test:127.0.0.1"]}`,
+		`"User":"node:"`, `"User":7`, `"HostConfig":{"ExtraHosts":["example.test:host-gateway"]}`,
 		`"HostConfig":{"Privileged":true}`, `"HostConfig":{"NetworkMode":"host"}`, `"Tty":true`,
 	} {
 		if _, err := decode(strings.NewReader(`{"Image":"app",` + field + `}`)); err == nil {
@@ -110,6 +110,7 @@ func TestInheritedJobOptions(t *testing.T) {
 	for _, request := range []string{
 		`{"Image":"app"}`,
 		`{"Image":"app","Env":[],"WorkingDir":""}`,
+		`{"Image":"app","HostConfig":{"ExtraHosts":["npm.internal:127.0.0.1"]}}`,
 	} {
 		cfg, err := decode(strings.NewReader(request))
 		if err != nil {
@@ -164,6 +165,7 @@ func TestPrivateConfigOnlyForOverrides(t *testing.T) {
 	}{
 		{`{"Image":"local/cached:1"}`, false},
 		{`{"Image":"local/cached:1","Env":[],"WorkingDir":""}`, false},
+		{`{"Image":"local/cached:1","HostConfig":{"ExtraHosts":["npm.internal:127.0.0.1"]}}`, false},
 		{`{"Image":"local/cached:1","Env":["DELETE","EMPTY="]}`, true},
 		{`{"Image":"local/cached:1","WorkingDir":"/tmp"}`, true},
 	} {

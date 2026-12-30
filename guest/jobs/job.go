@@ -77,8 +77,10 @@ func pending() *attempt { return &attempt{done: make(chan struct{}), code: -1} }
 
 type job struct {
 	id, name, image, ref, mode string
+	user                       string
 	args                       []string
 	options                    processOptions
+	extraHosts, runningHosts   []string
 	created                    time.Time
 	output                     output
 	mu                         sync.Mutex
@@ -121,7 +123,7 @@ func create(ctx context.Context, name string, cfg config, image string, args []s
 	var data []byte
 	if cfg.custom {
 		var err error
-		data, err = json.Marshal(cfg.sandbox())
+		data, err = json.Marshal(cfg.launch())
 		if err != nil {
 			return nil, err
 		}
@@ -170,7 +172,7 @@ func create(ctx context.Context, name string, cfg config, image string, args []s
 	}
 	j := &job{
 		id: id, name: name, ref: cfg.Image, image: image, args: args, mode: cfg.HostConfig.NetworkMode,
-		options: cfg.processOptions,
+		options: cfg.processOptions, user: cfg.User, extraHosts: cfg.HostConfig.ExtraHosts,
 		created: time.Now().UTC(), state: "created", next: pending(), removed: pending(), autoRemove: cfg.HostConfig.AutoRemove,
 	}
 	registry.jobs[id] = j
@@ -185,39 +187,39 @@ func (j *job) checkPID(pid int) bool {
 	return err == nil && string(data) == "0::/supalight/"+j.id+"\n"
 }
 
-func (j *job) network() (*os.File, error) {
+func (j *job) network() (*os.File, []string, error) {
 	if !strings.HasPrefix(j.mode, "container:") {
-		return nil, nil
+		return nil, j.extraHosts, nil
 	}
 	key := j.mode[10:]
 	target := lookup(key)
 	if target == nil {
 		if len(key) == 64 {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, errors.New("unknown network target")
+		return nil, nil, errors.New("unknown network target")
 	}
 	target.mu.Lock()
 	defer target.mu.Unlock()
 	if target.init == nil {
-		return nil, errors.New("network target is not running")
+		return nil, nil, errors.New("network target is not running")
 	}
 	pid := target.init.Pid
 	fd, err := os.Open(fmt.Sprintf("/proc/%d/ns/net", pid))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	host, hostErr := os.Stat("/proc/self/ns/net")
 	peer, peerErr := fd.Stat()
 	if !target.checkPID(pid) || hostErr != nil || peerErr != nil || os.SameFile(host, peer) {
 		fd.Close()
-		return nil, errors.New("network target exited")
+		return nil, nil, errors.New("network target exited")
 	}
-	return fd, nil
+	return fd, target.runningHosts, nil
 }
 
 func (j *job) start() error {
-	netns, err := j.network()
+	netns, hosts, err := j.network()
 	if netns != nil {
 		defer netns.Close()
 	}
@@ -227,7 +229,7 @@ func (j *job) start() error {
 		return errors.New("job is running or removed")
 	}
 	if err == nil {
-		err = j.launch(netns)
+		err = j.launch(netns, hosts)
 	}
 	if err != nil {
 		j.failedStart(err)
@@ -246,7 +248,12 @@ func (j *job) failedStart(err error) {
 	j.next = pending()
 }
 
-func (j *job) launch(netns *os.File) error {
+func (j *job) launch(netns *os.File, hosts []string) error {
+	if len(hosts) > 0 {
+		if err := os.WriteFile(jobsRoot+j.id+"/hosts", hostsFile(hosts), 0644); err != nil {
+			return err
+		}
+	}
 	mode := j.mode
 	if netns != nil {
 		mode = "inherited"
@@ -261,9 +268,12 @@ func (j *job) launch(netns *os.File) error {
 		return err
 	}
 	defer r.Close()
-	args := make([]string, 0, len(j.args)+4)
+	args := make([]string, 0, len(j.args)+5)
 	if j.options.custom {
 		args = append(args, "--job-config")
+	}
+	if len(hosts) > 0 {
+		args = append(args, "--job-hosts")
 	}
 	args = append(args, j.id, j.image, mode)
 	args = append(args, j.args...)
@@ -299,6 +309,7 @@ func (j *job) launch(netns *os.File) error {
 			}
 		}
 	}
+	j.runningHosts = hosts
 	j.state = "running"
 	j.started = time.Now().UTC()
 	j.finished = time.Time{}
@@ -316,6 +327,7 @@ func (j *job) reap(cmd *exec.Cmd) {
 		j.init = nil
 	}
 	j.finished = time.Now().UTC()
+	j.runningHosts = nil
 	j.state = "exited"
 	j.current.code = cmd.ProcessState.ExitCode()
 	if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {

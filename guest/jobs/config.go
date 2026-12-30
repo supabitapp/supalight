@@ -26,11 +26,14 @@ type processOptions struct {
 
 type config struct {
 	processOptions
+	user       *userLaunch
+	User       string
 	Image      string
 	Cmd        []string
 	Entrypoint []string
 	HostConfig struct {
 		NetworkMode string
+		ExtraHosts  []string
 		AutoRemove  bool
 	}
 }
@@ -71,7 +74,7 @@ func defaults(v any) bool {
 
 func allowedHostOption(key string, val any) bool {
 	switch key {
-	case "NetworkMode", "AutoRemove":
+	case "NetworkMode", "AutoRemove", "ExtraHosts":
 		return true
 	case "RestartPolicy":
 		if policy, ok := val.(map[string]any); ok && policy["Name"] == "no" {
@@ -132,7 +135,7 @@ func decode(r io.Reader) (config, error) {
 	}
 	for key, v := range fields {
 		switch key {
-		case "Image", "Cmd", "Entrypoint", "Env", "WorkingDir", "AttachStdout", "AttachStderr":
+		case "Image", "Cmd", "Entrypoint", "Env", "WorkingDir", "User", "AttachStdout", "AttachStderr":
 			continue
 		case "NetworkingConfig":
 			if defaultEndpoints(cfg.HostConfig.NetworkMode, v) {
@@ -159,6 +162,19 @@ func decode(r io.Reader) (config, error) {
 	default:
 		if !strings.HasPrefix(mode, "container:") || !namePattern.MatchString(mode[10:]) {
 			return cfg, errors.New("expected bridge, none or container:<id> networking")
+		}
+	}
+	if len(cfg.HostConfig.ExtraHosts) > 0 {
+		if strings.HasPrefix(mode, "container:") {
+			return cfg, errors.New("shared networks inherit host entries from their target")
+		}
+		if err := validateHosts(cfg.HostConfig.ExtraHosts); err != nil {
+			return cfg, err
+		}
+	}
+	if !defaultUser(cfg.User) {
+		if _, _, err := splitUser(cfg.User); err != nil {
+			return cfg, err
 		}
 	}
 	if err := cfg.processOptions.validate(true); err != nil {
@@ -299,5 +315,13 @@ func resolve(ctx context.Context, cfg *config) (string, []string, error) {
 			return "", nil, errors.New("invalid or oversized command")
 		}
 	}
-	return id, args, cfg.inherit(&image.imageConfig)
+	who, err := resolveUser(cfg.User, "/run/tasks/"+id+"/root")
+	if err == nil {
+		err = cfg.inherit(&image.imageConfig)
+	}
+	if err == nil && who != nil {
+		cfg.custom = true
+		cfg.user, err = who.launch(cfg.sandbox())
+	}
+	return id, args, err
 }

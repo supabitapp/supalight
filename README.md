@@ -140,6 +140,32 @@ The default network is a private bridge. Use `--network=none` to work offline or
 
 Jobs on the default bridge can bind TCP and UDP ports below 1024. Jobs with `--network=none` and one-shot tasks on their own networks cannot. A job or task that joins another network follows that network's port rules.
 
+Use `--add-host` with a DNS name and a literal IP address. For example, this job resolves `npm.internal` on its own loopback interface.
+
+```sh
+docker --host "$jobs_host" run --rm --network=none --add-host npm.internal:127.0.0.1 \
+  alpine:3.23 getent hosts npm.internal
+```
+
+Jobs accept up to 64 extra host entries. Jobs with entries mount a read-only `/etc/hosts` containing loopback aliases and the supplied names. `docker inspect` shows the job's own entries in `HostConfig.ExtraHosts`. A job sharing another job's network inherits its entries at each start and cannot supply its own. Sharing a full-engine container's network does not copy its hosts file. Use the Docker socket for `host-gateway`.
+
+The jobs socket does not support a symbolic link at `/etc/hosts` when a job supplies or inherits host entries, even if it runs as root. Use the full Docker socket in that case. Without host entries, Supalight leaves `/etc/hosts` in place, so it can remain a symbolic link.
+
+Use `--user` to run a job without root. Give a name from the image's `/etc/passwd` or a numeric ID, such as `--user node` or `--user 1000`. To choose the group, append a colon and a group name from the image's `/etc/group` or a numeric ID, as in `--user 1000:1000`. Numeric IDs need no entry in either file. Without a group in the request, the job gets the group of its passwd entry. An ID without an entry gets group 0, as in Docker. The job runs with that kernel user ID, that single group ID and no capabilities. `--user root`, `--user 0`, `--user 0:0` and `--user root:root` run the job as root, the same as without `--user`.
+
+A job with a non-root user is the exception to the `HOME` rule above. Its `HOME` comes from the passwd entry unless the job or image sets a non-empty value. An ID without an entry, or an entry with an empty home, gets `HOME=/`.
+
+```sh
+docker --host "$jobs_host" run --rm --network=none --user 1000:1000 alpine:3.23 \
+  sh -c 'id -u; id -g; echo "$HOME"; touch /tmp/mine; touch /etc/mine 2>/dev/null || echo denied'
+```
+
+This prints `1000`, `1000`, `/` and `denied`. File permissions apply as they do in Docker. Inside the job, files that belong to any other user or group show ID 65534, so `ls -l` and new archives report root's files as `nobody`. Programs such as `su` and `sudo` cannot gain privileges. `docker inspect` shows the requested value in `Config.User`. Supalight resolves the user once, when it creates the job.
+
+`/proc/self/uid_map` and `/proc/self/gid_map` describe the job's user namespace relative to its immediate parent, a namespace inside the sandbox. A job running as user and group 1000 reads the numbers `1000 0 1` in both files, where 0 is its ID in that parent namespace. The job's ID is 1000 both inside the job and in the guest kernel. A program that takes the middle number as the ID outside the job gets 0, so run `id` or read the `Uid` and `Gid` lines of `/proc/self/status` instead.
+
+Creation refuses a user who belongs to additional groups unless you name one group, as in `--user postgres:postgres`. It also refuses root with another group, ID 65534, and account files that link outside the image or through an absolute path. A job with a non-root user fails to start when `/etc` or `/etc/resolv.conf` is a link in its files, and its log shows `Cannot run the job as this user`. A non-root job with host entries reports the same error if `/etc/hosts` is a link. The working directory rule above also covers a directory the user cannot enter. Use the Docker socket for those cases, for `--group-add` and for images that set a non-root `USER`.
+
 After an interrupted start, check `docker ps -a` on the jobs socket for a job left in `created`. Remove unused jobs with `docker rm`. Even an exited job keeps the VM awake. An instance can hold 256 jobs. `docker logs` returns a snapshot of up to 1 MiB of recent combined output. Explicitly stopping Supalight discards all jobs, their files and their logs.
 
 Use `.build/supalight socket` for durable containers, Compose, builds, non-root images, volumes, ports, resource limits, health checks, stdin (`-i`), TTYs (`-t`), attaching to running containers, `docker logs -f` and translated images. The jobs socket implements a subset of Docker API v1.48. It never routes a container operation to the full engine.
