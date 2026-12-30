@@ -9,10 +9,9 @@ ready() {
 case "${1-}" in
     ready) ready; exit ;;
     listeners)
-        until [ -d /run/listeners/tasks ] && [ -d /run/listeners/jobs ] && [ -d /run/listeners/images ]; do
+        until [ -d /run/listeners/tasks ] && [ -d /run/listeners/images ]; do
             kill -0 "$2"
             kill -0 "$3"
-            kill -0 "$4"
             sleep .001
         done
         exit ;;
@@ -30,8 +29,6 @@ get() {
 
 idle() {
     if [ "${1-}" != engine ]; then
-        set -- /run/jobs/*
-        [ ! -d "$1" ] || return 1
         grep -qx 'populated 0' /sys/fs/cgroup/supalight/cgroup.events || return 1
     fi
     if [ -d /run/docker.waiting ]; then return 0; fi

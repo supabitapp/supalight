@@ -57,11 +57,10 @@ cleanup_engine() {
     echo $$ >/sys/fs/cgroup/cgroup.procs
     stop_containers cleanup
     echo 1 >/sys/fs/cgroup/engine/cgroup.kill
-    /sbin/jobs unmount
+    /sbin/images unmount
 }
 
 state=${1-}
-stop jobs
 stop tasks
 stop images
 if [ -d /sys/fs/cgroup/supalight ]; then

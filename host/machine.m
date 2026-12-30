@@ -62,14 +62,12 @@ static NSUInteger answerEnd(NSData *reply) {
 @property(nonatomic) struct sl_life *life;
 @property(nonatomic) int api;
 @property(nonatomic) int tasks;
-@property(nonatomic) int jobs;
 @property(nonatomic) int status;
 @property(nonatomic) NSString *home;
 @property(nonatomic) NSDictionary<NSString *, NSNumber *> *nodes;
 @property(nonatomic) NSMutableSet<Probe *> *probing;
 @property(nonatomic) unsigned connecting;
 @property(nonatomic) dispatch_source_t prober;
-@property(nonatomic) dispatch_source_t manager;
 @property(nonatomic) dispatch_source_t runner;
 @property(nonatomic) SLNetwork *network;
 @property(nonatomic) VZVirtioSocketDevice *device;
@@ -99,7 +97,7 @@ static NSUInteger answerEnd(NSData *reply) {
     sl_client_arrived(self.life);
     dispatch_block_t finished = ^{ sl_client_left(self.life, self); };
     [self.device connectToPort:port completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
-        if (socket && (port == 2375 || port == 2380)) sl_engine(client, socket, finished);
+        if (socket && port == 2375) sl_engine(client, socket, finished);
         else if (socket) sl_forward(client, socket, finished);
         else {
             close(client);
@@ -122,11 +120,11 @@ static NSUInteger answerEnd(NSData *reply) {
     return node && [node isEqual:self.nodes[name]];
 }
 
-- (void)reply:(Probe *)probe state:(NSData *)state answer:(NSData *)answer dormant:(BOOL)dormant {
+- (void)reply:(Probe *)probe state:(NSData *)state answer:(NSData *)answer {
     if (probe.done) return;
     probe.done = YES;
-    BOOL ready = answer && waiting(probe.client) && self.listener == probe.listener && [self kept:@"run.sock"] &&
-        [self kept:dormant ? @"jobs.sock" : @"docker.sock"];
+    BOOL ready = state && waiting(probe.client) && self.listener == probe.listener && [self kept:@"run.sock"] &&
+        [self kept:@"docker.sock"];
     if (!probe.timely) {
         close(probe.client);
     } else if (ready) {
@@ -144,7 +142,7 @@ static NSUInteger answerEnd(NSData *reply) {
 
 - (void)cut:(Probe *)probe {
     if (probe.reader) dispatch_source_cancel(probe.reader);
-    else [self reply:probe state:nil answer:nil dormant:NO];
+    else [self reply:probe state:nil answer:nil];
 }
 
 - (void)ask:(Probe *)probe port:(uint32_t)port then:(void (^)(NSData *))then {
@@ -212,29 +210,27 @@ static NSUInteger answerEnd(NSData *reply) {
     [self.probing addObject:probe];
     if (self.probing.count == SL_PROBES) dispatch_suspend(self.prober);
     [self ask:probe port:2379 then:^(NSData *state) {
-        BOOL dormant = state.length == 7 && !memcmp(state.bytes, "dormant", 7);
-        if (!dormant && (state.length != 6 || memcmp(state.bytes, "docker", 6))) {
-            [self reply:probe state:nil answer:nil dormant:NO];
-            return;
+        if (state.length == 7 && !memcmp(state.bytes, "dormant", 7)) {
+            [self reply:probe state:state answer:nil];
+        } else if (state.length == 6 && !memcmp(state.bytes, "docker", 6)) {
+            [self ask:probe port:2375 then:^(NSData *answer) {
+                [self reply:probe state:answer ? state : nil answer:answer];
+            }];
+        } else {
+            [self reply:probe state:nil answer:nil];
         }
-        [self ask:probe port:dormant ? 2380 : 2375 then:^(NSData *answer) {
-            [self reply:probe state:state answer:answer dormant:dormant];
-        }];
     }];
 }
 
 - (void)listen {
     __weak Machine *weak = self;
     self.listener = sl_listen(self.api, ^(int client) { [weak accept:client port:2375]; });
-    self.manager = sl_listen(self.jobs, ^(int client) { [weak accept:client port:2380]; });
     self.runner = sl_listen(self.tasks, ^(int client) { [weak accept:client port:2379]; });
 }
 
 - (void)part {
     dispatch_source_cancel(self.listener);
     dispatch_source_cancel(self.runner);
-    dispatch_source_cancel(self.manager);
-    self.manager = nil;
     self.runner = nil;
     self.listener = nil;
     for (Probe *probe in self.probing.copy) [self cut:probe];
@@ -295,7 +291,7 @@ static NSUInteger answerEnd(NSData *reply) {
         dispatch_source_set_event_handler(self.timer, ^{ [weak idleElapsed]; });
         dispatch_resume(self.timer);
         NSMutableDictionary<NSString *, NSNumber *> *nodes = [NSMutableDictionary dictionary];
-        for (NSString *name in @[@"docker.sock", @"jobs.sock", @"run.sock"]) {
+        for (NSString *name in @[@"docker.sock", @"run.sock"]) {
             NSNumber *node = socketNode([self.home stringByAppendingPathComponent:name]);
             if (node) nodes[name] = node;
         }
@@ -311,8 +307,7 @@ static NSUInteger answerEnd(NSData *reply) {
     if (self.listener) dispatch_source_cancel(self.listener);
     if (self.control) dispatch_source_cancel(self.control);
     if (self.runner) dispatch_source_cancel(self.runner);
-    if (self.manager) dispatch_source_cancel(self.manager);
-    for (Probe *probe in self.probing.copy) [self reply:probe state:nil answer:nil dormant:NO];
+    for (Probe *probe in self.probing.copy) [self reply:probe state:nil answer:nil];
     if (self.prober) dispatch_source_cancel(self.prober);
     int client;
     for (int left = SL_QUEUE; left && (client = accept(self.status, NULL, NULL)) >= 0; left--) [self turnAway:client];
@@ -345,7 +340,7 @@ static int statusSocket(NSString *home, int backlog) {
     return -1;
 }
 
-bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api, int stop, int tasks, int jobs,
+bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api, int stop, int tasks,
             const uint8_t *homePath, size_t homeSize, const uint8_t *hostPorts, size_t hostPortsSize) {
     NSString *home = sl_text(homePath, homeSize), *policy = sl_text(hostPorts, hostPortsSize);
     NSString *endpoint = [home stringByAppendingPathComponent:@"probe.sock"];
@@ -357,7 +352,6 @@ bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api
     vm.delegate = delegate;
     delegate.api = api;
     delegate.tasks = tasks;
-    delegate.jobs = jobs;
     delegate.status = status;
     delegate.home = home;
     delegate.life = life;

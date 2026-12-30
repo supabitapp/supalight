@@ -16,7 +16,7 @@ docker --host "$(.build/supalight socket)" run --rm alpine:3.23 uname -m
 
 The container should print `aarch64`. For multiple Docker commands in one shell, start Supalight, unset `DOCKER_CONTEXT`, then run `export DOCKER_HOST=$(.build/supalight socket)`. Use `unset DOCKER_HOST` when finished.
 
-`.build/supalight start` waits for Docker to answer. `.build/supalight start --jobs` waits for the [jobs API](#manage-short-lived-jobs) and can leave Docker dormant. The `socket` and `jobs` commands print socket addresses without starting the VM.
+`.build/supalight start` waits for Docker to answer. The `socket` command prints the socket address without starting the VM. Every Docker client uses that one socket. If you used the jobs API, see [Breaking changes](#breaking-changes).
 
 If `stop` times out, see [Stop the VM](#stop-the-vm).
 
@@ -79,119 +79,25 @@ Each task gets a fresh writable overlay, PID, user, mount, IPC, UTS and cgroup n
 
 Preparing a new image starts Docker, even with a full image ID. Supalight mounts a read-only view from containerd and keeps it on the data disk. On a later boot or wake that leaves Docker dormant, a tag or full image ID runs from that view without starting Docker. [Reuse has conditions](#reuse-an-image-without-docker). Supalight resolves a tag again on every invocation, so a moved tag applies to the next run. Within one boot, a full image ID can keep working even after Docker removes the tag.
 
-One-shot tasks use a private `run.sock` and never appear in `docker ps`. Use the [jobs socket](#manage-short-lived-jobs) if a command needs to outlive its client. Keep every instance socket private.
-
-## Manage short-lived jobs
-
-Point the Docker CLI at the socket printed by `.build/supalight jobs` to run short-lived Linux ARM64 containers. The Docker CLI can create, start, inspect, list, wait for, stop, kill and remove jobs. The jobs socket has its own container list.
-
-You can ping the jobs API and list jobs without starting Docker. A job starts Docker if it can't [reuse an image](#reuse-an-image-without-docker) prepared by a one-shot task or another job. The first request on the regular Docker socket also starts Docker. Use that socket to pull or build the image first.
-
-```sh
-.build/supalight start
-docker --host "$(.build/supalight socket)" pull --platform linux/arm64 alpine:3.23
-jobs_host=$(.build/supalight jobs)
-docker --host "$jobs_host" run --rm --network=none alpine:3.23 \
-  sh -c 'echo out; echo err >&2; exit 37'
-echo "$?"
-```
-
-In the foreground, the CLI streams `out` to stdout and `err` to stderr. The last command prints `37`, the job's exit code. `--rm` removes the job, its files and its logs on exit.
-
-Use `docker run -a stdout` or `-a stderr` to select one output stream. One client can [attach](guest/jobs/attach.go) at startup with `docker run` or, for output only, `docker start -a`.
-
-To pipe input to a foreground job, use `docker run --rm -i` as the default root user. Keep at least one output stream attached. The Docker CLI attaches both stdout and stderr by default.
-
-With the Linux ARM64 Node image stored in this instance, this command prints `arm64`.
-
-```sh
-printf '%s\n' 'console.log(process.arch)' |
-  docker --host "$jobs_host" run --rm -i --pull=never --network=none node:22.23.3-bookworm-slim node -
-```
-
-Closing stdin still lets the job send output. Disconnecting does not cancel the job. If a write to the client fails or exceeds the 15-second deadline per output frame, the service closes the attachment and stdin.
-
-A disconnect or output failure can leave the program with only part of the input followed by a normal end of file. `docker run` may report an error or return the program's exit code. If you need the entire input, have the program check its expected length or checksum.
-
-Use the regular Docker socket for a TTY (`-t`) or a second attachment. You also need it for stdin with `-d`, without `--rm` or as a non-root user.
-
-To run in the background and read the logs later, use `-d` and omit `--rm`.
-
-```sh
-id=$(docker --host "$jobs_host" run -d alpine:3.23 sh -c 'echo finished; exit 37')
-docker --host "$jobs_host" wait "$id"
-docker --host "$jobs_host" logs "$id"
-docker --host "$jobs_host" rm "$id"
-```
-
-Expect `37` from `wait` and `finished` from `logs`. Starting an exited job again preserves its writable files. Jobs use the same sandbox as one-shot tasks, with a private writable layer in guest memory. Creation resolves the current image tag and pins that image for the job. The image's entrypoint and command apply unless overridden.
-
-Jobs inherit the image environment and working directory. Jobs leave `PATH`, `HOSTNAME` and `HOME` unset unless the image or request supplies them. Use `--env KEY=value` to override a variable or `--env KEY=` to set an empty value. With `--env KEY`, the Docker CLI sends the value from your local environment if set and a bare key otherwise. Anyone who can inspect the job can read supplied values.
-
-Give `--workdir` an existing absolute directory without `..` components. The same rule applies to an image working directory. Jobs collapse repeated slashes and `.` components in requested paths. Jobs do not create missing directories. A start can succeed before the sandbox reports a directory error in the logs and exits with a nonzero status. Omit `--rm` when debugging a detached job. With `-d --rm`, the job and its logs disappear on exit.
-
-```sh
-docker --host "$jobs_host" run --rm --network=none --env NODE_ENV=production --workdir /tmp \
-  alpine:3.23 sh -c 'printf "%s %s\n" "$NODE_ENV" "$PWD"'
-```
-
-This command prints `production /tmp`. Omit `--rm` to keep the job and reuse its settings on restart. `docker inspect` shows the merged `Config.Env` and `Config.WorkingDir`. An empty working directory in inspect means the process starts in `/`.
-
-Inspect keeps bare keys and repeated entries in request order, followed by image entries for names the request omitted. A bare key suppresses the image value. For ordinary names the last assignment still takes effect, so `A=1` followed by `A` launches with `A=1`. For `PATH` and `HOSTNAME`, a final bare key also clears earlier assignments.
-
-The image environment and the merged list each have a limit of 512 entries and 64 KiB, including one terminator per entry. Image entries must contain `=`.
-
-The default network is a private bridge. Use `--network=none` to work offline or `--network=container:ID` to share a running job's network. A full Docker container ID works too, unless the container uses host networking.
-
-Jobs on the default bridge can bind TCP and UDP ports below 1024. Jobs with `--network=none` and one-shot tasks on their own networks cannot. A job or task that joins another network follows that network's port rules.
-
-Use `--add-host` with a DNS name and a literal IP address. For example, this job resolves `npm.internal` on its own loopback interface.
-
-```sh
-docker --host "$jobs_host" run --rm --network=none --add-host npm.internal:127.0.0.1 \
-  alpine:3.23 getent hosts npm.internal
-```
-
-Jobs accept up to 64 extra host entries. Jobs with entries mount a read-only `/etc/hosts` containing loopback aliases and the supplied names. `docker inspect` shows the job's own entries in `HostConfig.ExtraHosts`. A job sharing another job's network inherits its entries at each start and cannot supply its own. Sharing a full-engine container's network does not copy its hosts file. Use the Docker socket for `host-gateway`.
-
-The jobs socket does not support a symbolic link at `/etc/hosts` when a job supplies or inherits host entries, even if it runs as root. Use the full Docker socket in that case. Without host entries, Supalight leaves `/etc/hosts` in place, so it can remain a symbolic link.
-
-For jobs without stdin, use `--user` to run without root. Give a name from the image's `/etc/passwd` or a numeric ID, such as `--user node` or `--user 1000`. To choose the group, append a colon and a group name from the image's `/etc/group` or a numeric ID, as in `--user 1000:1000`. Numeric IDs need no entry in either file. Without a group in the request, the job gets the group of its passwd entry. An ID without an entry gets group 0, as in Docker. The job runs with that kernel user ID, that single group ID and no capabilities. `--user root`, `--user 0`, `--user 0:0` and `--user root:root` run the job as root, the same as without `--user`.
-
-A job with a non-root user is the exception to the `HOME` rule above. Its `HOME` comes from the passwd entry unless the job or image sets a non-empty value. An ID without an entry, or an entry with an empty home, gets `HOME=/`.
-
-```sh
-docker --host "$jobs_host" run --rm --network=none --user 1000:1000 alpine:3.23 \
-  sh -c 'id -u; id -g; echo "$HOME"; touch /tmp/mine; touch /etc/mine 2>/dev/null || echo denied'
-```
-
-This prints `1000`, `1000`, `/` and `denied`. File permissions apply as they do in Docker. Inside the job, files that belong to any other user or group show ID 65534, so `ls -l` and new archives report root's files as `nobody`. Programs such as `su` and `sudo` cannot gain privileges. `docker inspect` shows the requested value in `Config.User`. Supalight resolves the user once, when it creates the job.
-
-`/proc/self/uid_map` and `/proc/self/gid_map` describe the job's user namespace relative to its immediate parent, a namespace inside the sandbox. A job running as user and group 1000 reads the numbers `1000 0 1` in both files, where 0 is its ID in that parent namespace. The job's ID is 1000 both inside the job and in the guest kernel. A program that takes the middle number as the ID outside the job gets 0, so run `id` or read the `Uid` and `Gid` lines of `/proc/self/status` instead.
-
-Creation refuses a user who belongs to additional groups unless you name one group, as in `--user postgres:postgres`. It also refuses root with another group, ID 65534, and account files that link outside the image or through an absolute path. A job with a non-root user fails to start when `/etc` or `/etc/resolv.conf` is a link in its files, and its log shows `Cannot run the job as this user`. A non-root job with host entries reports the same error if `/etc/hosts` is a link. The working directory rule above also covers a directory the user cannot enter. Use the Docker socket for those cases, for `--group-add` and for images that set a non-root `USER`.
-
-After an interrupted start, check `docker ps -a` on the jobs socket for a job left in `created`. Remove unused jobs with `docker rm`. Even an exited job keeps the VM awake. An instance can hold 256 jobs. `docker logs` returns a snapshot of up to 1 MiB of recent combined output. Explicitly stopping Supalight discards all jobs, their files and their logs.
-
-Use `.build/supalight socket` for durable containers, Compose, builds, non-root images, volumes, ports, resource limits, health checks, attaching to running containers, `docker logs -f` and translated images. The jobs socket implements a subset of Docker API v1.48. It never routes a container operation to the full engine.
+One-shot tasks use a private `run.sock` and never appear in `docker ps`. Use `docker run -d` on the Docker socket if a command needs to outlive its client. Keep every instance socket private.
 
 ### Reuse an image without Docker
 
-While Docker is dormant, jobs and one-shot tasks can reuse a prepared image by tag or full image ID. The image must be a single image, or an index with exactly one Linux ARM64 image, and Docker's store must still hold its manifest, config and every layer. Supalight reads the store without changing it and follows the current tag on every job and task. Anything else starts Docker and takes the usual path. That covers an image that is new, removed, changed or has several ARM64 variants, and a guest built with a different Docker release than Supalight expects.
+While Docker is dormant, one-shot tasks can reuse a prepared image by tag or full image ID. The image must be a single image, or an index with exactly one Linux ARM64 image, and Docker's store must still hold its manifest, config and every layer. Supalight reads the store without changing it and follows the current tag on every task. Anything else starts Docker and takes the usual path. That covers an image that is new, removed, changed or has several ARM64 variants, and a guest built with a different Docker release than Supalight expects.
 
-While Docker runs, a new job or a task named by tag is refused if Docker removed or replaced the ARM64 files an earlier job or task used in this boot. A task given the full `sha256:` image ID still runs from the mounted view until the VM stops. Existing jobs keep their files and settings. Restart Supalight to use the image again.
+While Docker runs, a task named by tag is refused if Docker removed or replaced the ARM64 files an earlier task used in this boot. A task given the full `sha256:` image ID still runs from the mounted view until the VM stops. Restart Supalight to use the image again.
 
-During [cleanup](guest/jobs/pins.go), Supalight tries to keep at most 512 views and drop views for images Docker no longer offers. Cleanup runs when the VM stops or sleeps with Docker running or when Docker starts at boot. The cache can exceed that target between cleanups or if cleanup is delayed. A removed image's layers can still occupy disk space that `docker system df` does not count. An older Supalight build can discard these views when it boots.
+During [cleanup](guest/images/pins.go), Supalight tries to keep at most 512 views and drop views for images Docker no longer offers. Cleanup runs when the VM stops or sleeps with Docker running or when Docker starts at boot. The cache can exceed that target between cleanups or if cleanup is delayed. A removed image's layers can still occupy disk space that `docker system df` does not count. An older Supalight build can discard these views when it boots.
 
 ## When the VM sleeps
 
-By default, Supalight checks for work after 60 seconds without a connected client. A running task, any job (even an exited one) or an open Docker event stream keeps the VM awake. So do running or paused containers, containers with a restart policy, enabled plugins and an active Swarm. Stopped containers without a restart policy can stay on disk.
+By default, Supalight checks for work after 60 seconds without a connected client. A running task or an open Docker event stream keeps the VM awake. So do running or paused containers, containers with a restart policy, enabled plugins and an active Swarm. Stopped containers without a restart policy can stay on disk.
 
-When idle, the guest stops Docker if it is running and unmounts the disk. A small Blood process holds the Mac sockets open. The next connection to the Docker, jobs or task socket wakes the VM.
+When idle, the guest stops Docker if it is running and unmounts the disk. A small Blood process holds the Mac sockets open. The next connection to the Docker or task socket wakes the VM.
 
-`supalight status` checks readiness without waking a sleeping VM, starting Docker or resetting the idle timer. It reports `Docker dormant` when the jobs API is ready and Docker hasn't started.
+`supalight status` checks readiness without waking a sleeping VM, starting Docker or resetting the idle timer. It reports `Docker dormant` when a one-shot task woke the VM and Docker hasn't started. The first connection to the Docker socket starts it.
 
-During a transition, the check can wait about five seconds before giving up. `Stopped or starting` (exit code 1) means the check couldn't confirm the VM's state. A running VM started by an older version can also give this result. To switch the VM to the new version, run `supalight stop` and then `supalight start` when you can interrupt your workloads. Save any job files and logs you need before stopping.
+During a transition, the check can wait about five seconds before giving up. `Stopped or starting` (exit code 1) means the check couldn't confirm the VM's state. A running VM started by an older version can also give this result. To switch the VM to the new version, run `supalight stop` and then `supalight start` when you can interrupt your workloads.
 
 Supalight can defer Docker on a new disk or after a verified clean, idle shutdown. It starts Docker at boot for older disks without that record, pending recovery, saved containers (even stopped ones), Swarm data or plugin state. Docker applies restart policies when it starts.
 
@@ -217,7 +123,7 @@ Existing disks keep their format. Disks with fast commits enabled remain at risk
 
 The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
-The [guest relay](guest/network.c) accepts jobs connections over vsock only from the host. It forwards requests to a private Unix socket. The first request starts a [Go service](guest/jobs) that looks up images through containerd and uses the [task launcher](guest/tasks.c) for isolation. While Docker is dormant it reads containerd's store read-only instead. The guest build installs the Go toolchain in a build stage. The Mac needs no Go installation.
+The [task launcher](guest/tasks.c) accepts one-shot tasks over vsock only from the host and isolates each one. To prepare an image, it asks a [Go service](guest/images) on a Unix socket that never leaves the guest. The first request starts that service. It looks up images through containerd. While Docker is dormant it reads containerd's store read-only instead. The guest build installs the Go toolchain in a build stage. The Mac needs no Go installation.
 
 ## Networking
 
@@ -337,6 +243,25 @@ Expect `MemTotal` just under 1 GiB and `SwapTotal` near 3 GiB. The shell request
 ## Current limits
 
 Use only disposable development data and [shut down the VM gracefully](#stop-the-vm). On two earlier builds, Docker listed a deleted container again after an abrupt VM stop and reported that its writable layer was missing. We don't know whether this still happens in the current release or, if so, how often.
+
+## Breaking changes
+
+Supalight serves one Docker socket with one container list. The jobs API, the `jobs.sock` socket and its separate container list no longer exist. `supalight jobs` and `supalight start --jobs` exit with status 2 and name this section. Nothing listens at `jobs.sock`. Supalight never forwards a jobs request to Docker.
+
+Move each use of the jobs socket as follows.
+
+| Earlier use | Use now |
+| --- | --- |
+| `supalight start --jobs` | `supalight start`. It waits for Docker. |
+| A foreground command without input, such as `docker --host "$(supalight jobs)" run --rm IMAGE COMMAND` | `supalight run IMAGE COMMAND`. Name the command, because `run` ignores the image entrypoint and command. |
+| Piped input with `docker run --rm -i` | `docker run --rm -i` with `--host "$(supalight socket)"`. `supalight run` closes standard input. |
+| A named or detached job, and `docker start`, `wait`, `logs`, `inspect`, `ps`, `stop`, `kill` or `rm` on it | The same Docker commands with `--host "$(supalight socket)"`. |
+| `--env`, `--workdir`, `--user` or `--add-host` | The same flags with `--host "$(supalight socket)"`. `supalight run` takes none of them. It uses the image's environment and working directory and requires the default root user. |
+| `--network=none` or `--network=container:ID` | `supalight run --network=none` or `--network=container:ID` with the full ID of a running Docker container. Docker accepts the same flags. |
+
+Review isolation before you move a script to the Docker socket. A job ran without capabilities, behind a seccomp allowlist, in its own user namespace, with a writable layer in guest memory. A Docker container gets Docker's default capabilities and keeps its writable layer on the data disk until you remove it. Add `--rm`, `--cap-drop=ALL` and `--security-opt=no-new-privileges` where a script relied on those limits. `supalight run` keeps the restricted sandbox.
+
+Jobs held their files and logs in guest memory. On an instance started by an earlier build, read the logs you need from the jobs socket with that build before you run `supalight stop`. Images prepared for jobs stay on the data disk and work with `supalight run`.
 
 ## Settings
 

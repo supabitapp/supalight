@@ -1,0 +1,138 @@
+import contextlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from pathlib import Path
+
+from streams import get
+from tasks import IMAGE, check, docker, run
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+from cycles import Engine
+
+
+SERVICE = ["sh", "-ec", "trap 'exit 0' TERM; while :; do sleep .1; done"]
+
+
+def check_sockets():
+    home = Path(os.environ["SUPALIGHT_HOME"])
+    found = sorted(path.name for path in home.iterdir() if path.is_socket())
+    check(found == ["docker.sock", "probe.sock", "run.sock", "stop.sock"], f"unexpected sockets: {found}")
+    for name in found:
+        check((home / name).stat().st_mode & 0o777 == 0o600, f"{name} must be private")
+
+
+def check_retired(cli):
+    for args in (["jobs"], ["start", "--jobs"]):
+        result = subprocess.run([cli, *args], capture_output=True, timeout=10)
+        guidance = result.stderr.decode()
+        check(result.returncode == 2 and not result.stdout and guidance.count("\n") == 1 and
+              "was removed" in guidance and "Breaking changes in README.md" in guidance,
+              f"{args} did not fail with migration guidance: {result!r}")
+    check_sockets()
+
+
+@contextlib.contextmanager
+def events():
+    filters = urllib.parse.quote(json.dumps({"type": ["container"]}))
+    with get("docker", "/events?filters=" + filters) as stream:
+        def actions(identifier, last):
+            seen = []
+            while last not in seen:
+                event = json.loads(stream.readline())
+                if event["Actor"]["ID"] == identifier:
+                    seen.append(event["Action"])
+            return seen
+        yield actions
+
+
+def in_order(seen, *expected):
+    remaining = iter(seen)
+    return all(action in remaining for action in expected)
+
+
+def check_cli_container(api, actions):
+    identifier = docker("create", "--name", "contract", "-i", IMAGE, "sh", "-ec", 'read line; echo "got $line"; exit 37')
+    try:
+        check(api.api("GET", identifier + "/json")["Name"] == "/contract", "API cannot see the CLI's container")
+        check(docker("ps", "-aq", "--no-trunc", "--filter", "name=^contract$") == identifier, "CLI list lost the ID")
+        result = subprocess.run(["docker", "start", "-ai", "contract"], input=b"hello\n", capture_output=True, timeout=20)
+        check((result.returncode, result.stdout) == (37, b"got hello\n"), f"wrong attached run: {result!r}")
+        check(api.api("POST", identifier + "/wait?condition=not-running")["StatusCode"] == 37, "API lost the exit code")
+        check(docker("logs", "contract") == "got hello", "logs lost after exit")
+        seen = actions(identifier, "die")
+        check(in_order(seen, "create", "start", "die"), f"wrong events for the CLI's container: {seen}")
+    finally:
+        docker("rm", "-f", identifier)
+    check(actions(identifier, "destroy")[-1] == "destroy", "missing removal event")
+
+
+def check_api_container(api, actions):
+    identifier = api.create("arm64", IMAGE, SERVICE, "bridge")
+    docker("network", "create", "contract")
+    try:
+        api.api("POST", identifier + "/start")
+        check(docker("inspect", "-f", "{{.State.Running}}", identifier) == "true", "CLI cannot see the API's container")
+        docker("network", "connect", "contract", identifier)
+        networks = json.loads(docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", identifier))
+        check(sorted(networks) == ["bridge", "contract"], f"network not added after creation: {sorted(networks)}")
+        check(docker("exec", identifier, "echo", "attached") == "attached", "cannot exec long after creation")
+        docker("restart", "-t", "1", identifier)
+        docker("kill", "-s", "TERM", identifier)
+        check(docker("wait", identifier) == "0", "container missed its signal")
+    finally:
+        docker("rm", "-f", identifier)
+        docker("network", "rm", "contract")
+    seen = actions(identifier, "destroy")
+    check(in_order(seen, "create", "start", "restart", "kill", "die", "destroy"),
+          f"wrong events for the API's container: {seen}")
+
+
+def check_compose(api, actions):
+    if subprocess.run(["docker", "compose", "version"], capture_output=True, timeout=10).returncode:
+        print("Skipping the Compose check because the plugin is missing", file=sys.stderr)
+        return
+    project = tempfile.mkdtemp(prefix="supalight-compose.")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSE_")}
+    compose = ["docker", "compose", "--project-directory", project, "-p", "contract", "-f", project + "/compose.yaml"]
+    try:
+        Path(project, "compose.yaml").write_text(json.dumps({"services": {"web": {
+            "image": IMAGE, "command": SERVICE, "pull_policy": "never", "stop_grace_period": "1s"}}}))
+        subprocess.run([*compose, "up", "-d"], check=True, capture_output=True, timeout=60, env=env)
+        identifier = subprocess.check_output([*compose, "ps", "-q", "--no-trunc", "web"], text=True, timeout=20, env=env).strip()
+        labels = api.api("GET", identifier + "/json")["Config"]["Labels"]
+        check(labels["com.docker.compose.service"] == "web", "API cannot see the Compose container")
+        check(docker("inspect", "-f", "{{.State.Running}}", identifier) == "true", "CLI cannot see the Compose container")
+        subprocess.run([*compose, "down", "-t", "1"], check=True, capture_output=True, timeout=60, env=env)
+        seen = actions(identifier, "destroy")
+        check(in_order(seen, "create", "start", "die", "destroy"), f"wrong events for the Compose container: {seen}")
+    finally:
+        subprocess.run([*compose, "down", "-t", "1"], capture_output=True, timeout=60, env=env)
+        shutil.rmtree(project)
+
+
+def check_tasks_stay_private():
+    before = docker("ps", "-aq", "--no-trunc")
+    start = docker("info", "--format", "{{.SystemTime}}")
+    out, _ = run(IMAGE, "echo", "task")
+    check(out == b"task\n", "task lost its output")
+    end = docker("info", "--format", "{{.SystemTime}}")
+    recorded = docker("events", "--since", start, "--until", end, "--filter", "type=container")
+    check(not recorded and docker("ps", "-aq", "--no-trunc") == before, f"a task appeared in Docker: {recorded}")
+
+
+def main(cli):
+    check_retired(cli)
+    with events() as actions, contextlib.closing(Engine("Docker=" + os.environ["DOCKER_HOST"])) as api:
+        check_cli_container(api, actions)
+        check_api_container(api, actions)
+        check_compose(api, actions)
+    check_tasks_stay_private()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

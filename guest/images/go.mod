@@ -1,4 +1,4 @@
-module github.com/supabitapp/supalight/guest/jobs
+module github.com/supabitapp/supalight/guest/images
 
 go 1.26.6
 

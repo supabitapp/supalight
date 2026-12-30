@@ -59,10 +59,9 @@ def check_backpressure():
             raise RuntimeError("Attached stream was corrupted or truncated")
         with get("docker", f"/containers/{container}/archive?path=/data") as reply:
             time.sleep(0.2)
-            for service in ("jobs", "docker"):
-                with get(service, "/_ping") as ping:
-                    if ping.read() != b"OK":
-                        raise RuntimeError(f"{service} ping failed with a stalled archive")
+            with get("docker", "/_ping") as ping:
+                if ping.read() != b"OK":
+                    raise RuntimeError("Docker ping failed with a stalled archive")
             with tarfile.open(fileobj=reply, mode="r|") as archive:
                 if archive.extractfile(archive.next()).read() != data:
                     raise RuntimeError("Archive changed after the reader resumed")

@@ -19,35 +19,18 @@ priv fn declared(head: str) -> Option<str> {
     length
 }
 
-priv fn ping_headers(text: str, jobs: bool) -> Option<Health> {
-    let lines = text.split("\r\n")
-    if lines[0] != "HTTP/1.1 200 OK" || declared(text) != .Some("2") { return .None }
-    let health = Health.Ready
-    for i in 1..lines.len() {
-        let .Ok(field) = try std.text.split_once(lines[i], ": ") else { return .None }
-        if std.text.ascii_lower_str(field.before) == "supalight-engine" {
-            if !jobs || health is .DockerDormant || field.after != "dormant" { return .None }
-            health = .DockerDormant
-        }
-    }
-    .Some(health)
-}
-
-priv fn pong(text: str, jobs: bool) -> Option<Health> {
-    let .Ok(end) = try text.find("\r\n\r\n") else { return .None }
-    if text[end + 4..text.len()] != "OK" { return .None }
-    ping_headers(text[0..end], jobs)
+priv fn pong(text: str) -> bool {
+    let .Ok(end) = try text.find("\r\n\r\n") else { return false }
+    let head = text[0..end]
+    head.starts_with("HTTP/1.1 200 OK\r\n") && declared(head) == .Some("2") && text[end + 4..text.len()] == "OK"
 }
 
 priv fn verdict(text: str) -> Option<Health> {
     if text == "sleeping\n" { return .Some(Health.Parking) }
+    if text == "dormant\n" { return .Some(Health.DockerDormant) }
     let .Ok(line) = try text.find("\n") else { return .None }
-    let jobs = text[0..line] == "dormant"
-    if !jobs && text[0..line] != "docker" { return .None }
-    if text.len() - line > 8185 { return .None }
-    let .Some(health) = pong(text[line + 1..text.len()], jobs) else { return .None }
-    if jobs && health is .Ready { return .None }
-    .Some(health)
+    if text[0..line] != "docker" || text.len() - line > 8185 || !pong(text[line + 1..text.len()]) { return .None }
+    .Some(Health.Ready)
 }
 
 priv fn ping(path: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
@@ -69,8 +52,8 @@ priv fn ping(path: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Cl
         let text = reply.to_str() ?? ""
         let .Ok(end) = try text.find("\r\n\r\n") else { continue }
         if text.len() < end + 6 { continue }
-        let .Some(health) = pong(text, path.ends_with("/jobs.sock")) else { break }
-        return health
+        if !pong(text) { break }
+        return .Ready
     }
     fail std.sys.io(.Invalid, path)
 }
@@ -128,14 +111,13 @@ priv fn locked(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError }
     }
 }
 
-priv fn wait_for_client(api: std.os.BorrowedFd, stop: std.os.BorrowedFd, tasks: std.os.BorrowedFd, jobs: std.os.BorrowedFd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+priv fn wait_for_client(api: std.os.BorrowedFd, stop: std.os.BorrowedFd, tasks: std.os.BorrowedFd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     let read = std.sys.Interest.of(.Readable)
     std.sys.Poll.register_fd(mut poller, api, std.sys.Token { raw: 1 }, read)?
     std.sys.Poll.register_fd(mut poller, stop, std.sys.Token { raw: 2 }, read)?
     std.sys.Poll.register_fd(mut poller, tasks, std.sys.Token { raw: 3 }, read)?
-    std.sys.Poll.register_fd(mut poller, jobs, std.sys.Token { raw: 4 }, read)?
     let events: Vec<std.sys.PollEvent> = Vec.new()
     while std.sys.Poll.wait(mut poller, mut events, .None)? == 0 {}
     for event in events {
@@ -168,7 +150,7 @@ priv fn control_lock(home: str, inherited: Option<str>) -> std.os.Fd needs { std
     move fd
 }
 
-priv fn serve(home: str, move worker: std.sys.Command, move control: std.os.Fd) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+priv fn serve(home: str, move worker: std.sys.Command, move control: std.os.Fd) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
     let handoff = Option.Some(move control)
     defer { if move handoff is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
     let lock = std.sys.Fs.open("$home/machine.lock", .ReadWriteCreateNoFollow)?
@@ -177,11 +159,9 @@ priv fn serve(home: str, move worker: std.sys.Command, move control: std.os.Fd) 
     let api_path = "$home/docker.sock"
     let stop_path = "$home/stop.sock"
     let task_path = "$home/run.sock"
-    let job_path = "$home/jobs.sock"
     remove_socket(api_path)?
     remove_socket(stop_path)?
     remove_socket(task_path)?
-    remove_socket(job_path)?
     let api = std.sys.Unix.listen_with_mode(api_path, 128, 0o600)?
     defer { std.sys.Net.close(move api) ?? () }
     defer { std.sys.Fs.remove(api_path) ?? () }
@@ -191,22 +171,17 @@ priv fn serve(home: str, move worker: std.sys.Command, move control: std.os.Fd) 
     let tasks = std.sys.Unix.listen_with_mode(task_path, 128, 0o600)?
     defer { std.sys.Net.close(move tasks) ?? () }
     defer { std.sys.Fs.remove(task_path) ?? () }
-    let jobs = std.sys.Unix.listen_with_mode(job_path, 128, 0o600)?
-    defer { std.sys.Net.close(move jobs) ?? () }
-    defer { std.sys.Fs.remove(job_path) ?? () }
     disk(home)?
     if handoff.take() is .Some(fd) { std.sys.Fs.close(move fd)? }
     let _ = inherit(lock.borrow())?
     let api_fd = inherit(api.borrow())?
     let stop_fd = inherit(stop.borrow())?
     let task_fd = inherit(tasks.borrow())?
-    let job_fd = inherit(jobs.borrow())?
     worker.args.push("$api_fd")
     worker.args.push("$stop_fd")
     worker.args.push("$task_fd")
-    worker.args.push("$job_fd")
-    let eager = std.sys.Env.arg(2) == .Some("--eager")
-    if eager { worker.args.push("--eager") }
+    worker.args.push("--eager")
+    let eager = true
     worker.stdout = .Inherit
     worker.stderr = .Inherit
     loop {
@@ -220,7 +195,7 @@ priv fn serve(home: str, move worker: std.sys.Command, move control: std.os.Fd) 
             eager = false
         }
         let wake = std.sys.Fs.with_lock("$home/sleep.lock", .Exclusive, || {
-            wait_for_client(api.borrow(), stop.borrow(), tasks.borrow(), jobs.borrow())?
+            wait_for_client(api.borrow(), stop.borrow(), tasks.borrow())?
         })?
         if !wake { return 0 }
     }
@@ -237,7 +212,6 @@ priv fn launch(home: str, path: str, deadline: u64, control: std.os.BorrowedFd) 
         let inherited = std.os.from_raw(raw)
         defer std.sys.Fs.close_quiet(move inherited)
         command.args = ["serve", "$raw"]
-        if path.ends_with("/docker.sock") { command.args.push("--eager") }
         std.sys.spawn_io(command, std.sys.SpawnOptions {
             stdin: .Null,
             stdout: .File { path: "$home/machine.log" },
@@ -312,7 +286,6 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
         remove_socket("$home/docker.sock")?
         remove_socket("$home/stop.sock")?
         remove_socket("$home/run.sock")?
-        remove_socket("$home/jobs.sock")?
         remove_socket("$home/probe.sock")?
         return true
     }
@@ -334,6 +307,16 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
     false
 }
 
+priv fn retired(command: str, option: Option<str>) -> Option<str> {
+    if command == "jobs" {
+        return .Some("The jobs socket was removed. Use the Docker socket from supalight socket for named containers, stdin and lifecycle commands, or supalight run for a foreground command. See Breaking changes in README.md.")
+    }
+    if command == "start" && option == .Some("--jobs") {
+        return .Some("start --jobs was removed. Run supalight start, then use the Docker socket or supalight run. See Breaking changes in README.md.")
+    }
+    .None
+}
+
 priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
     let host = "unix://$home/docker.sock"
     if !home.starts_with("/") || home.len() > 90 {
@@ -341,10 +324,6 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         return 2
     }
     if command == "run" { return run_image(home)? }
-    if command == "jobs" {
-        std.sys.Stdio.write_out("unix://$home/jobs.sock\n")?
-        return 0
-    }
     if command == "socket" {
         std.sys.Stdio.write_out("$host\n")?
         return 0
@@ -355,7 +334,7 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         loop {
             let health = try probe(home, deadline)
             if health is .Ok(.DockerDormant) {
-                std.sys.Stdio.write_out("Jobs ready at unix://$home/jobs.sock (Docker dormant)\n")?
+                std.sys.Stdio.write_out("Running at $host (Docker dormant)\n")?
                 return 0
             }
             if health is .Ok(.Ready) {
@@ -381,12 +360,15 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         return 1
     }
     let option = std.sys.Env.arg(1)
-    let jobs = option == .Some("--jobs")
-    let start = command == "start" && (option.is_none() || jobs && std.sys.Env.arg(2).is_none())
+    if retired(command, option) is .Some(guidance) {
+        std.sys.Stdio.eprintln(guidance)
+        return 2
+    }
+    let start = command == "start" && option.is_none()
     let force = option == .Some("--force") && std.sys.Env.arg(2).is_none()
     let stopping = command == "stop" && (option.is_none() || force)
     if command != "serve" && !start && !stopping {
-        std.sys.Stdio.write_out("Usage: supalight start [--jobs] | status | socket | jobs | stop [--force] | run [--network=MODE] IMAGE COMMAND [ARG...]\n")?
+        std.sys.Stdio.write_out("Usage: supalight start | status | socket | stop [--force] | run [--network=MODE] IMAGE COMMAND [ARG...]\n")?
         return if command == "help" { 0 } else { 2 }
     }
     if !std.sys.Fs.exists(home)? {
@@ -461,24 +443,22 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         let control = control_lock(home, option)?
         return serve(home, move worker, move control)?
     }
-    let path = if jobs { "$home/jobs.sock" } else { "$home/docker.sock" }
+    let path = "$home/docker.sock"
     let ready = {
         let control = control_lock(home, .None)?
         defer std.sys.Fs.close_quiet(move control)
         let deadline = std.sys.Clock.now() + 30000000000
         if locked("$home/machine.lock")? {
-            (try ping(path, deadline)) is .Ok(.Ready) | .Ok(.DockerDormant)
+            (try ping(path, deadline)) is .Ok(.Ready)
         } else {
             launch(home, path, deadline, control.borrow())?
         }
     }
     if !ready {
-        let service = if jobs { "Jobs API" } else { "Docker" }
-        std.sys.Stdio.eprintln("$service is unavailable. Check $home/machine.log")
+        std.sys.Stdio.eprintln("Docker is unavailable. Check $home/machine.log")
         return 1
     }
-    let service = if jobs { "Supalight jobs" } else { "Supalight" }
-    std.sys.Stdio.write_out("$service ready. DOCKER_HOST=unix://$path\n")?
+    std.sys.Stdio.write_out("Supalight ready. DOCKER_HOST=$host\n")?
     0
 }
 
@@ -539,12 +519,14 @@ test "the host callback policy accepts only explicit ports or a named policy" {
 
 test "a status reply counts only when its token matches a complete answer" {
     let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
-    let dormant = "HTTP/1.1 200 OK\r\nSupalight-Engine: dormant\r\nContent-Length: 2\r\n\r\nOK"
     assert verdict("docker\n$ok") is .Some(.Ready)
-    assert verdict("dormant\n$dormant") is .Some(.DockerDormant)
+    assert verdict("dormant\n") is .Some(.DockerDormant)
     assert verdict("sleeping\n") is .Some(.Parking)
     assert verdict("dormant\n$ok") is .None
-    assert verdict("docker\n$dormant") is .None
+    assert verdict("dormant") is .None
+    assert verdict("docker\n") is .None
+    assert verdict("docker\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\nOK") is .None
+    assert verdict("docker\nHTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\nOK") is .None
     assert verdict("docker\n${ok}K") is .None
     assert verdict("docker\n${ok[0..39]}") is .None
     assert verdict("docker$ok") is .None
@@ -553,4 +535,11 @@ test "a status reply counts only when its token matches a complete answer" {
     assert verdict("sleeping") is .None
     assert verdict(ok) is .None
     assert verdict("") is .None
+}
+
+test "retired commands explain where their use moved" {
+    assert retired("jobs", .None).unwrap_or("").contains("supalight socket")
+    assert retired("start", .Some("--jobs")).unwrap_or("").contains("supalight start")
+    assert retired("start", .None) is .None
+    assert retired("stop", .Some("--force")) is .None
 }

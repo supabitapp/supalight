@@ -1,6 +1,8 @@
 import concurrent.futures
 import os
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -87,15 +89,60 @@ def check_tags():
     run("local/moving", "true", status=125)
 
 
-def check_cancellation():
-    process = subprocess.Popen([sys.argv[1], "run", IMAGE, "sh", "-ec",
-                                "echo ready; exec >/dev/null 2>&1; sleep 120 & wait"], stdout=subprocess.PIPE)
+def frame(*fields):
+    payload = b"".join(field + b"\0" for field in fields)
+    return struct.pack("!I", len(payload)) + payload
+
+
+def exchange(request, *, leave_after=None):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(10)
+        client.connect(os.path.join(os.environ["SUPALIGHT_HOME"], "run.sock"))
+        client.sendall(request)
+        with client.makefile("rb") as reply:
+            return reply.read(leave_after)
+
+
+def check_framing():
+    invalid = b"\x02\x00\x00\x15Invalid task request\n\x03\x00\x00\x7d"
+    image = IMAGE.encode()
+    requests = {
+        "oversize": struct.pack("!I", 65537),
+        "unterminated": struct.pack("!I", 21) + image + b"\0bridge\0tr",
+        "missing command": frame(image, b"bridge"),
+        "empty command": frame(image, b"bridge", b""),
+        "empty image": frame(b"", b"bridge", b"true"),
+        "image with a newline": frame(b"alpine\n:3.23", b"bridge", b"true"),
+        "long image": frame(b"a" * 4097, b"bridge", b"true"),
+        "too many arguments": frame(image, b"bridge", *[b"a"] * 1023),
+    }
+    for name, request in requests.items():
+        check(exchange(request) == invalid, f"accepted a request with {name}")
+    result = subprocess.run([sys.argv[1], "run", IMAGE], capture_output=True, timeout=10)
+    check(result.returncode == 2 and b"Usage" in result.stderr, "CLI accepted a run without a command")
+    for image in ("", "a" * 4097):
+        run(image, "true", status=125)
+
+
+def check_command():
+    source = docker("create", IMAGE, "true")
     try:
-        check(process.stdout.readline() == b"ready\n", "task did not start")
+        docker("commit", "-c", 'ENTRYPOINT ["/bin/false"]', "-c", 'CMD ["ignored"]',
+               "-c", "ENV GREETING=image", "-c", "WORKDIR /srv", source, "local/entry")
     finally:
-        process.terminate()
-        process.wait(timeout=5)
-    for _ in range(20):
+        docker("rm", source)
+    try:
+        out, _ = run("local/entry", "sh", "-c", 'echo "$GREETING $PWD $#"')
+        check(out == b"image /srv 0\n", f"command did not replace the image entrypoint: {out!r}")
+    finally:
+        docker("rmi", "local/entry")
+    piped = subprocess.run([sys.argv[1], "run", IMAGE, "sh", "-c", "cat; echo closed"],
+                           input=b"ignored\n", capture_output=True, timeout=20)
+    check((piped.returncode, piped.stdout) == (0, b"closed\n"), "task received standard input")
+
+
+def wait_clean():
+    for _ in range(40):
         result = docker("run", "--rm", "--privileged", "--cgroupns=host", "--network=host",
                         "--pid=host", IMAGE, "nsenter", "-t", "1", "-m", "-p", "-n", "--", "sh", "-ec", """
             for path in /sys/fs/cgroup/supalight/[0-9]* /sys/class/net/sltask*; do
@@ -109,14 +156,45 @@ def check_cancellation():
     raise RuntimeError("task resources survived cancellation")
 
 
+def check_interrupts():
+    for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+        process = subprocess.Popen([sys.argv[1], "run", IMAGE, "sh", "-ec",
+                                    "echo ready; exec >/dev/null 2>&1; sleep 120 & wait"], stdout=subprocess.PIPE,
+                                   preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        try:
+            check(process.stdout.readline() == b"ready\n", "task did not start")
+        finally:
+            process.send_signal(sent)
+            process.wait(timeout=5)
+        check(process.returncode == -sent, f"CLI survived {sent.name}")
+        wait_clean()
+
+
+def check_lost_clients():
+    waiting = frame(IMAGE.encode(), b"bridge", b"sh", b"-ec", b"echo ready; sleep 120 & wait")
+    check(exchange(waiting, leave_after=10) == b"\x01\x00\x00\x06ready\n", "task did not start")
+    exchange(waiting[:12], leave_after=0)
+    exchange(frame(b"local/no-such-image", b"bridge", b"true"), leave_after=0)
+    wait_clean()
+    run(IMAGE, "true")
+
+
+def check_restart():
+    image = docker("image", "inspect", "--format", "{{.Id}}", IMAGE)
+    before = docker("ps", "-aq", "--no-trunc")
+    for command in ("stop", "start"):
+        subprocess.run([sys.argv[1], command], check=True, timeout=35, stdout=subprocess.DEVNULL)
+    for reference in (IMAGE, IMAGE, image, image[7:], f"alpine@{image}"):
+        out, _ = run(reference, "sh", "-ec", "test ! -e /proof; echo kept >/proof; cat /proof")
+        check(out == b"kept\n", f"wrong output from {reference} after a restart")
+    run(f"alpine@sha256:{'0' * 64}", "true", status=125)
+    check(docker("ps", "-aq", "--no-trunc") == before, "a task left a Docker container")
+
+
 def main():
     path = Path(os.environ["SUPALIGHT_HOME"]) / "run.sock"
     check(path.stat().st_mode & 0o777 == 0o600, "task socket must be private")
-    with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(5)
-        client.connect(str(path))
-        client.sendall(b"\x00\x01\x00\x01")
-        check(client.recv(1) == b"\x02", "oversize request accepted")
+    check_framing()
     with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
         list(pool.map(isolated, range(48)))
     check_placement()
@@ -127,7 +205,10 @@ def main():
     out, err = run(image, "sh", "-c", "head -c 1048585 /dev/zero; head -c 131073 /dev/zero >&2")
     check(out == bytes(1048585) and err == bytes(131073), "truncated binary streams")
     check_tags()
-    check_cancellation()
+    check_command()
+    check_interrupts()
+    check_lost_clients()
+    check_restart()
 
 
 if __name__ == "__main__":

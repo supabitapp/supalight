@@ -14,7 +14,7 @@ host: .build/supalight .build/supalight-vm
 	mv $@.tmp $@
 
 guest: .build/guest/.ready
-.build/guest/.ready: $(wildcard guest/* guest/jobs/*)
+.build/guest/.ready: $(wildcard guest/* guest/images/*)
 	mkdir -p $(@D)
 	docker buildx build --platform linux/arm64 --output type=local,dest=$(@D)/../export guest
 	cd $(@D) && mv ../export/Image ../export/initrd ../export/system.ext4 .

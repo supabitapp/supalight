@@ -74,7 +74,7 @@ func moby(ctx context.Context, limit time.Duration) (context.Context, context.Ca
 }
 
 func current(ctx context.Context, id string, image *mountedImage) error {
-	changed := errors.New("this image's ARM64 files changed or left Docker after its first job, restart Supalight to use it again")
+	changed := errors.New("this image's ARM64 files changed or left Docker after its first task, restart Supalight to use it again")
 	if image.Manifest != "" {
 		ctx, cancel := moby(ctx, 3*time.Second)
 		defer cancel()

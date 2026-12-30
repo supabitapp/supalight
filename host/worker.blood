@@ -59,8 +59,8 @@ priv fn memory_bytes(mib: u64) -> u64 {
 }
 
 priv fn settings(args: [str]) -> Option<Settings> {
-    let eager = args.len() == 15 && args[14] == "--eager"
-    if args.len() != 14 && !eager { return .None }
+    let eager = args.len() == 14 && args[13] == "--eager"
+    if args.len() != 13 && !eager { return .None }
     .Some(Settings {
         home: args[0].clone(),
         cpus: number(args[1]),
@@ -126,7 +126,7 @@ priv fn sockets(args: [str]) -> Option<Vec<i32>> needs { Adapter, std.sys.Stdio 
     for text in args {
         let fd = std.num.parse_i32(text) ?? -1
         if fd < 3 || !Adapter.unix_socket(fd) {
-            std.sys.Stdio.eprintln("Expected four listening Unix sockets")
+            std.sys.Stdio.eprintln("Expected three listening Unix sockets")
             return .None
         }
         if fds.contains(fd) { return .None }
@@ -138,7 +138,7 @@ priv fn sockets(args: [str]) -> Option<Vec<i32>> needs { Adapter, std.sys.Stdio 
 priv fn work(args: [str]) -> u8 needs { Virtualization, Adapter, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(settings) = settings(args) else { return 2 }
     std.sys.Process.ignore_sigpipe()
-    let .Some(fds) = sockets(args[10..14]) else { return 2 }
+    let .Some(fds) = sockets(args[10..13]) else { return 2 }
     if !settings.share.is_empty() && Virtualization.encloses(settings.share, settings.home) {
         std.sys.Stdio.eprintln("Cannot share a directory containing Supalight's private state")
         return 1
@@ -148,7 +148,7 @@ priv fn work(args: [str]) -> u8 needs { Virtualization, Adapter, std.sys.Fs, std
     defer Virtualization.release(config)
     if !configure(config, settings, guest) { return 1 }
     let life = Life.new(settings.idle)
-    if !Adapter.run(config, mut life, fds[0], fds[1], fds[2], fds[3], settings.home, settings.host_ports) {
+    if !Adapter.run(config, mut life, fds[0], fds[1], fds[2], settings.home, settings.host_ports) {
         std.sys.Stdio.eprintln("Cannot listen at ${settings.home}/probe.sock")
         return 1
     }
@@ -163,8 +163,8 @@ pub fn main() -> u8 {
     }
 }
 
-test "the worker takes ten settings, four sockets and an optional eager flag" {
-    let args: Vec<str> = ["/state", "6", "8192", "full", "30", "sha256:a", "none", "/work", "rw", "512", "7", "8", "9", "10"]
+test "the worker takes ten settings, three sockets and an optional eager flag" {
+    let args: Vec<str> = ["/state", "6", "8192", "full", "30", "sha256:a", "none", "/work", "rw", "512", "7", "8", "9"]
     let .Some(parsed) = settings(args) else { fail std.Malformed { at: 0 } }
     assert parsed.home == "/state" && parsed.cpus == 6 && parsed.memory_mib == 8192 && parsed.full_sync
     assert parsed.idle == 30 && parsed.images == "sha256:a" && parsed.host_ports == "none"
@@ -173,9 +173,9 @@ test "the worker takes ten settings, four sockets and an optional eager flag" {
     assert (settings(args) ?? parsed).eager
     args.push("extra")
     assert settings(args).is_none()
-    assert settings(args[0..13]).is_none()
-    args[14] = "--lazy"
-    assert settings(args[0..15]).is_none()
+    assert settings(args[0..12]).is_none()
+    args[13] = "--lazy"
+    assert settings(args[0..14]).is_none()
 }
 
 test "a malformed number configures nothing" {
@@ -194,7 +194,7 @@ test "a memory size too large for the host stays too large" {
 }
 
 test "the kernel command line names each enabled feature once" {
-    let args: Vec<str> = ["/state", "4", "4096", "fsync", "60", "", "all", "", "ro", "0", "7", "8", "9", "10"]
+    let args: Vec<str> = ["/state", "4", "4096", "fsync", "60", "", "all", "", "ro", "0", "7", "8", "9"]
     let .Some(plain) = settings(args) else { fail std.Malformed { at: 0 } }
     assert command_line(plain, false) == BOOT
     assert command_line(plain, true) == "$BOOT supalight.cache supalight.rosetta"

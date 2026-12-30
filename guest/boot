@@ -158,18 +158,15 @@ start_engine() {
 }
 start_listeners() (
     mkdir -p /sys/fs/cgroup/supalight /run/tasks
-    mkdir -m700 /run/jobs /run/listeners
+    mkdir -m700 /run/listeners
     echo +pids >/sys/fs/cgroup/supalight/cgroup.subtree_control
     /sbin/tasks </dev/null &
     tasks=$!
     echo "$tasks" >/run/tasks.pid
-    /sbin/tasks jobs </dev/null &
-    jobs=$!
-    echo "$jobs" >/run/jobs.pid
     /sbin/tasks images </dev/null &
     images=$!
     echo "$images" >/run/images.pid
-    timeout -k 1 5 /sbin/idle listeners "$tasks" "$jobs" "$images"
+    timeout -k 1 5 /sbin/idle listeners "$tasks" "$images"
 )
 serve() {
     trap 'exec /sbin/network abort "${daemon:-0}"' EXIT

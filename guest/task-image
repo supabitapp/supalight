@@ -6,7 +6,7 @@ if [ "$1" = recover ]; then
         exec 9>>/run/tasks/preparing
         flock -xn 9 || exit 0
     fi
-    /sbin/jobs reconcile || echo "Image cleanup postponed to the next shutdown" >&2
+    /sbin/images reconcile || echo "Image cleanup postponed to the next shutdown" >&2
     exit 0
 fi
 if [ "$1" = unmount ]; then
@@ -22,7 +22,7 @@ if [ "$1" = unmount ]; then
     done
     if grep -q ' /run/tasks/sha256:' /proc/self/mountinfo; then exit 1; fi
     rm -f /run/tasks/sha256:*/config
-    if [ -S "$CONTAINERD_ADDRESS" ]; then exec /sbin/jobs reconcile; fi
+    if [ -S "$CONTAINERD_ADDRESS" ]; then exec /sbin/images reconcile; fi
     exit 0
 fi
 id=$1

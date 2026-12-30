@@ -26,46 +26,6 @@ python3 bench/cycles.py "Supalight=$host" --arm64-node > control.csv
 python3 bench/cycles.py "Supalight=$host" --cache-for Supalight > cached.csv
 ```
 
-## Jobs and full Docker
-
-Use a dedicated instance with ARM64 Alpine and Node on disk. The two sockets have separate container lists and share the same images. The jobs socket keeps writable files until removal or VM shutdown. The Docker socket uses persistent storage.
-
-```sh
-host=$(.build/supalight socket)
-jobs_host=$(.build/supalight jobs)
-python3 bench/cycles.py "Jobs=$jobs_host" "Docker=$host" \
-  --native-only --write-read --arm64-node --rounds 90 > jobs.csv
-```
-
-The `--write-read` case checks that `/proof` is absent, writes the shell's PID, reads it back and verifies it before exiting with code 37. Both sockets must return 37. The Node case starts the image's default entrypoint and checks the process architecture.
-
-To measure first use, stop the test instance and supply its home explicitly. The [first-job benchmark](first_job.py) alternates which image goes first after boot. The first position includes launching the jobs service. Each image needs a mount for this boot and can [reuse a view](../guest/jobs/images.go) from an earlier boot. The script times a second cycle on each image before moving on. It excludes VM startup and shutdown.
-
-```sh
-.build/supalight stop
-python3 bench/first_job.py "${SUPALIGHT_HOME:-$HOME/.supalight}" \
-  --engine updated .build/supalight --rounds 12 > first-job.csv
-```
-
-Pass another `--engine NAME CLI` to compare two builds on the same disk. Use a multiple of four rounds for a balanced two-build comparison.
-
-### Boot to the first checked job
-
-Use `--start-jobs IMAGE` with a stopped, dedicated test instance and a local ARM64 image that provides `sh`. Supply a tag or a full image ID. Keep the image unchanged. Run one preparation boot and exclude it from the measurements.
-
-```sh
-home=${SUPALIGHT_HOME:?Set SUPALIGHT_HOME to the stopped test instance}
-image=alpine:3.23
-python3 bench/first_job.py "$home" --engine updated .build/supalight \
-  --start-jobs "$image" --rounds 1 > prepare.csv
-python3 bench/first_job.py "$home" --engine updated .build/supalight \
-  --start-jobs "$image" --rounds 12 > jobs-start.csv
-```
-
-Each row covers one boot. `start_ms` times `start --jobs` through jobs readiness. `first_ms` and `second_ms` time separate bridge cycles that check a fresh filesystem, write and read back the shell PID, require exit 37 and remove the job. `start_to_first_ms` runs from CLI launch through the first removal, including the initial jobs ping. Shutdown falls outside the timers.
-
-The jobs socket reports `dormant` on `/_ping` while Docker is deferred. The script records this hint before the first cycle and after each removal. A missing hint yields `not-dormant`. Keep those boots separate when `engine_before` shows an eager fallback. The hint alone cannot establish Docker readiness. Even a preloaded image can activate Docker during lookup.
-
 ## One-shot tasks
 
 Compare a complete `run.sock` exchange with a Docker create, start, wait and remove cycle. Both paths run the same command directly, with the image entrypoint disabled. Each task opens a new connection, receives the exit code and waits for EOF. The Docker client reuses its HTTP connection. The two interfaces provide different lifecycle guarantees.
@@ -76,6 +36,16 @@ python3 bench/tasks.py "$host" --cli .build/supalight --rounds 30 > commands.csv
 ```
 
 The socket test resolves image IDs before timing. The CLI test times the full command, including process startup and tag resolution. Both include a second workload that checks for a clean filesystem, writes and reads the round number, then exits with code 37. Add `--node` after pulling the ARM64 Node image. Pass additional Docker sockets as `NAME=unix:///absolute/path` after the instance socket. Use the same CPU and memory limits for each VM and omit round zero from warm statistics.
+
+To measure first use, stop the test instance and supply its home explicitly. The [first-task benchmark](first_task.py) starts the instance, then times two tasks from each image by tag and alternates which image goes first. The first task from an image mounts its files for this boot and can [reuse a view](../guest/images/images.go) from an earlier boot. The timers exclude VM startup and shutdown.
+
+```sh
+.build/supalight stop
+python3 bench/first_task.py "${SUPALIGHT_HOME:-$HOME/.supalight}" \
+  --engine updated .build/supalight --rounds 12 > first-task.csv
+```
+
+Pass another `--engine NAME CLI` to compare two builds on the same disk. Use a multiple of four rounds for a balanced two-build comparison.
 
 ## Where one Docker cycle goes
 
@@ -173,6 +143,8 @@ python3 bench/cycles.py "baseline=$baseline" "updated=$updated" --native-only --
 
 ### Warm managed jobs
 
+This section and the next measured the jobs API, a second container endpoint that Supalight has since [removed](../README.md#breaking-changes). The results stay for comparison with [one-shot tasks](#arm64-commands). The current scripts cannot reproduce them.
+
 The [job and Docker samples](results/jobs.csv) cover [the same build](https://github.com/supabitapp/supalight/commit/8402d69e94a35b9ff2ede39ec34b6954c610f93d) with two CPUs and 8 GiB. The two endpoints shared a VM. A third endpoint in a separate VM participated in the rotation. The CSV contains both Supalight endpoints. Each row below pools two 90-round passes with the initial endpoint order reversed. Times are milliseconds, excluding round zero in each pass.
 
 | Command | Network | Jobs median | Jobs p95 | Docker median | Docker p95 |
@@ -184,7 +156,7 @@ The [job and Docker samples](results/jobs.csv) cover [the same build](https://gi
 | Node | Bridge | 13.45 | 17.24 | 54.66 | 74.21 |
 | Node | Shared | 12.94 | 17.23 | 38.94 | 56.77 |
 
-All six cases use separate create, start, wait and remove requests. Jobs retain files across starts but lose them on VM shutdown. Use full Docker when you need persistent container state, mounts, published ports or resource limits. See the [jobs guide](../README.md#manage-short-lived-jobs) for the supported options.
+All six cases use separate create, start, wait and remove requests. Jobs retain files across starts but lose them on VM shutdown. Use full Docker when you need persistent container state, mounts, published ports or resource limits.
 
 ### First job after boot
 

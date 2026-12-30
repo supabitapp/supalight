@@ -40,14 +40,14 @@ ADD --checksum=sha256:14b15ae7280262fa0ba696dd7e7f2173774c6be1cea6a9c5f29331ee60
 COPY toolchain /patch-toolchain
 RUN sh /patch-toolchain
 
-FROM toolchain AS jobs
-COPY jobs/go.mod jobs/go.sum /src/
+FROM toolchain AS images
+COPY images/go.mod images/go.sum /src/
 RUN cd /src && go mod download
-COPY jobs/ /src/
+COPY images/ /src/
 RUN --mount=type=cache,target=/root/.cache/go-build sha256sum -c /go-runtime.sha256 && cd /src && \
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /jobs . && sha256sum /jobs && \
-    install -d /out/usr/share/licenses/supalight-jobs && cd /out/usr/share/licenses/supalight-jobs && \
-    go version -m /jobs > modules && \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /images . && sha256sum /images && \
+    install -d /out/usr/share/licenses/supalight-images && cd /out/usr/share/licenses/supalight-images && \
+    go version -m /images > modules && \
     echo 'Go scheduler backport of https://go.dev/cl/873403 for https://go.dev/issue/83882.' > SOURCE
 
 FROM toolchain AS shim
@@ -60,13 +60,13 @@ FROM base AS system
 RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
 RUN apk add --no-cache --no-scripts bubblewrap containerd-ctr dnsmasq git json-c libmnl
-COPY jobs/go.mod /jobs.mod
+COPY images/go.mod /images.mod
 RUN same=true; for module in github.com/containerd/containerd/v2 go.etcd.io/bbolt; do \
-        version=$(awk -v module="$module" '$1 == module { print $2 }' /jobs.mod); \
+        version=$(awk -v module="$module" '$1 == module { print $2 }' /images.mod); \
         grep -aqF "$(printf '%s\t%s\t' "$module" "$version")" /usr/bin/dockerd || same=false; \
     done; if "$same"; then touch /etc/offline-images; else \
-        echo "Docker's containerd or bbolt differs from guest/jobs/go.mod, so every job and task will start Docker." >&2; \
-    fi; rm /jobs.mod
+        echo "Docker's containerd or bbolt differs from guest/images/go.mod, so every task will start Docker." >&2; \
+    fi; rm /images.mod
 RUN echo '277d3c58f6d26b3eeaa0e24e600a3f8c972326d5e53545f7bdefbde78ff8117b  /usr/bin/containerd-shim-runc-v2' | sha256sum -c || \
     { echo 'Alpine shim changed. Verify https://go.dev/issue/83882 and remove or refresh the shim build.' >&2; exit 1; }
 COPY --from=shim /shim /usr/bin/containerd-shim-runc-v2
@@ -77,8 +77,8 @@ COPY --from=kernel /src/flow.ko /src/swap.ko /lib/
 COPY --from=network /network /sbin/network
 COPY --from=tasks /task.bpf /etc/task.bpf
 COPY --from=tasks /tasks /sbin/tasks
-COPY --from=jobs /jobs /sbin/jobs
-COPY --from=jobs /out/ /
+COPY --from=images /images /sbin/images
+COPY --from=images /out/ /
 COPY inittab rosetta.json /etc/
 COPY --chmod=755 boot shutdown lease idle cache-runtime task-image task-bridge /sbin/
 

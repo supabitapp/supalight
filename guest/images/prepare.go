@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"sync/atomic"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/distribution/reference"
 	digest "github.com/opencontainers/go-digest"
 	"github.com/opencontainers/image-spec/identity"
 	"golang.org/x/sys/unix"
@@ -22,10 +24,9 @@ import (
 )
 
 type imageConfig struct {
-	Env, Entrypoint, Cmd         []string
-	WorkingDir, StopSignal, User string
-	Healthcheck                  json.RawMessage
-	Volumes                      map[string]struct{}
+	Env              []string
+	WorkingDir, User string
+	Volumes          map[string]struct{}
 }
 
 var engine = http.Client{
@@ -224,4 +225,43 @@ func pin(id string) func(root string, lock *os.File) (*mountedImage, error) {
 		}
 		return &mountedImage{imageConfig: *image, Chain: parent}, nil
 	}
+}
+
+var imageID = regexp.MustCompile("^sha256:[0-9a-f]{64}$")
+
+func defaultUser(spec string) bool {
+	switch spec {
+	case "", "0", "root", "0:0", "root:root":
+		return true
+	}
+	return false
+}
+
+type unknownImage struct{ error }
+
+func prepareImage(ctx context.Context, ref string) (string, *mountedImage, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	if id, image, cached := offline(ref); cached {
+		return id, image, nil
+	}
+	if _, err := reference.ParseAnyReference(ref); err != nil {
+		return "", nil, unknownImage{err}
+	}
+	if err := ensureEngine(ctx); err != nil {
+		return "", nil, err
+	}
+	id, err := imageDigest(ctx, ref)
+	if err != nil {
+		if _, lookup := status.FromError(err); !lookup || status.Code(err) == codes.NotFound {
+			err = unknownImage{err}
+		}
+		return "", nil, err
+	}
+	image, err := loadImage(id, pin(id))
+	if err != nil {
+		return "", nil, err
+	}
+	return id, image, current(ctx, id, image)
 }

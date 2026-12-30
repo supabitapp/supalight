@@ -527,9 +527,8 @@ static int relay(char **args, int aborting) {
         if (aborting) return finish(&s);
         s.phase = RUNNING;
     }
-    struct sockaddr_un jobs = {.sun_family = AF_UNIX, .sun_path = SL_JOBS_SOCKET};
     if (s.phase != FAILED && bind_service(s.loop, 2376, control, &s) &&
-        bind_service(s.loop, 2377, control, NULL) && bind_service(s.loop, 2380, accept_engine, &jobs) &&
+        bind_service(s.loop, 2377, control, NULL) &&
         bind_service(s.loop, 2375, accept_engine, (void *)&engine)) {
         if (event_base_dispatch(s.loop)) s.phase = FAILED;
     } else {
