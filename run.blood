@@ -9,105 +9,7 @@ priv fn receive(fd: std.os.Fd, mut buffer: std.bytes.Bytes, count: u64) needs { 
     }
 }
 
-priv enum Lookup { Image { id: str }, Missing, Refused { message: str }, Legacy }
-
-priv fn read_before(fd: std.os.Fd, path: str, mut buffer: std.bytes.Bytes, deadline: u64) -> u64 needs { std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
-    let now = std.sys.Clock.now()
-    if now >= deadline { fail std.sys.io(.TimedOut, path) }
-    std.sys.read_fd_within(fd.borrow().raw_fd(), path, mut buffer, deadline - now, false)?
-}
-
-priv fn pinned(reference: str) -> Option<str> {
-    let size = reference.len()
-    if size == 64 && image_id_valid("sha256:$reference") { return .Some("sha256:$reference") }
-    if size < 71 || !reference.is_char_boundary(size - 71) || !image_id_valid(reference[size - 71..size]) { return .None }
-    if size > 71 && reference.byte(size - 72) != '@' { return .None }
-    .Some("${reference[size - 71..size]}")
-}
-
-priv fn prepared(reply: str, reference: str) -> Option<Lookup> {
-    let .Ok(end) = try reply.find("\r\n\r\n") else { return .None }
-    let body = reply[end + 4..reply.len()]
-    if declared(reply[0..end]) != .Some("${body.len()}") { return .None }
-    if reply.starts_with("HTTP/1.1 200 OK\r\n") {
-        if !image_id_valid(body) { return .None }
-        if pinned(reference) is .Some(id) {
-            if id != body { return .None }
-        }
-        return .Some(.Image { id: "$body" })
-    }
-    if reply.starts_with("HTTP/1.1 501 Not Implemented\r\n") && body == "{\"message\":\"use the Docker socket for this operation\"}\n" { return .Some(.Legacy) }
-    if body.trim().is_empty() { return .None }
-    if reply.starts_with("HTTP/1.1 404 Not Found\r\n") { return .Some(.Missing) }
-    if reply.starts_with("HTTP/1.1 400 Bad Request\r\n") { return .Some(.Refused { message: body.trim().clone() }) }
-    .None
-}
-
-priv fn prepare(home: str, reference: str, deadline: u64) -> Lookup needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
-    let path = "$home/jobs.sock"
-    if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
-    let fd = std.os.unix_connect_nonblocking(path) catch {
-        e => { fail std.sys.io_of(e.code, path) },
-    }
-    defer { std.sys.Net.close(move fd) ?? () }
-    std.sys.Net.send(fd, "POST /_supalight/prepare HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: ${reference.len()}\r\n\r\n$reference")?
-    let reply = std.bytes.Bytes.new()
-    while reply.len() <= 8192 {
-        if read_before(fd, path, mut reply, deadline)? == 0 {
-            if prepared(reply.to_str() ?? "", reference) is .Some(lookup) { return lookup }
-            break
-        }
-    }
-    fail std.sys.io(.Invalid, path)
-}
-
-priv fn inspect(home: str, image: str, deadline: u64) -> str needs { std.os.Libc, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
-    let path = "$home/docker.sock"
-    if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
-    let fd = std.sys.Unix.connect(path)?
-    defer { std.sys.Net.close(move fd) ?? () }
-    let name = ""
-    std.url.encode_component(mut name, image)
-    std.sys.Net.send(fd, "GET /v1.48/images/$name/json HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
-    let response = std.bytes.Bytes.new()
-    let offset: u64 = 0
-    while response.len() < 4194304 {
-        if read_before(fd, path, mut response, deadline)? == 0 { break }
-        if offset == 0 {
-            let end = std.bytes.find(response.view_of(), 0, response.len(), "\r\n\r\n")
-            if end == response.len() { continue }
-            let headers = response.to_str_range(0, end) ?? ""
-            if !headers.starts_with("HTTP/1.0 200 ") { return "" }
-            offset = end + 4
-        }
-        let body = std.json.Cursor.new(response.view_range(offset, response.len()))
-        let document = try body.next_doc()
-        if document is .Ok(.Some(value)) { return value.str_or("Id", "") ?? "" }
-    }
-    ""
-}
-
-priv fn resolve_image(home: str, image: str) -> Lookup needs { std.os.Libc, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
-    let unknown = Lookup.Refused { message: "Cannot resolve local image $image. Pull or build it first." }
-    if image.starts_with("sha256:") {
-        return if image_id_valid(image) { .Image { id: image.clone() } } else { unknown }
-    }
-    if image.len() > 4096 { return unknown }
-    let deadline = std.sys.Clock.now() + 30000000000
-    let first = prepare(home, image, deadline)?
-    if first is .Image { .. } || first is .Refused { .. } { return first }
-    let id = inspect(home, image, deadline)?
-    if !image_id_valid(id) { return unknown }
-    if pinned(image).unwrap_or(id.clone()) != id { fail std.sys.io(.Invalid, "$home/docker.sock") }
-    if first is .Legacy { return .Image { id } }
-    match prepare(home, id, deadline)? {
-        .Missing => unknown,
-        .Legacy => { fail std.sys.io(.Invalid, "$home/jobs.sock") },
-        checked => checked,
-    }
-}
-
-priv fn run_image(home: str) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+priv fn run_image(home: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
     let args = std.os.args()
     let index: u64 = 1
     let network = "bridge"
@@ -119,17 +21,10 @@ priv fn run_image(home: str) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.E
         std.sys.Stdio.eprintln("Usage: supalight run [--network=bridge|none|container:ID] IMAGE COMMAND [ARG...]")
         return 2
     }
-    let image = match try resolve_image(home, args[index]) {
-        .Ok(.Image { id }) => id,
-        .Ok(.Refused { message }) => {
-            std.sys.Stdio.eprintln(message)
-            return 125
-        },
-        .Ok(_) => { fail std.sys.io(.Invalid, "$home/jobs.sock") },
-        .Err(e) => {
-            std.sys.Stdio.eprintln("Cannot prepare the image. If Supalight is running, run supalight stop, then supalight start. Check $home/machine.log")
-            fail e
-        },
+    let image = args[index]
+    if image.is_empty() || image.len() > 4096 || image.contains("\n") {
+        std.sys.Stdio.eprintln("Cannot resolve local image $image. Pull or build it first.")
+        return 125
     }
     let request = std.bytes.Bytes.new()
     request.push_u32_be(0)
@@ -159,65 +54,4 @@ priv fn run_image(home: str) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.E
         receive(fd, mut buffer, count)?
         if kind == 1 { std.sys.Stdio.write_out(buffer)? } else { std.sys.Stdio.write_err_bytes(buffer)? }
     }
-}
-
-test "a prepared image needs one exact ID in a complete reply" {
-    let id = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    let ok = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
-    let .Some(.Image { id: found }) = prepared("${ok}Content-Length: 71\r\nConnection: close\r\n\r\n$id", "alpine:3.23") else { fail std.Malformed { at: 0 } }
-    assert found == id
-    assert prepared("${ok}Content-Length: 72\r\n\r\n$id", "alpine:3.23") is .None
-    assert prepared("${ok}Content-Length: 72\r\n\r\n$id\n", "alpine:3.23") is .None
-    assert prepared("${ok}Content-Length: 0\r\nContent-Length: 71\r\n\r\n$id", "alpine:3.23") is .None
-    assert prepared("${ok}Content-Length: 71\r\nContent-Length: 71\r\n\r\n$id", "alpine:3.23") is .None
-    assert prepared("${ok}Transfer-Encoding: chunked\r\n\r\n$id", "alpine:3.23") is .None
-    assert prepared("${ok}Transfer-Encoding: chunked\r\nContent-Length: 71\r\n\r\n$id", "alpine:3.23") is .None
-    assert prepared("${ok}\r\n$id", "alpine:3.23") is .None
-    assert prepared("${ok}Content-Length 71\r\n\r\n$id", "alpine:3.23") is .None
-    assert prepared("${ok}Content-Length: 071\r\n\r\n$id", "alpine:3.23") is .None
-    assert prepared("${ok}Content-Length: 70\r\n\r\n${id[0..70]}", "alpine:3.23") is .None
-    assert prepared("${ok}Content-Length: 71\r\n\r\n${id[0..70]}G", "alpine:3.23") is .None
-    assert prepared("${ok}Content-Length: 71\r\n$id", "alpine:3.23") is .None
-    assert prepared("HTTP/1.0 200 OK\r\nContent-Length: 71\r\n\r\n$id", "alpine:3.23") is .None
-    assert prepared("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 71\r\n\r\n$id", "alpine:3.23") is .None
-    assert prepared("", "alpine:3.23") is .None
-}
-
-test "a reply must carry the ID that the reference pins" {
-    let a = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    let b = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    let head = "HTTP/1.1 200 OK\r\nContent-Length: 71\r\n\r\n"
-    assert pinned(a) == .Some(a.clone())
-    assert pinned("local/proof:cur@$a") == .Some(a.clone())
-    assert pinned(a[7..71]) == .Some(a.clone())
-    assert pinned("local/proof:cur") is .None
-    assert pinned("x$a") is .None
-    assert pinned("sha256:abcdef") is .None
-    for reference in [a.clone(), "local/proof:cur@$a", "local/proof@$a", "${a[7..71]}"] {
-        assert prepared("$head$a", reference) is .Some(.Image { .. })
-        assert prepared("$head$b", reference) is .None
-    }
-    assert prepared("$head$b", "local/proof:cur") is .Some(.Image { .. })
-}
-
-test "only the previous guest's complete refusal selects the Docker lookup" {
-    let legacy = "{\"message\":\"use the Docker socket for this operation\"}\n"
-    let head = "HTTP/1.1 501 Not Implemented\r\nContent-Type: application/json\r\n"
-    assert prepared("${head}Content-Length: 55\r\n\r\n$legacy", "alpine:3.23") is .Some(.Legacy)
-    assert prepared("${head}Content-Length: 56\r\n\r\n$legacy", "alpine:3.23") is .None
-    assert prepared("${head}Content-Length: 55\r\n\r\n${legacy[0..40]}", "alpine:3.23") is .None
-    assert prepared("${head}Content-Length: 40\r\n\r\n${legacy[0..40]}", "alpine:3.23") is .None
-    assert prepared("${head}Content-Length: 110\r\n\r\n$legacy$legacy", "alpine:3.23") is .None
-    assert prepared("${head}Content-Length: 20\r\n\r\n{\"message\":\"other\"}\n", "alpine:3.23") is .None
-    assert prepared("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 55\r\n\r\n$legacy", "alpine:3.23") is .None
-}
-
-test "a miss and a refusal are different replies" {
-    assert prepared("HTTP/1.1 404 Not Found\r\nContent-Length: 12\r\n\r\nnot a local\n", "alpine:3.23") is .Some(.Missing)
-    let .Some(.Refused { message }) = prepared("HTTP/1.1 400 Bad Request\r\nContent-Length: 41\r\n\r\nneed an image with the default root user\n", "alpine:3.23") else { fail std.Malformed { at: 0 } }
-    assert message == "need an image with the default root user"
-    assert prepared("HTTP/1.1 400 Bad Request\r\nContent-Length: 40\r\n\r\nn", "alpine:3.23") is .None
-    assert prepared("HTTP/1.1 404 Not Found\r\nContent-Length: 40\r\n\r\nn", "alpine:3.23") is .None
-    assert prepared("HTTP/1.1 400 Bad Request\r\nContent-Length: 1\r\n\r\n\n", "alpine:3.23") is .None
-    assert prepared("HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 28\r\n\r\nimage preparation timed out\n", "alpine:3.23") is .None
 }

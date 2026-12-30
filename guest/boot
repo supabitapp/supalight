@@ -166,7 +166,10 @@ start_listeners() (
     /sbin/tasks jobs </dev/null &
     jobs=$!
     echo "$jobs" >/run/jobs.pid
-    timeout -k 1 5 /sbin/idle listeners "$tasks" "$jobs"
+    /sbin/tasks images </dev/null &
+    images=$!
+    echo "$images" >/run/images.pid
+    timeout -k 1 5 /sbin/idle listeners "$tasks" "$jobs" "$images"
 )
 serve() {
     trap 'exec /sbin/network abort "${daemon:-0}"' EXIT

@@ -22,10 +22,16 @@
 #include "network.h"
 #include "tasks.h"
 
-enum { MAX_ARGS = 1024, MAX_ENV = 512, MAX_BYTES = 65536 };
+#define IMAGES_SOCKET "/run/listeners/images.sock"
+
+enum { MAX_ARGS = 1024, MAX_ENV = 512, MAX_BYTES = 65536, MAX_REFERENCE = 4096 };
 
 bool hex_id(const char *value) {
     return strlen(value) == 64 && strspn(value, "0123456789abcdef") == 64;
+}
+
+static bool image_id(const char *value) {
+    return !strncmp(value, "sha256:", 7) && hex_id(value + 7);
 }
 
 static int send_all(int fd, const void *data, size_t size) {
@@ -62,19 +68,42 @@ static int read_task(int fd, char *data, char **args) {
         args[count++] = p;
     }
     args[count] = NULL;
-    if (count < 3 || !*args[2] || strncmp(args[0], "sha256:", 7) || !hex_id(args[0] + 7)) return -1;
+    if (count < 3 || !*args[2] || !*args[0] || strlen(args[0]) > MAX_REFERENCE || strchr(args[0], '\n')) return -1;
     return count;
 }
 
-static int prepare(const char *id, const char *config) {
-    if (!access(config, R_OK)) return 0;
-    pid_t helper = fork();
-    if (!helper) {
-        execl("/sbin/jobs", "jobs", "prepare", id, NULL);
-        _exit(125);
+static int prepare(int client, const char *reference, char *id, char *message, size_t size) {
+    char config[128], reply[512];
+    if (image_id(reference)) {
+        snprintf(config, sizeof(config), "/run/tasks/%.71s/config", reference);
+        if (!access(config, R_OK)) {
+            strcpy(id, reference);
+            return 0;
+        }
     }
-    int status;
-    return helper > 0 && waitpid(helper, &status, 0) == helper && status == 0 ? 0 : -1;
+    struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_path = IMAGES_SOCKET};
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct pollfd events[] = {{fd, POLLIN, 0}, {client, POLLIN, 0}};
+    size_t used = 0;
+    bool asked = fd >= 0 && !connect(fd, (struct sockaddr *)&address, sizeof(address)) &&
+        !send_all(fd, reference, strlen(reference)) && !send_all(fd, "\n", 1);
+    while (asked && used < sizeof(reply) - 1) {
+        if (poll(events, 2, 30000) <= 0 || events[1].revents) {
+            used = 0;
+            break;
+        }
+        ssize_t count = read(fd, reply + used, sizeof(reply) - 1 - used);
+        if (count <= 0) break;
+        used += count;
+    }
+    if (fd >= 0) close(fd);
+    reply[used] = 0;
+    if (*reply == 'I' && image_id(reply + 1)) {
+        strcpy(id, reply + 1);
+        return 0;
+    }
+    snprintf(message, size, "%s\n", *reply == 'E' && reply[1] ? reply + 1 : "Cannot prepare the image. Check machine.log.");
+    return -1;
 }
 
 static int control(const char *path, const char *value) {
@@ -241,10 +270,10 @@ static void run(int fd) {
         else if (errno == ENOENT && !access("/run/docker.pid", F_OK)) send_all(fd, "docker", 6);
         return;
     }
-    char config[128];
-    snprintf(config, sizeof(config), "/run/tasks/%s/config", args[0]);
-    if (prepare(args[0], config))
-        return finish(fd, 125, "Cannot mount image. Use a local ARM64 image with the default user and no volumes. Check machine.log.\n");
+    char id[72], config[128], message[512];
+    if (prepare(fd, args[0], id, message, sizeof(message))) return finish(fd, 125, message);
+    args[0] = id;
+    snprintf(config, sizeof(config), "/run/tasks/%s/config", id);
     int out[2], err[2];
     if (pipe2(out, O_CLOEXEC) || pipe2(err, O_CLOEXEC)) return finish(fd, 125, "Cannot create task streams\n");
     char group[96];
@@ -309,8 +338,30 @@ static int jobs(void) {
     return 1;
 }
 
+static int images(void) {
+    struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_path = IMAGES_SOCKET};
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    mode_t mask = umask(0177);
+    int bound = fd >= 0 && !bind(fd, (struct sockaddr *)&address, sizeof(address));
+    umask(mask);
+    if (!bound || listen(fd, 256) || mkdir("/run/listeners/images", 0700)) {
+        perror("image listener");
+        return 1;
+    }
+    struct pollfd ready = {fd, POLLIN, 0};
+    while (poll(&ready, 1, -1) < 0) {
+        if (errno != EINTR) return 1;
+    }
+    if (!(ready.revents & POLLIN) || dup2(fd, STDIN_FILENO) < 0) return 1;
+    if (fd != STDIN_FILENO) close(fd);
+    execl("/sbin/jobs", "jobs", "images", NULL);
+    perror("start image service");
+    return 1;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "jobs")) return jobs();
+    if (argc == 2 && !strcmp(argv[1], "images")) return images();
     if (argc != 1) {
         bool custom = argc > 1 && !strcmp(argv[1], "--job-config");
         if (custom) { ++argv; --argc; }

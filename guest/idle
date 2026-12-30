@@ -9,9 +9,10 @@ ready() {
 case "${1-}" in
     ready) ready; exit ;;
     listeners)
-        until [ -d /run/listeners/tasks ] && [ -d /run/listeners/jobs ]; do
+        until [ -d /run/listeners/tasks ] && [ -d /run/listeners/jobs ] && [ -d /run/listeners/images ]; do
             kill -0 "$2"
             kill -0 "$3"
+            kill -0 "$4"
             sleep .001
         done
         exit ;;

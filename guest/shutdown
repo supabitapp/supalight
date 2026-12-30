@@ -63,6 +63,7 @@ cleanup_engine() {
 state=${1-}
 stop jobs
 stop tasks
+stop images
 if [ -d /sys/fs/cgroup/supalight ]; then
     echo 1 >/sys/fs/cgroup/supalight/cgroup.kill
     for _ in $(seq 250); do

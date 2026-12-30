@@ -1,11 +1,7 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -68,27 +64,6 @@ func createJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, 201, object{"Id": j.id, "Warnings": []string{}})
-}
-
-func prepareTask(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
-	defer cancel()
-	ref, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
-	id := ""
-	if err == nil {
-		id, _, err = prepareImage(ctx, string(ref))
-	}
-	var unknown unknownImage
-	switch {
-	case ctx.Err() != nil:
-		http.Error(w, "image preparation timed out", 504)
-	case errors.As(err, &unknown):
-		http.Error(w, fmt.Sprintf("%.500s", err), 404)
-	case err != nil:
-		http.Error(w, fmt.Sprintf("%.500s", err), 400)
-	default:
-		io.WriteString(w, id)
-	}
 }
 
 func (j *job) inspect() object {
@@ -307,25 +282,14 @@ func main() {
 	if err := hold(); err != nil {
 		log.Fatal(err)
 	}
-	if len(os.Args) == 3 && os.Args[1] == "prepare" {
-		id := os.Args[2]
-		if _, _, cached := offline(id); cached {
-			return
-		}
-		err := ensureEngine(context.Background())
-		if err == nil {
-			_, err = loadImage(id, pin(id))
-		}
-		if err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
 	listener, err := net.FileListener(os.Stdin)
 	if err != nil {
 		log.Fatal(err)
 	}
 	os.Stdin.Close()
+	if len(os.Args) == 2 && os.Args[1] == "images" {
+		log.Fatal(serve(listener))
+	}
 	api := http.NewServeMux()
 	api.HandleFunc("GET /_ping", func(w http.ResponseWriter, _ *http.Request) {
 		if owner, err := os.Stat("/run/docker.waiting"); err == nil && owner.IsDir() {
@@ -336,7 +300,6 @@ func main() {
 		w.Write([]byte("OK"))
 	})
 	api.HandleFunc("POST /containers/create", createJob)
-	api.HandleFunc("POST /_supalight/prepare", prepareTask)
 	api.HandleFunc("GET /containers/json", listJobs)
 	api.HandleFunc("DELETE /containers/{id}", action)
 	api.HandleFunc("/containers/{id}/{action}", action)
