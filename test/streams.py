@@ -1,12 +1,20 @@
 import contextlib
+import ctypes
 import errno
+import hashlib
 import http.client
 import json
 import os
 import socket
 import subprocess
+import sys
 import tarfile
+import threading
 import time
+
+IMAGE = "alpine:3.23"
+BLOCK = bytes(range(256)) * 256
+RELAY = "ls /proc/$(pgrep -f '^/sbin/network relay ')/fd | wc -l"
 
 
 @contextlib.contextmanager
@@ -69,7 +77,70 @@ def check_backpressure():
         subprocess.run(["docker", "rm", "-f", container], check=True, timeout=15)
 
 
+def worker_descriptors():
+    pattern = f"supalight-vm {os.environ['SUPALIGHT_HOME']} "
+    worker = int(subprocess.check_output(["pgrep", "-f", pattern], text=True))
+    table = ctypes.create_string_buffer(8 * 65536)
+    used = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(worker, 1, ctypes.c_uint64(0), table, len(table))
+    if used <= 0:
+        raise RuntimeError("Cannot list the worker's descriptors")
+    return used // 8
+
+
+def relay_descriptors(probe):
+    return int(subprocess.check_output(["docker", "exec", probe, "sh", "-ec", RELAY], text=True, timeout=15))
+
+
+@contextlib.contextmanager
+def released():
+    probe = subprocess.check_output(
+        ["docker", "run", "-d", "--pid=host", "--privileged", "--network=none", IMAGE, "sleep", "3600"],
+        text=True, timeout=30).strip()
+    try:
+        before = worker_descriptors(), relay_descriptors(probe)
+        yield
+        deadline = time.monotonic() + 15
+        while (after := (worker_descriptors(), relay_descriptors(probe))) != before:
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"Worker and relay descriptors went from {before} to {after}")
+            time.sleep(0.25)
+    finally:
+        subprocess.run(["docker", "rm", "-f", probe], check=True, timeout=30, stdout=subprocess.DEVNULL)
+
+
+def saturate(stream):
+    with contextlib.suppress(OSError):
+        while True:
+            stream.write(BLOCK)
+
+
+def upload(index):
+    taken = 4096 * (index % 3)
+    consumer = subprocess.Popen(
+        ["docker", "run", "--rm", "-i", "--network=none", IMAGE, "sh", "-c",
+         f"head -c {taken} | sha256sum; exit 37"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+    writer = threading.Thread(target=saturate, args=(consumer.stdin,))
+    writer.start()
+    try:
+        output = consumer.stdout.read()
+        status = consumer.wait(timeout=30)
+    finally:
+        consumer.kill()
+        writer.join()
+    expected = hashlib.sha256((BLOCK * 2)[:taken]).hexdigest() + "  -\n"
+    if status != 37 or output != expected.encode():
+        raise RuntimeError(f"Saturated upload {index} returned {status} with {output!r}")
+
+
+def check_saturated_uploads(cycles):
+    with released():
+        for index in range(cycles):
+            upload(index)
+
+
 if __name__ == "__main__":
     check_streams()
     check_rejected_upload()
     check_backpressure()
+    check_saturated_uploads(int(sys.argv[1]) if len(sys.argv) > 1 else 50)
