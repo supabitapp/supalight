@@ -314,7 +314,7 @@ Alpine updates do not update this kernel. For a security fix, change the Linux v
 
 `make test` also runs `make stream`. It builds the [stream package](stream) as a static library, runs its frame fixtures, and replays 4,152 generated event traces against a scripted peer. The harness checks every payload byte and every buffer address, then compares one digest of all I/O calls, results and state with the value pinned in [the harness](stream/test/check.c). A deliberate protocol change updates the pin for both targets in the same commit. `make stream-linux` builds the package for `aarch64-linux-musl`, then links and runs the harness in an Alpine build stage. `make stream-guest` runs that Linux harness inside a temporary VM. The build fails if the generated [C header](stream/stream_abi.h) differs from the committed copy.
 
-See the [benchmark instructions and measurements](bench/README.md) for the timed workloads.
+See the [benchmark instructions and measurements](bench/README.md) for the timed workloads. `make bench` runs the whole suite against a new instance and prints a report.
 
 The tests keep each image they pull as an archive in `.build/images` and load it from there on later runs. When Docker Hub refuses a pull, they fetch the same official image from `mirror.gcr.io`. Delete the directory to pull again.
 

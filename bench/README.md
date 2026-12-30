@@ -10,6 +10,40 @@ docker --host "$host" pull --platform linux/amd64 node:22.23.3-bookworm-slim
 python3 bench/cycles.py "Supalight=$host" --rounds 20 > cycles.csv
 ```
 
+## The whole engine in one run
+
+`make bench` builds Supalight, boots a new instance with two CPUs, 8 GiB and a writable shared directory, runs the [suite](suite.py) against it and stops the instance. It prints a report and keeps the samples in `.build/bench/TIMESTAMP`. Use it before and after a change.
+
+```sh
+make bench
+make bench SUITE=--quick
+make bench SUITE="--suite lifecycle,api --label after-change"
+python3 bench/suite.py compare before/summary.json after/summary.json
+```
+
+The suite measures five areas through the Docker CLI and the Docker API socket.
+
+| Area | Tests |
+| --- | --- |
+| `lifecycle` | `docker run --rm`, `docker exec`, 200 MiB through stdout and through stdin, an uncached three-layer build, a pull of an image already present, four starts at once |
+| `api` | create, start, wait and remove without a network, and an exec, with no CLI process |
+| `storage` | 1 GiB written with `fsync` and read back, on a bind mount of a Mac directory and on a named volume |
+| `network` | `iperf3` through a published port with one and four streams, and 200 new HTTP connections |
+| `resources` | 20 containers started, sampled with `docker stats` and removed |
+
+A full run takes three warmups, then 30 samples of each latency test and five of each transfer test. `--quick` takes a few samples of smaller transfers. Times are medians of the samples. Rates are the median of each sample's own rate. The command exits with status 1 when any sample fails. Without `iperf3` on the Mac, the throughput tests are skipped and the report says so.
+
+The bind mount test fails unless the Mac sees the file the container wrote. Supalight shares one directory at `/mnt/share`, so the wrapper passes `--bind MAC_DIR=/mnt/share`. For an engine that shows Mac paths unchanged, omit `--bind`.
+
+To measure another engine with the same workload, give its socket a name. Run one engine at a time on a quiet Mac, with the same CPU and memory. Each report records the engine's CPU count, memory, kernel and the Mac's load average, so a comparison shows whether the two runs matched.
+
+```sh
+python3 bench/suite.py run "Other=unix:///absolute/path/docker.sock" --out /absolute/path/other
+python3 bench/suite.py compare .build/bench/TIMESTAMP/summary.json /absolute/path/other/summary.json
+```
+
+The suite names every container, volume and image it creates after its run and removes only those. It pulls `alpine`, `nginx:alpine` and `networkstatic/iperf3` and leaves them in the engine. It is adapted from an [Apache-licensed suite](suite.LICENSE), with the same workloads and sample counts.
+
 ## Container cycles
 
 Each cycle uses Docker API v1.48 to create a container, start it, wait for the expected exit code, then remove it. A failed API call or unexpected exit code fails the run. The timer includes all four requests and the process itself. It excludes downloads and Docker CLI startup. The client reuses its HTTP connection when possible.

@@ -1,4 +1,4 @@
-.PHONY: all host guest test smoke
+.PHONY: all host guest test smoke bench
 STREAM_BLOOD := $(wildcard stream/*.blood)
 STREAM_NATIVE := stream/stream.h stream/stream_abi.h stream/io.c
 all: host guest
@@ -30,6 +30,9 @@ test: host
 
 smoke: all
 	./test/smoke
+
+bench: all
+	./bench/suite $(SUITE)
 
 .PHONY: stream stream-linux stream-guest
 STREAM_HARNESS := $(STREAM_NATIVE) $(wildcard stream/test/*.c stream/test/*.h)
