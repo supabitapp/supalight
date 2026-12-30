@@ -25,7 +25,7 @@ def boot(cli, out, args):
             subprocess.run([*docker, "load", "--quiet", "--input", archive], check=True)
         else:
             for image in (ALPINE, PYTHON):
-                subprocess.run([PULL, "--platform", "linux/arm64", image], env={**os.environ, "DOCKER_HOST": url}, check=True)
+                subprocess.run([PULL, "linux/arm64", image], env={**os.environ, "DOCKER_HOST": url}, check=True)
             subprocess.run([*docker, "save", "--output", archive, ALPINE, PYTHON], check=True)
         guest = Guest(docker)
         stack.callback(guest.close)

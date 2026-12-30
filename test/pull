@@ -1,7 +1,29 @@
 #!/bin/sh
 set -eu
-for wait in 20 40 0; do
-    docker pull -q "$@" >/dev/null && exit
+platform=$1 image=$2
+cache=$(cd "$(dirname "$0")/.." && pwd)/.build/images
+archive=$cache/$(printf %s "$image-$platform" | tr '/:' '__').tar
+if [ -f "$archive" ]; then
+    docker load -q -i "$archive" >/dev/null
+    exit
+fi
+keep() {
+    mkdir -p "$cache"
+    docker save --platform "$platform" -o "$archive.$$" "$image"
+    mv "$archive.$$" "$archive"
+}
+mirror=mirror.gcr.io/library/$image
+for wait in 20 0; do
+    if docker pull -q --platform "$platform" "$image" >/dev/null; then
+        keep
+        exit
+    fi
+    if docker pull -q --platform "$platform" "$mirror" >/dev/null; then
+        docker tag "$mirror" "$image"
+        docker rmi "$mirror" >/dev/null
+        keep
+        exit
+    fi
     sleep "$wait"
 done
 exit 1

@@ -76,3 +76,21 @@ stream-guest: .build/stream/linux/check all
 	./stream/test/guest
 
 test: stream
+
+VERSION := $(shell sed -n 's/^ *version: "\(.*\)"$$/\1/p' package.blood)
+BUNDLE := supalight-$(VERSION)-arm64
+
+.PHONY: bundle
+bundle: .build/$(BUNDLE).tar.gz
+.build/$(BUNDLE).tar.gz: .build/supalight .build/supalight-vm .build/guest/.ready
+	rm -rf .build/$(BUNDLE) .build/$(BUNDLE).check
+	mkdir -p .build/$(BUNDLE)/guest .build/$(BUNDLE).check
+	cp .build/supalight .build/supalight-vm .build/$(BUNDLE)/
+	cp .build/guest/Image .build/guest/initrd .build/guest/system.ext4 .build/$(BUNDLE)/guest/
+	cd .build/$(BUNDLE) && shasum -a 256 supalight supalight-vm guest/Image guest/initrd guest/system.ext4 > SHA256SUMS
+	tar -C .build -czf $@.tmp $(BUNDLE)
+	tar -C .build/$(BUNDLE).check -xzf $@.tmp
+	cd .build/$(BUNDLE).check/$(BUNDLE) && shasum -a 256 -c SHA256SUMS && codesign --verify --strict supalight-vm
+	rm -rf .build/$(BUNDLE) .build/$(BUNDLE).check
+	mv $@.tmp $@
+	cd .build && shasum -a 256 $(BUNDLE).tar.gz > $(BUNDLE).tar.gz.sha256

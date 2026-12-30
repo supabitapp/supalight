@@ -347,7 +347,7 @@ def main(cli, saves, singles):
         (share / "tree").mkdir()
         subprocess.run([cli, "stop"], check=True, timeout=35)
         subprocess.run([cli, "start"], check=True, timeout=35, env={**os.environ, "SUPALIGHT_SHARE": str(share)})
-        subprocess.run([Path(__file__).with_name("pull"), "--platform=linux/arm64", NODE], check=True)
+        subprocess.run([Path(__file__).with_name("pull"), "linux/arm64", NODE], check=True)
         with contextlib.ExitStack() as cleanup:
             watcher = Watcher(share)
             cleanup.callback(watcher.close)

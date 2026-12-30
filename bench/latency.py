@@ -111,7 +111,7 @@ def collect(args, out):
     with instance(args.cli) as url:
         docker = ["docker", "--host", url]
         for image in (ALPINE, PYTHON):
-            subprocess.run([PULL, "--platform", "linux/arm64", image], env={**os.environ, "DOCKER_HOST": url}, check=True)
+            subprocess.run([PULL, "linux/arm64", image], env={**os.environ, "DOCKER_HOST": url}, check=True)
         with contextlib.ExitStack() as stack:
             mac = Engine("mac=" + url)
             stack.callback(mac.close)
