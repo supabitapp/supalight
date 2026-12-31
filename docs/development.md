@@ -14,7 +14,7 @@ Supalight is three programs on the Mac, one Linux system and one package that bo
 | `stream` | `stream/` | A Blood package that carries one Docker API connection over a virtio socket. The worker and the guest program both build it in. |
 | `Supalight.app` | `app/` | The window, on Blood's UI toolkit. It talks to `docker.sock` like any other Docker client and carries the engine in `Contents/Resources/engine`. |
 
-`test/` holds the smoke suite and `bench/` the benchmark. The worker looks for the guest in a folder named `guest` next to itself, so `supalight`, `supalight-vm` and `guest` move together.
+`test/` holds the smoke suite. The worker looks for the guest in a folder named `guest` next to itself, so `supalight`, `supalight-vm` and `guest` move together.
 
 The instance folder, `~/.supalight` by default, holds `data.raw` (the ext4 disk mounted at `/var/lib` in the guest), `docker.sock`, `stop.sock`, `probe.sock`, three lock files, `settings` (the values the running VM started with), `mac-address` and `machine.log` (the output of the supervisor, the worker and the guest console).
 
@@ -91,10 +91,6 @@ SUPALIGHT_BIN=$PWD/.build/Supalight.app/Contents/Resources/engine/supalight ./te
 The tests keep each image they pull as an archive in `.build/images` and load it from there on later runs. When Docker Hub refuses a pull, `test/pull` takes the same image from `mirror.gcr.io`.
 
 The `stream` harness replays generated event traces against a scripted peer and compares one digest of every I/O call with the value pinned in `stream/test/check.c`. A change to the protocol changes that value. The build also fails if the generated `stream/stream_abi.h` differs from the committed copy.
-
-## Benchmark
-
-`make bench` starts a new VM with 2 cores and 8 GiB and runs `bench/suite.py` against it. The suite times container starts, API calls, bind mount and volume I/O, published ports and many containers at once. It prints a report and keeps it with the samples in `.build/bench`. `./bench/suite --quick` runs fewer and smaller rounds, and `--suite network` runs one group. The throughput test needs `iperf3` on the Mac and is skipped without it.
 
 ## Package
 

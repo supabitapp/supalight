@@ -1,4 +1,4 @@
-.PHONY: all test smoke app bundle release sources bench app-check app-preview stream
+.PHONY: all test smoke app bundle release sources app-check app-preview stream
 
 VERSION := $(shell sed -n 's/^ *version: "\(.*\)"$$/\1/p' package.blood)
 ENGINE := .build/supalight .build/supalight-vm
@@ -30,9 +30,6 @@ release: app .build/sparkle/.ready
 sources: $(GUEST)
 	python3 scripts/sources.py .build/release/supalight-$(VERSION)-sources.tar
 	cd .build/release && shasum -a 256 supalight-$(VERSION)-sources.tar > supalight-$(VERSION)-sources.tar.sha256
-
-bench: all
-	./bench/suite
 
 app-check: app
 	./test/setup $(APP)
