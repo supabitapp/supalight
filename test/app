@@ -16,7 +16,6 @@ cleanup() {
 trap cleanup EXIT
 "$cli" start
 ./test/pull linux/arm64 alpine:3.23
-./test/pull linux/arm64 node:22.23.3-bookworm-slim
 ./test/pull linux/arm64 python:3.14-alpine
 cat > "$project/compose.yaml" <<'YAML'
 name: shop

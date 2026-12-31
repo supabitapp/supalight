@@ -58,7 +58,7 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         supalight.app.update(mut s, .Do { act: .Start, ids: [web.id.clone()] }, mut child)
         until(mut s, mut child, "container started") { s => is_running(s, "shop-web-1") }?
         supalight.app.update(mut s, .Show { section: .Images }, mut child)
-        until(mut s, mut child, "images listed") { s => s.images.len() >= 3 }?
+        until(mut s, mut child, "images listed") { s => s.images.len() >= 2 }?
         let used = ""
         for i in s.images { if i.name() == "alpine:3.23" { used = i.id.clone() } }
         supalight.app.update(mut s, .Ask { target: .Image { id: used.clone(), name: "alpine:3.23" } }, mut child)

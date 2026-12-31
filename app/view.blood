@@ -318,11 +318,11 @@ priv fn logs(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
 
 priv fn confirm(s: State, l: Look, mut v: ui.View<Msg>) {
     let .Some(target) = s.asking else { return }
-    let (what, warning) = match target {
-        .Containers { ids, name } if ids.len() > 1 => ("${ids.len()} containers in $name", "Data outside volumes is lost.")
-        .Containers { name, .. } => (name.clone(), "Data outside volumes is lost.")
-        .Image { name, .. } => (name.clone(), "You can pull or build it again.")
-        .Volume { name, .. } => (name.clone(), "Everything stored in it is lost.")
+    let what = match target { .Containers { ids, name } if ids.len() > 1 => "${ids.len()} containers in $name", _ => target.name() }
+    let warning = match target {
+        .Containers { .. } => "Data outside volumes is lost."
+        .Image { .. } => "You can pull or build it again."
+        .Volume { .. } => "Everything stored in it is lost."
     }
     ui.kit.dialog(mut v, "confirm", true, "Delete $what?", l.theme, .Dismiss) { mut v =>
         words(mut v, "warning", warning, 13.0, ui.FACE_REGULAR, l.t.muted, .Fill)
