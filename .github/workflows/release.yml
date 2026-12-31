@@ -2,6 +2,14 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Publish a new version after VM checks
+        default: false
+      commit:
+        type: string
+        description: Expected main commit
 
 permissions:
   contents: read
@@ -11,23 +19,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  runner:
+  prepare:
     if: github.ref == 'refs/heads/main'
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [depot-macos-27, macos-26]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: read
     steps:
-      - name: Check Apple silicon and VM support
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check release target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.commit }}
+          PUBLISH: ${{ inputs.publish }}
         run: |
-          test "$(uname -m)" = arm64
-          sysctl hw.model kern.hv_support
-          swift -e 'import Virtualization; print("Virtualization support:", VZVirtualMachine.isSupported); exit(VZVirtualMachine.isSupported ? 0 : 1)'
+          test -z "$EXPECTED" || test "$EXPECTED" = "$GITHUB_SHA"
+          if [[ $PUBLISH != true ]]; then exit 0; fi
+          status=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/status" --jq '.statuses[] | select(.context == "supalight/vm") | .state')
+          if [[ $status != success ]]; then
+            echo "::error::Run make publish on an Apple silicon Mac to verify this commit in a VM."
+            exit 1
+          fi
+          version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)
+          latest=$(gh release view --json tagName --jq .tagName)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$latest" != "v$version"
+          test "$(printf '%s\n' "$latest" "v$version" | sort -V | tail -1)" = "v$version"
 
   guest:
-    if: github.ref == 'refs/heads/main'
+    needs: prepare
     runs-on: depot-ubuntu-24.04-arm-8
     timeout-minutes: 45
     steps:
@@ -53,3 +76,64 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
+
+  sign:
+    needs: guest
+    runs-on: depot-macos-26
+    environment: release
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92
+        with:
+          install_args: --locked
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: guest
+          path: .build/guest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: sources
+          path: .build/release
+      - name: Build and verify the app with the Linux guest
+        run: |
+          touch .build/guest/.ready
+          make -o .build/guest/.ready test app .build/sparkle/.ready
+          ./test/setup .build/Supalight.app
+          ./test/system-links .build/Supalight.app
+          git diff --exit-code
+      - name: Sign, notarize, staple and verify the archive and feed
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+        run: make release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release
+          path: .build/release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: sign
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release
+          path: .build/release
+      - name: Publish the verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          make publish

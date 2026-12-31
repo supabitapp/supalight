@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
+if [[ ${GITHUB_ACTIONS:-} != true ]]; then exec ./scripts/dispatch publish; fi
+
 tag=v$1
 archive=$2
 sources=$3
@@ -8,7 +10,7 @@ commit=$(git rev-parse HEAD)
 cd .build/release
 assets=("$archive" "$archive.sha256" "$sources" "$sources.sha256" appcast.xml)
 if ! shasum -a 256 "${assets[@]}" | cmp - "$commit.sha256"; then
-    echo "Run make release from a clean checkout of $commit before publishing" >&2
+    echo "The release files do not match the manifest for $commit" >&2
     exit 1
 fi
 existing=$(git ls-remote --tags origin "refs/tags/$tag")

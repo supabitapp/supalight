@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+
+repo=supabitapp/supalight
+commit=$(git rev-parse HEAD)
+check_main() {
+    if [[ -n $(git status --porcelain) || $(git rev-parse HEAD) != "$commit" || $(gh api "repos/$repo/commits/main" --jq .sha) != "$commit" ]]; then
+        echo "Run from a clean checkout of the latest main commit." >&2
+        exit 1
+    fi
+}
+
+check_main
+publish=false
+if [[ $1 == publish ]]; then
+    make release-check
+    check_main
+    gh api --method POST "repos/$repo/statuses/$commit" -f context=supalight/vm -f state=success \
+        -f description='App and smoke checks passed on Apple silicon' --silent
+    publish=true
+fi
+gh workflow run release.yml --repo "$repo" --ref main -f commit="$commit" -f publish="$publish"

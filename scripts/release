@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
+if [[ ${GITHUB_ACTIONS:-} != true ]]; then exec ./scripts/dispatch release; fi
+
 archive=$1
 sources=$2
 commit=$(git rev-parse HEAD)
@@ -11,8 +13,8 @@ clean() {
     fi
 }
 clean
-make release-check sources .build/sparkle/.ready
-clean
+token=${OP_SERVICE_ACCOUNT_TOKEN:?Missing release environment token}
+unset OP_SERVICE_ACCOUNT_TOKEN
 stage=$(mktemp -d "$PWD/.build/release.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app=$stage/Supalight.app
@@ -37,7 +39,7 @@ awk '
     /https:.*crun\/releases/ { print "crun (GPL-2.0-or-later)", $(NF-1) }
 ' guest/Dockerfile > "$licenses/Guest.txt"
 
-fnox --config .github/fnox.toml --profile apple --no-defaults --non-interactive \
+OP_SERVICE_ACCOUNT_TOKEN="$token" fnox --config .github/fnox.toml --profile apple --no-defaults --non-interactive \
     --no-daemon --if-missing error exec -- ./scripts/sign "$app"
 
 xcrun stapler staple "$app"
@@ -52,7 +54,7 @@ spctl --assess --type execute --verbose=2 "$app"
 (cd "$stage" && shasum -a 256 "$archive" > "$archive.sha256")
 version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
 [[ $archive == "supalight-$version-arm64.zip" ]]
-fnox --config .github/fnox.toml --profile updates --no-defaults --non-interactive \
+OP_SERVICE_ACCOUNT_TOKEN="$token" fnox --config .github/fnox.toml --profile updates --no-defaults --non-interactive \
     --no-daemon --if-missing error exec -- ./scripts/appcast "$stage" "$version" "$archive"
 clean
 mv "$stage/$archive" "$stage/$archive.sha256" "$stage/appcast.xml" .build/release/
