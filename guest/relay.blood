@@ -8,12 +8,12 @@ priv const AGAIN: i64 = -1
 priv const INTERRUPTED: i64 = -2
 
 @derive(Copy)
-priv struct Engine { serial: u64 = 0, wire: u8 = 0, local: u8 = 0, connected: bool = false }
+priv struct Engine { serial: u64 = 0, wire_fd: i32 = -1, local_fd: i32 = -1, wire: u8 = 0, local: u8 = 0, connected: bool = false }
 
 priv struct Relay {
     poller: std.sys.Poller
     engines: Vec<Engine> = []
-    streams: Vec<sl.Stream> = []
+    streams: Vec<Option<std.Box<sl.Stream>>> = []
     serial: u64 = 0
 }
 
@@ -32,28 +32,37 @@ layer Wire: sl.Io needs { Linux } {
 }
 
 priv fn Relay.drop(mut s: Relay, slot: u64) needs { Linux, std.sys.Poll } {
-    let (wire, local) = (s.streams[slot].wire, s.streams[slot].local)
-    let _ = watch(mut s.poller, wire, 0, s.engines[slot].wire, 0)
-    let _ = watch(mut s.poller, local, 0, s.engines[slot].local, 0)
-    let _ = Linux.close(wire)
-    let _ = Linux.close(local)
+    let engine = s.engines[slot]
+    let _ = watch(mut s.poller, engine.wire_fd, 0, engine.wire, 0)
+    let _ = watch(mut s.poller, engine.local_fd, 0, engine.local, 0)
+    let _ = Linux.close(engine.wire_fd)
+    let _ = Linux.close(engine.local_fd)
     s.engines[slot] = Engine {}
+    s.streams[slot] = .None
+}
+
+priv fn advance(mut stream: sl.Stream, mut connected: bool) -> u32 needs { Linux, sl.Io } {
+    if !connected {
+        let count = stream.accept()
+        if count == AGAIN || count == INTERRUPTED { return 1 }
+        if count <= 0 || stream.wire_eof || stream.got_fin { return 0 }
+        if stream.buffered == 0 { return 1 }
+        if (try Linux.connect(stream.local, unix("/run/docker.sock"), 110)) is .Err(_) { return 0 }
+        connected = true
+    }
+    stream.pump()
 }
 
 priv fn Relay.update(mut s: Relay, slot: u64) needs { Linux, sl.Io, std.sys.Poll } {
-    if !s.engines[slot].connected {
-        let count = s.streams[slot].accept()
-        if count == AGAIN || count == INTERRUPTED { return }
-        if count <= 0 || s.streams[slot].wire_eof || s.streams[slot].got_fin { return s.drop(slot) }
-        if s.streams[slot].buffered == 0 { return }
-        if (try Linux.connect(s.streams[slot].local, unix("/run/docker.sock"), 110)) is .Err(_) { return s.drop(slot) }
-        s.engines[slot].connected = true
-    }
-    let next = s.streams[slot].pump()
+    let .Some(stream) = std.mem.take(mut s.streams[slot]) else { return }
+    let held = stream.view_of_mut()
+    let next = advance(mut held[0], mut s.engines[slot].connected)
+    s.streams[slot] = .Some(move stream)
     if next == 0 { return s.drop(slot) }
-    let token = s.engines[slot].serial << 32 | slot << 4 | ENGINE
-    s.engines[slot].wire = watch(mut s.poller, s.streams[slot].wire, token, s.engines[slot].wire, (next & 3).to_u8())
-    s.engines[slot].local = watch(mut s.poller, s.streams[slot].local, token, s.engines[slot].local, (next >> 2 & 3).to_u8())
+    let engine = s.engines[slot]
+    let token = engine.serial << 32 | slot << 4 | ENGINE
+    s.engines[slot].wire = watch(mut s.poller, engine.wire_fd, token, engine.wire, (next & 3).to_u8())
+    s.engines[slot].local = watch(mut s.poller, engine.local_fd, token, engine.local, (next >> 2 & 3).to_u8())
 }
 
 priv fn Relay.accept(mut s: Relay, listener: i32) needs { Linux, std.sys.Poll } {
@@ -64,16 +73,14 @@ priv fn Relay.accept(mut s: Relay, listener: i32) needs { Linux, std.sys.Poll } 
         let local = if peer.from_host() { Linux.socket(UNIX.to_i32(), STREAM | NONBLOCK | CLOEXEC, 0) ?? -1 } else { -1 }
         if local < 0 { let _ = Linux.close(fd); continue }
         let slot = s.engines.find_index { engine => engine.serial == 0 } ?? s.engines.len()
-        let stream = sl.Stream { wire: fd, local }
         if slot == s.engines.len() {
             s.engines.push(Engine {})
-            s.streams.push(move stream)
-        } else {
-            s.streams[slot] = stream
+            s.streams.push(.None)
         }
+        s.streams[slot] = .Some(std.Box.new(sl.Stream { wire: fd, local }))
         s.serial = s.serial + 1
-        s.engines[slot].serial = s.serial & 0xffffffff
-        s.engines[slot].wire = watch(mut s.poller, fd, s.engines[slot].serial << 32 | slot << 4 | ENGINE, 0, READ)
+        let serial = s.serial & 0xffffffff
+        s.engines[slot] = Engine { serial, wire_fd: fd, local_fd: local, wire: watch(mut s.poller, fd, serial << 32 | slot << 4 | ENGINE, 0, READ) }
     }
 }
 
