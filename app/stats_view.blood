@@ -1,0 +1,135 @@
+namespace supalight.app
+
+const STATS_ABOVE: f32 = 98.0
+const STATS_PAD: f32 = 16.0
+const STATS_GAP: f32 = 10.0
+const STATS_LABELS: f32 = 148.0
+const STATS_SCALE: f32 = 58.0
+const STATS_AXIS: f32 = 14.0
+const STATS_LOW: f32 = 48.0
+const STATS_HIGH: f32 = 120.0
+const STATS_LINE: f32 = 1.75
+const STATS_DOT: f32 = 5.0
+const STATS_SHARP: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+const NO_MEMORY_LIMIT: f64 = 1000000000000000000.0
+
+fn stats_panel(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
+    if !c.running() { return empty(l, mut v, "This container is not running", "Start it to see its CPU, memory, network and disk use.", "") }
+    if s.stats.samples.is_empty() {
+        if s.stats.problem == "" { return empty(l, mut v, "Measuring…", "", "") }
+        return empty(l, mut v, "Stats are not available", s.stats.problem, "")
+    }
+    if s.stats.problem != "" { stats_stale(l, mut v, s.stats.problem) }
+    let wide = std.f32.max(v.width() - SIDEBAR - 1.0 - STATS_PAD * 2.0 - STATS_LABELS - STATS_SCALE - STATS_GAP * 2.0, 80.0)
+    let room = v.height() - STATS_ABOVE - STATS_PAD * 2.0 - STATS_AXIS - STATS_GAP * 4.0
+    let size = ui.Size { w: wide, h: std.f32.clamp(room / 4.0, STATS_LOW, STATS_HIGH) }
+    v.scroll("stats", ui.Box { pad: ui.Insets.all(STATS_PAD), gap: STATS_GAP, ..ui.Box.fill() }) { mut v =>
+        graph(s, l, mut v, "CPU", [.Cpu], size)
+        graph(s, l, mut v, "Memory", [.Memory], size)
+        graph(s, l, mut v, "Network", [.Received, .Sent], size)
+        graph(s, l, mut v, "Disk", [.Read, .Written], size)
+        v.row("axis", ui.Box { h: .Fixed { pt: STATS_AXIS }, pad: ui.Insets { left: STATS_LABELS + STATS_GAP, right: STATS_SCALE + STATS_GAP }, justify: .SpaceBetween }) { mut v =>
+            words(mut v, "from", "1 minute ago", 11.0, ui.FACE_REGULAR, l.t.subtle, .Hug)
+            words(mut v, "to", "Latest", 11.0, ui.FACE_REGULAR, l.t.subtle, .Hug)
+        }
+    }
+}
+
+priv fn stats_stale(l: Look, mut v: ui.View<Msg>, problem: str) {
+    v.row("stale", ui.Box { pad: ui.Insets { left: STATS_PAD, top: 8.0, right: STATS_PAD } }) { mut v =>
+        words(mut v, "text", "Not updating: $problem", 12.0, ui.FACE_REGULAR, l.danger, .Fill)
+        v.describe_live_polite()
+    }
+}
+
+priv fn Metric.ink(m: Metric, l: Look) -> ui.Color {
+    let dark = l.theme is .Dark
+    match m {
+        .Sent | .Written => ui.Color.from_rgb(if dark { 0xe76624 } else { 0xf47230 }, 1.0)
+        _ => ui.Color.from_rgb(if dark { 0x338ced } else { 0x257de0 }, 1.0)
+    }
+}
+
+priv fn Metric.label(m: Metric) -> str {
+    match m { .Cpu => "CPU", .Memory => "Memory", .Received => "Received", .Sent => "Sent", .Read => "Read", .Written => "Written" }
+}
+
+priv fn stats_note(st: StatsState, m: Metric) -> str {
+    let .Some(r) = st.last else { return "" }
+    if m == .Cpu && r.cpus == 1.0 { return "1 CPU" }
+    if m == .Cpu && r.cpus > 1.0 { return "${r.cpus.to_u64()} CPUs, 100% each" }
+    if m == .Memory && r.limit is .Some(limit) && limit > 0.0 && limit < NO_MEMORY_LIMIT { return "of ${bytes(limit.to_i64())}" }
+    ""
+}
+
+priv fn graph(s: State, l: Look, mut v: ui.View<Msg>, title: str, metrics: [Metric], size: ui.Size) {
+    let peak = s.stats.peak(metrics)
+    let top = metrics[0].ceiling(peak ?? 0.0)
+    v.row(title, ui.Box { h: .Fixed { pt: size.h }, gap: STATS_GAP }) { mut v =>
+        v.col("labels", ui.Box { w: .Fixed { pt: STATS_LABELS }, h: .Fill, gap: 1.0 }) { mut v =>
+            words(mut v, "title", title, 12.0, ui.FACE_MEDIUM, l.t.muted, .Fill)
+            if metrics.len() == 1 { figure(s, l, mut v, metrics[0]) } else { for m in metrics { stats_entry(s, l, mut v, m) } }
+        }
+        v.canvas_static("plot", size) { mut c => plot(mut c, l, s.stats.samples, metrics, top) }
+        v.describe_image(match peak { .Some(most) => "$title over the last minute, peak ${metrics[0].show(most)}", .None => "$title, no measurements yet" })
+        v.col("scale", ui.Box { w: .Fixed { pt: STATS_SCALE }, h: .Fill, justify: .SpaceBetween }) { mut v =>
+            if peak.is_some() {
+                words(mut v, "top", metrics[0].show(top).replace(".0", ""), 11.0, ui.FACE_REGULAR, l.t.subtle, .Fill)
+                words(mut v, "zero", "0", 11.0, ui.FACE_REGULAR, l.t.subtle, .Fill)
+            }
+        }
+    }
+}
+
+priv fn figure(s: State, l: Look, mut v: ui.View<Msg>, m: Metric) {
+    let (text, measured) = s.stats.latest(m)
+    let (size, face, color) = if measured { (16.0f32, ui.FACE_SEMIBOLD, l.t.text) } else { (13.0f32, ui.FACE_REGULAR, l.t.subtle) }
+    words(mut v, "value", text, size, face, color, .Fill)
+    let note = stats_note(s.stats, m)
+    if note != "" { words(mut v, "note", note, 11.0, ui.FACE_REGULAR, l.t.subtle, .Fill) }
+}
+
+priv fn stats_entry(s: State, l: Look, mut v: ui.View<Msg>, m: Metric) {
+    v.row(m.label(), ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        let key = v.style(ui.Style { radius: 1.0, bg: .Some(m.ink(l)) })
+        v.rect("key", ui.Box { style: key, ..ui.Box.fixed(8.0, 2.0) })
+        words(mut v, "label", m.label(), 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
+        let (text, measured) = s.stats.latest(m)
+        let (face, color) = if measured { (ui.FACE_MEDIUM, l.t.text) } else { (ui.FACE_REGULAR, l.t.subtle) }
+        let st = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.sized(12.0, face) }, color: .Some(color) })
+        v.text_box("value", text, .Hug, .Hug, st)
+    }
+}
+
+priv fn plot(mut c: ui.canvas.Ctx, l: Look, samples: Vec<Sample>, metrics: [Metric], top: f64) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let rule = ui.canvas.StrokeStyle.plain(l.t.border)
+    for y in [0.5f32, h - 0.5] { c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(w, y), rule) }
+    let end = samples[samples.len() - 1].at
+    let reach = w - STATS_DOT / 2.0
+    let base = h - 1.0
+    for m in metrics {
+        let ink = m.ink(l)
+        let line = ui.canvas.StrokeStyle { width: STATS_LINE, ink, caps: ui.CAP_ROUND }
+        let before: Option<(i64, ui.canvas.Pt)> = .None
+        for x in samples {
+            let .Some(value) = x.value(m) else {
+                before = .None
+                continue
+            }
+            let back = (end - x.at).to_f64() / STATS_WINDOW_NS.to_f64()
+            let to = ui.canvas.Pt.new(reach * (1.0 - back).to_f32(), base - (value / top).to_f32() * (h - STATS_DOT / 2.0 - 1.0))
+            let from = match before { .Some((at, p)) if x.at - at <= STATS_BREAK_NS => p, _ => to }
+            if metrics.len() == 1 && from.x < to.x {
+                let wash = ui.Color.over_srgb(l.t.bg, ink, 0.12)
+                let foot = ui.canvas.Pt.new(from.x, base)
+                c.tri_solid(foot, from, to, wash, STATS_SHARP)
+                c.tri_solid(foot, to, ui.canvas.Pt.new(to.x, base), wash, STATS_SHARP)
+            }
+            c.line(from, to, line)
+            if x.at == end { c.line(to, to, ui.canvas.StrokeStyle { width: STATS_DOT, ..line }) }
+            before = .Some((x.at, to))
+        }
+    }
+}

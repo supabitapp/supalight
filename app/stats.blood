@@ -1,14 +1,223 @@
 namespace supalight.app
 
-const STATS_AVAILABLE: bool = false
+const STATS_AVAILABLE: bool = true
 
-@derive(Copy) pub struct StatsState {}
+const STATS_WINDOW_NS: i64 = 60000000000
+const STATS_SHORTEST_NS: i64 = 500000000
+const STATS_BREAK_NS: i64 = 5000000000
+const STATS_MOST_SAMPLES: u64 = 64
+
+@derive(std.Json, Copy)
+priv struct CpuUsage { total_usage: Option<f64> = .None }
+
+@derive(std.Json, Copy)
+priv struct CpuStats { cpu_usage: Option<CpuUsage> = .None, system_cpu_usage: Option<f64> = .None, online_cpus: Option<f64> = .None }
+
+@derive(std.Json, Copy)
+priv struct MemoryCounters { total_inactive_file: Option<f64> = .None, inactive_file: Option<f64> = .None }
+
+@derive(std.Json)
+priv struct MemoryStats { usage: Option<f64> = .None, limit: Option<f64> = .None, stats: Option<MemoryCounters> = .None }
+
+@derive(std.Json, Copy)
+priv struct NetCounters { rx_bytes: f64 = 0.0, tx_bytes: f64 = 0.0 }
+
+@derive(std.Json)
+priv struct IoEntry { op: str = "", value: f64 = 0.0 }
+
+@derive(std.Json)
+priv struct IoStats { io_service_bytes_recursive: Option<Vec<IoEntry>> = .None }
+
+@derive(std.Json)
+priv struct StatsReply {
+    read: str = ""
+    cpu_stats: Option<CpuStats> = .None
+    memory_stats: Option<MemoryStats> = .None
+    networks: Option<Map<str, NetCounters>> = .None
+    blkio_stats: Option<IoStats> = .None
+}
+
+@derive(Copy, Eq) pub enum Metric { Cpu, Memory, Received, Sent, Read, Written }
+
+pub struct Reading {
+    at: i64
+    cpu: Option<f64> = .None
+    system: Option<f64> = .None
+    cpus: f64 = 0.0
+    memory: Option<f64> = .None
+    limit: Option<f64> = .None
+    received: Option<f64> = .None
+    sent: Option<f64> = .None
+    read: Option<f64> = .None
+    written: Option<f64> = .None
+}
+
+pub struct Sample {
+    at: i64
+    cpu: Option<f64> = .None
+    memory: Option<f64> = .None
+    received: Option<f64> = .None
+    sent: Option<f64> = .None
+    read: Option<f64> = .None
+    written: Option<f64> = .None
+}
+
+pub struct StatsState { samples: Vec<Sample> = [], last: Option<Reading> = .None, problem: str = "" }
 @derive(Copy) pub enum StatsMsg { Clear }
 
 fn update_stats(mut s: State, move _action: StatsMsg) { s.stats = StatsState {} }
 
-fn stats_panel(_s: State, _l: Look, mut _v: ui.View<Msg>, _c: Container) {}
-
 fn stats_request(id: str) -> str { request("GET", "/containers/$id/stats?stream=false&one-shot=true") }
 
-fn receive_stats(mut _s: State, _id: str, _reply: Reply) {}
+fn receive_stats(mut s: State, _id: str, reply: Reply) {
+    if reply.status >= 400 {
+        s.stats.problem = problem(reply)
+        return
+    }
+    try {
+        let now = reading(reply.body)?
+        s.stats.problem = ""
+        s.stats.record(move now)
+    } catch {
+        std.json.Bad { .. } => s.stats.problem = "Docker sent stats that could not be read."
+        std.Malformed { .. } => {
+            s.stats.problem = "Docker has not measured this container yet."
+            s.stats.last = .None
+        }
+    }
+}
+
+pub fn reading(body: [u8]) -> Reading fails { std.json.Bad, std.Malformed } {
+    let reply = std.json.decode_bytes<StatsReply>(body)?
+    let at = std.time.parse_rfc3339(reply.read)?.ns
+    if at <= 0 { fail std.Malformed { at: 0 } }
+    let now = Reading { at }
+    if reply.cpu_stats is .Some(cpu) {
+        now.cpu = match cpu.cpu_usage { .Some(usage) => usage.total_usage, .None => .None }
+        now.system = cpu.system_cpu_usage
+        now.cpus = cpu.online_cpus ?? 0.0
+    }
+    if reply.memory_stats is .Some(memory) {
+        now.memory = in_use(memory)
+        now.limit = memory.limit
+    }
+    if reply.networks is .Some(networks) {
+        let received = 0.0f64
+        let sent = 0.0f64
+        for i in networks.values_view() {
+            received += i.rx_bytes
+            sent += i.tx_bytes
+        }
+        now.received = .Some(received)
+        now.sent = .Some(sent)
+    }
+    if reply.blkio_stats is .Some(io) && io.io_service_bytes_recursive is .Some(entries) {
+        now.read = .Some(io_total(entries, "read"))
+        now.written = .Some(io_total(entries, "write"))
+    }
+    now
+}
+
+priv fn in_use(memory: MemoryStats) -> Option<f64> {
+    let .Some(usage) = memory.usage else { return .None }
+    let cache = match memory.stats { .Some(c) => c.total_inactive_file ?? c.inactive_file ?? 0.0, .None => 0.0 }
+    .Some(if cache < usage { usage - cache } else { usage })
+}
+
+priv fn io_total(entries: Vec<IoEntry>, op: str) -> f64 {
+    let total = 0.0f64
+    for e in entries { if std.text.eq_ignore_ascii_case(e.op, op) { total += e.value } }
+    total
+}
+
+pub fn StatsState.record(mut st: StatsState, move now: Reading) {
+    if st.last is .Some(before) {
+        if now.at < before.at {
+            st.samples.clear()
+            st.last = .None
+        } else if now.at - before.at < STATS_SHORTEST_NS {
+            return
+        }
+    }
+    st.samples.push(measured(st.last, now))
+    st.samples.retain({ x => now.at - x.at <= STATS_WINDOW_NS })
+    st.last = .Some(move now)
+    if st.samples.len() > STATS_MOST_SAMPLES { let _ = st.samples.remove(0) ?? { return } }
+}
+
+priv fn measured(last: Option<Reading>, now: Reading) -> Sample {
+    let level = Sample { at: now.at, memory: now.memory }
+    let .Some(before) = last else { return level }
+    if restarted(before, now) { return level }
+    let seconds = (now.at - before.at).to_f64() / 1000000000.0
+    Sample {
+        cpu: cpu_percent(before, now, seconds)
+        received: rate(before.received, now.received, seconds)
+        sent: rate(before.sent, now.sent, seconds)
+        read: rate(before.read, now.read, seconds)
+        written: rate(before.written, now.written, seconds)
+        ..level
+    }
+}
+
+priv fn growth(before: Option<f64>, now: Option<f64>) -> Option<f64> {
+    match (before, now) { (.Some(a), .Some(b)) => .Some(b - a), _ => .None }
+}
+
+priv fn rate(before: Option<f64>, now: Option<f64>, seconds: f64) -> Option<f64> {
+    match growth(before, now) { .Some(n) => .Some(n / seconds), .None => .None }
+}
+
+priv fn restarted(a: Reading, b: Reading) -> bool {
+    let counters: [(Option<f64>, Option<f64>); 6] = [(a.cpu, b.cpu), (a.system, b.system), (a.received, b.received), (a.sent, b.sent), (a.read, b.read), (a.written, b.written)]
+    for (before, now) in counters { if (growth(before, now) ?? 0.0) < 0.0 { return true } }
+    false
+}
+
+priv fn cpu_percent(before: Reading, now: Reading, seconds: f64) -> Option<f64> {
+    let .Some(used) = growth(before.cpu, now.cpu) else { return .None }
+    let system = growth(before.system, now.system) ?? 0.0
+    if system > 0.0 && now.cpus > 0.0 { return .Some(used / system * now.cpus * 100.0) }
+    .Some(used / (seconds * 1000000000.0) * 100.0)
+}
+
+pub fn Sample.value(x: Sample, m: Metric) -> Option<f64> {
+    match m { .Cpu => x.cpu, .Memory => x.memory, .Received => x.received, .Sent => x.sent, .Read => x.read, .Written => x.written }
+}
+
+pub fn Reading.counter(r: Reading, m: Metric) -> Option<f64> {
+    match m { .Cpu => r.cpu, .Memory => r.memory, .Received => r.received, .Sent => r.sent, .Read => r.read, .Written => r.written }
+}
+
+pub fn StatsState.latest(st: StatsState, m: Metric) -> (str, bool) {
+    if !st.samples.is_empty() && st.samples[st.samples.len() - 1].value(m) is .Some(now) { return (m.show(now), true) }
+    if st.last is .Some(r) && r.counter(m).is_none() { ("Not reported", false) } else { ("Measuring…", false) }
+}
+
+pub fn StatsState.peak(st: StatsState, metrics: [Metric]) -> Option<f64> {
+    let most: Option<f64> = .None
+    for x in st.samples {
+        for m in metrics { if x.value(m) is .Some(n) { most = .Some(std.f64.max(most ?? 0.0, n)) } }
+    }
+    most
+}
+
+pub fn Metric.show(m: Metric, value: f64) -> str {
+    match m {
+        .Cpu => {
+            let tenths = (value * 10.0 + 0.5).to_u64()
+            if tenths >= 1000 { "${(value + 0.5).to_u64()}%" } else { "${tenths / 10}.${tenths % 10}%" }
+        }
+        .Memory => bytes(value.to_i64())
+        _ => "${bytes(value.to_i64())}/s"
+    }
+}
+
+pub fn Metric.ceiling(m: Metric, peak: f64) -> f64 {
+    let base = match m { .Cpu => 10.0, .Memory => 1000000.0, _ => 1000.0 }
+    for _ in 0..20 {
+        for step in [1.0f64, 2.0, 5.0] { if base * step >= peak { return base * step } }
+        base = base * 10.0
+    }
+    base
+}
