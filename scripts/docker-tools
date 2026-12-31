@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+
+stage=$(mktemp -d .build/docker-tools.XXXXXXXX)
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage/bin" "$stage/Licenses"
+
+fetch() {
+    curl -fsSL --retry 3 --speed-limit 1000 --speed-time 30 "$1" -o "$stage/$2"
+    echo "$3  $stage/$2" | shasum -a 256 -c
+}
+
+cli=v29.10.2
+compose=v5.8.1
+buildx=v0.39.1
+helpers=v0.9.14
+fetch "https://download.docker.com/mac/static/stable/aarch64/docker-${cli#v}.tgz" docker.tgz \
+    d014808f55a299eb8f61c8c13c47fc673bf8092a92ff87c48b33dc975fe895f6
+tar -xzf "$stage/docker.tgz" -C "$stage/bin" --strip-components=1 docker/docker
+fetch "https://github.com/docker/compose/releases/download/$compose/docker-compose-darwin-aarch64" bin/docker-compose \
+    775ddf9cfad37b21a29dd83707481d3806c2a83ed2139bc5f19543857d341d81
+fetch "https://github.com/docker/buildx/releases/download/$buildx/buildx-$buildx.darwin-arm64" bin/docker-buildx \
+    7a7f10602f0826d36b046e8db012b4cbfaa4ba56f9d2a5d374fe5bb7ae864fc4
+fetch "https://github.com/docker/docker-credential-helpers/releases/download/$helpers/docker-credential-osxkeychain-$helpers.darwin-arm64" bin/docker-credential-osxkeychain \
+    477e2cfb47d738221a17c2dce777db98e80911f0fea0ea1650de0aed2f65a0cd
+chmod 755 "$stage/bin/"*
+
+license() {
+    fetch "https://raw.githubusercontent.com/docker/$1/$2/$3" "Licenses/$1-$2-$3" "$4"
+}
+license cli "$cli" LICENSE 2d81ea060825006fc8f3fe28aa5dc0ffeb80faf325b612c955229157b8c10dc0
+license cli "$cli" NOTICE a8c869fbda819afb8d80e0ac19bac52e766bc6c19cb38cf94f52d64c4be2aab6
+license compose "$compose" LICENSE 58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd
+license compose "$compose" NOTICE b7dca0a6b01fa7365e4892877a6321179ee343d72ee87a96cfc222141b99a1e6
+license buildx "$buildx" LICENSE cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+license docker-credential-helpers "$helpers" LICENSE a6c2a5fdf40879f644bdb0da9042f245e7e263237d623264aafcf2470610ad8c
+
+rm "$stage/docker.tgz"
+rm -rf .build/docker-tools
+mv "$stage" .build/docker-tools

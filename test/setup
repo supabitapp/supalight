@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+
+setup=$(cd "$1/Contents/Resources" && pwd -P)/setup
+tmp=$(mktemp -d /tmp/supalight-setup.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+fish=$(command -v fish || true)
+export HOME="$tmp/new user" SHELL=/bin/zsh PATH=/usr/bin:/bin
+unset DOCKER_CONFIG DOCKER_HOST DOCKER_CONTEXT SUPALIGHT_HOME ZDOTDIR XDG_CONFIG_HOME
+mkdir "$HOME"
+"$setup"
+cp "$HOME/.zshrc" "$tmp/profile"
+"$setup"
+cmp "$HOME/.zshrc" "$tmp/profile"
+[[ $(stat -f %Lp "$HOME/.supalight") == 700 ]]
+/bin/zsh -ic '
+    set -e
+    [[ $(command -v docker) == "$HOME/.supalight/bin/docker" ]]
+    [[ $(supalight socket) == "unix://$HOME/.supalight/docker.sock" ]]
+    docker --version
+    docker compose version
+    docker buildx version
+    docker-credential-osxkeychain --version
+'
+
+export HOME=$tmp/existing SHELL=/bin/bash DOCKER_CONFIG="$tmp/custom config"
+mkdir -p "$HOME/bin" "$DOCKER_CONFIG/cli-plugins" "$HOME/.supalight"
+ln -s /bin/false "$HOME/bin/docker"
+ln -s /bin/false "$DOCKER_CONFIG/cli-plugins/docker-compose"
+ln -s /old/Supalight.app/Contents/Resources/bin "$HOME/.supalight/bin"
+printf 'export PATH="$HOME/bin:$PATH"' > "$HOME/.profile"
+"$setup"
+[[ ! -e $HOME/.bash_profile ]]
+[[ $(readlink "$DOCKER_CONFIG/cli-plugins/docker-compose") == /bin/false ]]
+"$HOME/.supalight/bin/docker" buildx version
+/bin/bash -ec '. "$HOME/.profile"; [[ $(command -v docker) == "$HOME/bin/docker" ]]; supalight socket'
+
+if [[ -n $fish ]]; then
+    export HOME=$tmp/fish SHELL=$fish
+    unset DOCKER_CONFIG
+    "$setup"
+    "$fish" -c 'test (command -s supalight) = "$HOME/.supalight/bin/supalight"'
+fi

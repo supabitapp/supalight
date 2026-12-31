@@ -38,6 +38,9 @@ sign=(codesign --force --keychain "$keychain" --sign "$identity" --timestamp --o
 engine=$app/Contents/Resources/engine
 "${sign[@]}" --identifier app.supabit.supalight.cli "$engine/supalight"
 "${sign[@]}" --identifier app.supabit.supalight.vm --entitlements host/entitlements.plist "$engine/supalight-vm"
+for tool in "$app"/Contents/Resources/bin/docker*; do
+    "${sign[@]}" --identifier "app.supabit.supalight.${tool##*/}" "$tool"
+done
 "${sign[@]}" "$app"
 security delete-keychain "$keychain"
 codesign --verify --strict --deep "$app"

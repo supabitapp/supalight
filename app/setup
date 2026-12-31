@@ -1,0 +1,59 @@
+#!/bin/bash
+set -euo pipefail
+
+umask 077
+PATH=/usr/bin:/bin
+resources=$(cd "$(dirname "$0")" && pwd -P)
+if [[ $resources == */AppTranslocation/* ]]; then
+    echo "Move Supalight to Applications and reopen it to install the command-line tools." >&2
+    exit 1
+fi
+bin=$HOME/.supalight/bin
+plugins=${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins
+mkdir -p "$HOME/.supalight" "$plugins"
+
+case "$(readlink "$bin" || true)" in
+    "$resources/bin") ;;
+    */Supalight.app/Contents/Resources/bin) ln -sfn "$resources/bin" "$bin" ;;
+    *)
+        if [[ -e $bin || -L $bin ]]; then
+            echo "Move $bin aside and reopen Supalight to install the command-line tools." >&2
+            exit 1
+        fi
+        ln -s "$resources/bin" "$bin"
+        ;;
+esac
+
+for plugin in docker-compose docker-buildx; do
+    dest=$plugins/$plugin
+    if [[ -e $dest || -L $dest ]]; then continue; fi
+    if [[ -x /usr/local/lib/docker/cli-plugins/$plugin || -x /usr/local/libexec/docker/cli-plugins/$plugin ]]; then continue; fi
+    ln -s "$bin/$plugin" "$dest"
+done
+
+line='case ":$PATH:" in *":$HOME/.supalight/bin:"*) ;; *) export PATH="$PATH:$HOME/.supalight/bin" ;; esac'
+case "${SHELL:-/bin/zsh}" in
+    */fish)
+        profile=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/supalight.fish
+        mkdir -p "$(dirname "$profile")"
+        line='fish_add_path --append --path "$HOME/.supalight/bin"'
+        ;;
+    */bash)
+        profile=$HOME/.bash_profile
+        if [[ ! -e $profile ]]; then
+            if [[ -e $HOME/.bash_login ]]; then profile=$HOME/.bash_login
+            elif [[ -e $HOME/.profile ]]; then profile=$HOME/.profile
+            fi
+        fi
+        ;;
+    */zsh) profile=${ZDOTDIR:-$HOME}/.zshrc ;;
+    *) echo 'Add ~/.supalight/bin to PATH in your shell profile.' >&2; exit 1 ;;
+esac
+
+if [[ -e $profile && ! -f $profile ]]; then
+    echo "Cannot update $profile. Add ~/.supalight/bin to PATH." >&2
+    exit 1
+fi
+if [[ ! -f $profile ]] || ! grep -Fqx "$line" "$profile"; then
+    printf '\n%s\n' "$line" >> "$profile"
+fi

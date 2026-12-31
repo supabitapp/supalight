@@ -77,7 +77,7 @@ You need the Xcode Command Line Tools, Blood 0.0.28 (`workspace.blood` names the
 | --- | --- |
 | `make test` | Runs `blood test`, `blood check` and `blood lint`, compiles the worker, and runs the `stream` harness on the Mac. |
 | `make smoke` | Runs `test/smoke` against a temporary VM with its own folder under `/tmp`. Needs Python 3.9 or later. |
-| `make app-check` | Builds the app and drives its logic against a temporary VM. |
+| `make app-check` | Checks shell and plugin setup in temporary home directories, then drives the app against a temporary VM. |
 | `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
 
 `test/smoke` starts the VM, runs a few checks inline and then one Python file per area: `streams.py`, `network.py`, `datagrams.py`, `crowd.py`, `routes.py`, `binds.py`, `engine.py`, `settings.py`, `share.py` and `idle.py`. `SUPALIGHT_TEST_AMD64=1` adds the Intel image checks, which need Rosetta. `SUPALIGHT_BIN` points the suite at another build:
@@ -96,7 +96,7 @@ The `stream` harness replays generated event traces against a scripted peer and 
 
 ## Package
 
-`make app` builds `.build/Supalight.app` with the engine inside and signs it ad hoc. `make bundle` zips the app into `.build/supalight-VERSION-arm64.zip`, unpacks the archive again, verifies the signatures of the app and the worker, and writes the checksum beside the archive. The version comes from `package.blood`.
+`make app` builds `.build/Supalight.app` with the engine and command-line tools inside and signs it ad hoc. [scripts/docker-tools](../scripts/docker-tools) downloads the Apple silicon binaries and license files at build time and checks their SHA-256 hashes. `make bundle` zips the app into `.build/supalight-VERSION-arm64.zip`, unpacks the archive again, verifies the signatures of the app and the worker, and writes the checksum beside the archive. The version comes from `package.blood`.
 
 ### Sign a release
 
@@ -107,6 +107,6 @@ Use a clean checkout of the release commit on an Apple silicon Mac with Xcode an
 3. Run `mise run test`, then `mise run release`. Approve the 1Password prompt when it appears.
 4. Run `mise run sources` from the same commit. Distribute the ZIP, source tar and both SHA-256 files together from `.build/release/`.
 
-The [apple profile](../.github/fnox.toml) supplies the Developer ID certificate and App Store Connect key. The [signing script](../scripts/sign) imports the certificate into a temporary keychain, signs the CLI, worker and app, then submits the ZIP to Apple. Only the worker gets the virtualization entitlement.
+The [apple profile](../.github/fnox.toml) supplies the Developer ID certificate and App Store Connect key. The [signing script](../scripts/sign) imports the certificate into a temporary keychain, signs the CLI, worker, Docker tools and app, then submits the ZIP to Apple. Only the worker gets the virtualization entitlement.
 
 The [release script](../scripts/release) staples the ticket to the app and builds a new ZIP. It unpacks that ZIP and checks the signatures, ticket and Gatekeeper assessment. The [source collector](../scripts/sources.py) archives Git HEAD, the kernel, crun, and the Alpine recipes, patches and sources for the packages in the guest. Neither command publishes a release.

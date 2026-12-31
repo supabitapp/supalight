@@ -35,6 +35,7 @@ bench: all
 	./bench/suite
 
 app-check: app
+	./test/setup $(APP)
 	mkdir -p .build/app-check/MacOS
 	ln -sfn ../Supalight.app/Contents/Resources .build/app-check/Resources
 	blood build supalight.app.check.main -o .build/app-check/MacOS/check
@@ -100,11 +101,17 @@ $(GUEST): $(wildcard guest/*) .build/linux/network
 	blood build supalight.app.main --release -o $@.tmp
 	mv $@.tmp $@
 
-$(SIGNED): .build/supalight-app $(ENGINE) $(GUEST) app/Info.plist app/Supalight.icns LICENSE
+.build/docker-tools/.ready: scripts/docker-tools
+	./scripts/docker-tools
+	touch $@
+
+$(SIGNED): .build/docker-tools/.ready app/setup .build/supalight-app $(ENGINE) $(GUEST) app/Info.plist app/Supalight.icns LICENSE
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources/engine/guest
 	sed 's/VERSION/$(VERSION)/' app/Info.plist > $(APP)/Contents/Info.plist
-	cp app/Supalight.icns LICENSE $(APP)/Contents/Resources/
+	cp app/Supalight.icns app/setup LICENSE $(APP)/Contents/Resources/
+	cp -R .build/docker-tools/bin .build/docker-tools/Licenses $(APP)/Contents/Resources/
+	ln -s ../engine/supalight $(APP)/Contents/Resources/bin/supalight
 	cp .build/supalight-app $(APP)/Contents/MacOS/Supalight
 	cp $(ENGINE) $(APP)/Contents/Resources/engine/
 	cp -c .build/guest/Image .build/guest/system.ext4 $(APP)/Contents/Resources/engine/guest/

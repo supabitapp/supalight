@@ -7,31 +7,17 @@
 
 Supalight runs Docker containers on a Mac with Apple silicon. It starts one small Linux virtual machine (VM), runs the standard Docker Engine inside it, and shuts the VM down while you are not using it. You keep using the `docker` command.
 
-You need:
-
-- a Mac with Apple silicon and macOS 15 or later
-- the Docker command line client with its build and Compose plugins. If `docker compose version` does not print a version yet, install them:
-
-  ```sh
-  brew install docker docker-buildx docker-compose
-  mkdir -p ~/.docker/cli-plugins
-  ln -sfn "$(brew --prefix)"/opt/docker-buildx/bin/docker-buildx ~/.docker/cli-plugins/docker-buildx
-  ln -sfn "$(brew --prefix)"/opt/docker-compose/bin/docker-compose ~/.docker/cli-plugins/docker-compose
-  ```
-
 ## Install
 
+You need a Mac with Apple silicon and macOS 15 or later.
+
 1. Download `supalight-VERSION-arm64.zip` from the [releases page](https://github.com/supabitapp/supalight/releases) and unzip it.
-2. Move `Supalight.app` to your Applications folder and open it. The app starts the engine.
-3. Link the command line, which comes inside the app, and point Docker at Supalight:
+2. Move `Supalight.app` to Applications and open it. Wait for the engine to start.
+3. Open a new terminal window and run `docker version`. On a fresh Mac, it shows both the client and the server.
 
-   ```sh
-   sudo mkdir -p /usr/local/bin
-   sudo ln -sf /Applications/Supalight.app/Contents/Resources/engine/supalight /usr/local/bin/supalight
-   docker context use supalight
-   ```
+The app includes `supalight`, the Docker CLI, Compose, Buildx and the macOS Keychain helper. It adds `~/.supalight/bin` to the end of your shell path for zsh, bash or fish. Other shells need that path added manually. Existing commands keep priority. Supalight links missing plugins in `~/.docker/cli-plugins` and needs no administrator access.
 
-The first start adds the Docker context named `supalight`. If you also use another Docker engine, `docker context ls` shows both and `docker context use` switches between them. The window is optional: `supalight start` in a terminal starts the same engine.
+The first start creates the `supalight` Docker context. If you already have a selected context or a system Docker socket, run `docker context use supalight` to switch. Run `docker context ls` to see your other engines. You can close the window and use `supalight start` from the terminal.
 
 ## Everyday use
 
@@ -87,14 +73,19 @@ The VM shuts down after 60 seconds without work, and the next `docker` command s
 
 Supalight keeps everything in `~/.supalight`. The file `data.raw` is the disk with your images, containers and volumes. It takes only the space that is in use, and the space of deleted data returns to the Mac when the VM sleeps or stops. If the engine does not start, read `machine.log` in the same folder.
 
-To remove Supalight completely, run these commands and move `Supalight.app` to the Trash. They delete every image, container and volume:
+To remove Supalight, quit the app and run these commands in zsh or bash. They delete every Supalight image, container and volume.
 
 ```sh
 supalight stop
 docker context rm -f supalight
+for plugin in docker-compose docker-buildx; do
+  link="${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins/$plugin"
+  if [ "$(readlink "$link")" = "$HOME/.supalight/bin/$plugin" ]; then rm "$link"; fi
+done
 rm -rf ~/.supalight
-sudo rm /usr/local/bin/supalight
 ```
+
+Move `Supalight.app` to the Trash. Remove the line containing `.supalight/bin` from `~/.zshrc`, your bash login profile or `~/.config/fish/conf.d/supalight.fish`.
 
 ## Settings
 
