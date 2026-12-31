@@ -219,9 +219,10 @@ static struct dentry *cached(struct dentry *directory, const char *name, size_t 
     return d_lookup(directory, &part);
 }
 
-static struct dentry *deepest_cached(struct dentry *root, const char *path, const char **rest)
+static int directory_at(const struct path *share, const char *path, struct path *found)
 {
-    struct dentry *directory = dget(root);
+    struct dentry *directory = dget(share->dentry);
+    int ret;
 
     while (*path) {
         size_t length = strcspn(path, "/");
@@ -229,31 +230,18 @@ static struct dentry *deepest_cached(struct dentry *root, const char *path, cons
 
         if (!next || !d_is_dir(next)) {
             dput(next);
-            break;
+            pace(parts(path));
+            ret = vfs_path_lookup(directory, share->mnt, path, LOOKUP_DIRECTORY | LOOKUP_NO_SYMLINKS | LOOKUP_NO_XDEV, found);
+            dput(directory);
+            return ret;
         }
         dput(directory);
         directory = next;
         path += length + (path[length] == '/');
     }
-    *rest = path;
-    return directory;
-}
-
-static int directory_at(const struct path *share, const char *path, struct path *found)
-{
-    const char *rest;
-    struct dentry *nearest = deepest_cached(share->dentry, path, &rest);
-    int ret;
-
-    if (!*rest) {
-        found->mnt = mntget(share->mnt);
-        found->dentry = nearest;
-        return 0;
-    }
-    pace(parts(rest));
-    ret = vfs_path_lookup(nearest, share->mnt, rest, LOOKUP_DIRECTORY | LOOKUP_NO_SYMLINKS | LOOKUP_NO_XDEV, found);
-    dput(nearest);
-    return ret;
+    found->mnt = mntget(share->mnt);
+    found->dentry = directory;
+    return 0;
 }
 
 static const struct path *share_of(char **path)
