@@ -15,6 +15,7 @@
 #include <linux/string.h>
 #include <linux/stringhash.h>
 #include <linux/uaccess.h>
+#include "fuse_i.h"
 #include "share.h"
 
 enum { SL_SHARE_LOOKUPS = 4096, SL_SHARE_CHANGES = 256, SL_SHARE_LOCAL_BITS = 12 };
@@ -56,6 +57,7 @@ static int changed_here(struct fsnotify_group *group, u32 mask, const void *data
     struct inode *inode = fsnotify_data_inode(data, data_type);
 
     if (current == READ_ONCE(applier) || !inode || !S_ISREG(inode->i_mode)) return 0;
+    if (mask & FS_CREATE) inode_has_no_xattr(inode);
     spin_lock(&recent);
     locals[hash_long(inode->i_ino, SL_SHARE_LOCAL_BITS)] = (struct local){inode->i_sb, inode->i_ino, jiffies};
     spin_unlock(&recent);
@@ -451,6 +453,15 @@ static const struct fsnotify_ops local_changes = {
     .free_mark = unmarked,
 };
 
+static void quicken(struct super_block *sb)
+{
+    struct fuse_conn *connection = get_fuse_conn_super(sb);
+
+    sb->s_bdi->ra_pages = SZ_512K >> PAGE_SHIFT;
+    sb->s_flags |= SB_NOSEC;
+    if (connection->no_lock) connection->no_flush = 1;
+}
+
 static int __init start(void)
 {
     struct path bases[ARRAY_SIZE(roots)];
@@ -462,6 +473,7 @@ static int __init start(void)
     group = fsnotify_alloc_group(&local_changes, 0);
     ret = PTR_ERR_OR_ZERO(group);
     for (index = 0; index < ARRAY_SIZE(roots) && !ret; index++) {
+        quicken(bases[index].dentry->d_sb);
         fsnotify_init_mark(&marks[index], group);
         marks[index].mask = FS_MODIFY | FS_ATTRIB | FS_CLOSE_WRITE | FS_CREATE | FS_MOVED_TO;
         ret = fsnotify_add_mark(&marks[index], bases[index].dentry->d_sb, FSNOTIFY_OBJ_TYPE_SB, 0);
