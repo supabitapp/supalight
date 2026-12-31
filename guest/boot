@@ -103,11 +103,15 @@ daemon=$!
 echo "$daemon" >/run/engine.pid
 trap 'exec /sbin/network abort "$daemon"' EXIT
 timeout -k 1 30 /sbin/idle ready "$daemon"
-if [ -d /var/lib/supalight ]; then
+old=/var/lib/supalight
+if [ -d "$old/task-images" ] || [ -f "$old/engine-idle" ]; then
     export CONTAINERD_ADDRESS=/run/docker/containerd/containerd.sock CONTAINERD_NAMESPACE=moby
-    ctr snapshots ls | awk '$1 ~ "^/run/tasks/" { print $1 }' | xargs -r ctr snapshots rm &&
-        ctr leases ls -q | grep -e '^/run/tasks/' -e '^supalight-reconcile$' | xargs -r ctr leases rm &&
-        rm -rf /var/lib/supalight || echo "Files of the removed run command stay on the data disk" >&2
+    snapshots=$(ctr snapshots ls) && leases=$(ctr leases ls -q) &&
+        printf '%s\n' "$snapshots" | awk '$1 ~ "^/run/tasks/" { print $1 }' | xargs -r ctr snapshots rm &&
+        printf '%s\n' "$leases" | awk '$1 ~ "^/run/tasks/" || $1 == "supalight-reconcile"' | xargs -r ctr leases rm &&
+        rm -f "$old"/task-images/sha256:* "$old/engine-idle" &&
+        { rmdir "$old/task-images" "$old" 2>/dev/null || :; } ||
+        echo "Files of the removed run command stay on the data disk" >&2
 fi
 wait "$lease"
 exec /sbin/network relay "$daemon"

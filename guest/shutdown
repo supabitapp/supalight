@@ -74,7 +74,7 @@ else
     if [ "$clean" != 1 ]; then state=failed; fi
 fi
 if [ "$state" = failed ] || mountpoint -q /var/lib/docker; then cleanup_engine; fi
-fstrim /var/lib &
+{ timeout -s KILL 10 fstrim /var/lib || echo "Free disk space was not returned to the Mac" >&2; } &
 stop rosettad
 stop udhcpc
 wait

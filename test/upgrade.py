@@ -16,8 +16,9 @@ def survives(docker, images, earlier):
         docker("rm", docker("create", "--pull=never", image, "true"))
     ctr = "ctr -a /run/docker/containerd/containerd.sock -n moby"
     left = docker("run", "--rm", "--pull=never", "--privileged", "--pid=host", IMAGE, "nsenter", "-t", "1", "-m", "--",
-                  "sh", "-c", f"ls -d /var/lib/supalight 2>/dev/null; {ctr} snapshots ls | grep ^/run/tasks/; "
-                  f"{ctr} leases ls -q | grep -e ^/run/tasks/ -e ^supalight-; true")
+                  "sh", "-ec", f"snapshots=$({ctr} snapshots ls); leases=$({ctr} leases ls -q); "
+                  "ls -d /var/lib/supalight 2>/dev/null || :; echo \"$snapshots\" | grep ^/run/tasks/ || :; "
+                  "echo \"$leases\" | grep -e ^/run/tasks/ -e ^supalight- || :")
     check(not left, f"the removed run command left {left!r}")
     known = docker("run", "--rm", "--pull=never", "-v", "fixture:/data:ro", IMAGE, "cat", "/data/known")
     check(known == "fixture-volume-v1", f"the volume holds {known!r}")
