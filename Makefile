@@ -1,4 +1,4 @@
-.PHONY: all test smoke app bundle bench app-check app-preview stream
+.PHONY: all test smoke app bundle release sources bench app-check app-preview stream
 
 VERSION := $(shell sed -n 's/^ *version: "\(.*\)"$$/\1/p' package.blood)
 ENGINE := .build/supalight .build/supalight-vm
@@ -23,6 +23,13 @@ smoke: all
 app: $(SIGNED)
 
 bundle: .build/$(ARCHIVE)
+
+release: app
+	./scripts/release $(ARCHIVE)
+
+sources: $(GUEST)
+	python3 scripts/sources.py .build/release/supalight-$(VERSION)-sources.tar
+	cd .build/release && shasum -a 256 supalight-$(VERSION)-sources.tar > supalight-$(VERSION)-sources.tar.sha256
 
 bench: all
 	./bench/suite
@@ -57,7 +64,7 @@ $(GUEST): $(wildcard guest/*) .build/linux/network
 	mkdir -p $(@D)
 	docker buildx build --platform linux/arm64 --build-context programs=.build/linux \
 		--output type=local,dest=$(@D)/../export guest
-	cd $(@D) && mv ../export/Image ../export/system.ext4 .
+	cd $(@D) && mv ../export/Image ../export/system.ext4 ../export/installed ../export/GPL-2.0 .
 	touch $@
 
 .build/linux/network: $(wildcard guest/*.blood) $(STREAM_BLOOD) .build/sysroot/.ready .build/toolchain/ld.lld
@@ -93,11 +100,11 @@ $(GUEST): $(wildcard guest/*) .build/linux/network
 	blood build supalight.app.main --release -o $@.tmp
 	mv $@.tmp $@
 
-$(SIGNED): .build/supalight-app $(ENGINE) $(GUEST) app/Info.plist app/Supalight.icns
+$(SIGNED): .build/supalight-app $(ENGINE) $(GUEST) app/Info.plist app/Supalight.icns LICENSE
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources/engine/guest
 	sed 's/VERSION/$(VERSION)/' app/Info.plist > $(APP)/Contents/Info.plist
-	cp app/Supalight.icns $(APP)/Contents/Resources/
+	cp app/Supalight.icns LICENSE $(APP)/Contents/Resources/
 	cp .build/supalight-app $(APP)/Contents/MacOS/Supalight
 	cp $(ENGINE) $(APP)/Contents/Resources/engine/
 	cp -c .build/guest/Image .build/guest/system.ext4 $(APP)/Contents/Resources/engine/guest/

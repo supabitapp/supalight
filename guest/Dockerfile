@@ -36,6 +36,8 @@ COPY --chmod=755 boot shutdown lease idle /sbin/
 FROM system AS builder
 COPY --from=system / /system/
 COPY --from=kernel /linux/arch/arm64/boot/Image /out/Image
+COPY --from=system /lib/apk/db/installed /out/installed
+COPY --from=kernel /linux/LICENSES/preferred/GPL-2.0 /out/GPL-2.0
 RUN ln -sf /run/resolv.conf /system/etc/resolv.conf && \
     truncate -s 384M /out/system.ext4 && mkfs.ext4 -q -F -d /system /out/system.ext4
 

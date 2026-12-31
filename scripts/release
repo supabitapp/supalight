@@ -1,0 +1,41 @@
+#!/bin/bash
+set -euo pipefail
+
+archive=$1
+stage=$(mktemp -d "$PWD/.build/release.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+app=$stage/Supalight.app
+ditto .build/Supalight.app "$app"
+
+licenses=$app/Contents/Resources/Licenses
+mkdir -p "$licenses/Blood"
+blood=$(dirname "$(mise which blood)")
+cp "$blood"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$licenses/Blood/"
+cp .build/guest/GPL-2.0 "$licenses/"
+awk '
+    /^P:/ { name = substr($0, 3) }
+    /^V:/ { version = substr($0, 3) }
+    /^U:/ { url = substr($0, 3) }
+    /^L:/ { print name, version, substr($0, 3), url; count++ }
+    END { if (!count) exit 1 }
+' .build/guest/installed > "$licenses/Alpine.txt"
+awk '
+    /https:.*linux-.*tar.xz/ { print "Linux (GPL-2.0-only)", $(NF-1) }
+    /https:.*crun\/releases/ { print "crun (GPL-2.0-or-later)", $(NF-1) }
+' guest/Dockerfile > "$licenses/Guest.txt"
+
+fnox --config .github/fnox.toml --profile apple --no-defaults --non-interactive \
+    --no-daemon --if-missing error exec -- ./scripts/sign "$app"
+
+xcrun stapler staple "$app"
+ditto -c -k --keepParent "$app" "$stage/$archive"
+ditto -x -k "$stage/$archive" "$stage/check"
+app=$stage/check/Supalight.app
+for item in "$app" "$app"/Contents/Resources/engine/{supalight,supalight-vm}; do
+    codesign --verify --strict --verbose=2 -R='anchor apple generic and certificate leaf[subject.OU] = "9ZLSJ2GN2B" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$item"
+done
+xcrun stapler validate "$app"
+spctl --assess --type execute --verbose=2 "$app"
+(cd "$stage" && shasum -a 256 "$archive" > "$archive.sha256")
+mkdir -p .build/release
+mv "$stage/$archive" "$stage/$archive.sha256" .build/release/

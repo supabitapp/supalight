@@ -97,3 +97,16 @@ The `stream` harness replays generated event traces against a scripted peer and 
 ## Package
 
 `make app` builds `.build/Supalight.app` with the engine inside and signs it ad hoc. `make bundle` zips the app into `.build/supalight-VERSION-arm64.zip`, unpacks the archive again, verifies the signatures of the app and the worker, and writes the checksum beside the archive. The version comes from `package.blood`.
+
+### Sign a release
+
+Use a clean checkout of the release commit on an Apple silicon Mac with Xcode and a running engine. Check the version in [package.blood](../package.blood). The [mise configuration](../mise.toml) pins Blood, fnox and the 1Password CLI.
+
+1. Run `mise trust` and `mise install`.
+2. Connect the 1Password CLI to the desktop app. If you have multiple accounts, set `OP_ACCOUNT` to the account that holds the signing vault. You can put it under `[env]` in the ignored `mise.local.toml`.
+3. Run `mise run test`, then `mise run release`. Approve the 1Password prompt when it appears.
+4. Run `mise run sources` from the same commit. Distribute the ZIP, source tar and both SHA-256 files together from `.build/release/`.
+
+The [apple profile](../.github/fnox.toml) supplies the Developer ID certificate and App Store Connect key. The [signing script](../scripts/sign) imports the certificate into a temporary keychain, signs the CLI, worker and app, then submits the ZIP to Apple. Only the worker gets the virtualization entitlement.
+
+The [release script](../scripts/release) staples the ticket to the app and builds a new ZIP. It unpacks that ZIP and checks the signatures, ticket and Gatekeeper assessment. The [source collector](../scripts/sources.py) archives Git HEAD, the kernel, crun, and the Alpine recipes, patches and sources for the packages in the guest. Neither command publishes a release.

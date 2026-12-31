@@ -1,0 +1,21 @@
+min_version = "2026.9.7"
+
+[tool_config]
+locked = true
+
+[tools]
+"github:anomalyco/blood" = "0.0.28"
+fnox = "1.35.0"
+1password-cli = "2.39.0"
+
+[tasks.test]
+run = "make test"
+
+[tasks.bundle]
+run = "make bundle"
+
+[tasks.release]
+run = "make release"
+
+[tasks.sources]
+run = "make sources"

@@ -133,7 +133,7 @@ Set the variables in your shell profile so that every start asks for the same va
 
 ## Build from source
 
-You need the Xcode Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.28, Python 3.9 or later, and the Docker client with Buildx and an engine that builds `linux/arm64` images. A running Supalight is such an engine. The first build compiles the Linux kernel through it.
+You need the Xcode Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.28, Python 3.9 or later, and the Docker client with Buildx and an engine that builds `linux/arm64` images. A running Supalight is such an engine. The first build compiles the Linux kernel through it. If you use [mise](https://mise.jdx.dev/), run `mise install` to install the pinned tool versions.
 
 ```sh
 make
@@ -143,3 +143,7 @@ make app
 ```
 
 `make` builds the engine into `.build`. `make test` runs the unit tests and the linter. `make smoke` starts a temporary VM and tests it from the outside. `make app` builds `.build/Supalight.app`. [docs/development.md](docs/development.md) explains how the parts fit together.
+
+## License
+
+Supalight uses the [MIT License](LICENSE). The software bundled with the app keeps its own licenses. The release includes the notices in `Contents/Resources/Licenses` and a separate source archive.
