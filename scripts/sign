@@ -3,9 +3,14 @@ set -euo pipefail
 umask 077
 
 app=$1
-private=$(mktemp -d)
+private=$(mktemp -d "$RUNNER_TEMP/supalight-signing.XXXXXXXX")
 keychain=$private/signing.keychain-db
+keychains=()
+while IFS= read -r entry; do
+    keychains+=("$entry")
+done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')
 cleanup() {
+    security list-keychains -d user -s ${keychains[@]+"${keychains[@]}"}
     if [[ -e $keychain ]]; then security delete-keychain "$keychain"; fi
     rm -rf "$private"
 }
@@ -22,11 +27,13 @@ certificate -nocerts -nodes | /usr/bin/openssl pkcs12 -export -inkey /dev/stdin 
     -in "$private/chain.pem" -passout fd:3 3<<<"$password" -out "$private/identity.p12"
 unset CSC_LINK CSC_KEY_PASSWORD
 security create-keychain -p "$password" "$keychain"
+security set-keychain-settings -lut 3600 "$keychain"
 security unlock-keychain -p "$password" "$keychain"
 security import "$private/identity.p12" -k "$keychain" -P "$password" -x -T /usr/bin/codesign
 rm "$private/identity.p12"
 security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
 unset password
+security list-keychains -d user -s "$keychain" ${keychains[@]+"${keychains[@]}"}
 
 identity=$(security find-identity -v -p codesigning "$keychain" |
     awk '/"Developer ID Application: .*\(9ZLSJ2GN2B\)"/ {print $2}')
@@ -34,7 +41,7 @@ if [[ ! $identity =~ ^[[:xdigit:]]{40}$ ]]; then
     echo "Expected one SUPABIT Developer ID Application identity" >&2
     exit 1
 fi
-sign=(codesign --force --keychain "$keychain" --sign "$identity" --timestamp --options runtime)
+sign=(/usr/bin/codesign --force --sign "$identity" --timestamp --options runtime)
 engine=$app/Contents/Resources/engine
 "${sign[@]}" --identifier app.supabit.supalight.cli "$engine/supalight"
 "${sign[@]}" --identifier app.supabit.supalight.vm --entitlements host/entitlements.plist "$engine/supalight-vm"
