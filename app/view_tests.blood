@@ -62,7 +62,7 @@ test "nothing polls a sleeping engine from the background" {
 
 test "a failed change is shown and old logs never replace a newer container's" {
     let s = listed()
-    s.receive(.Change { id: "scratch" }, std.bytes.of_str("HTTP/1.0 409 Conflict\r\n\r\n{\"message\":\"volume is in use\"}"))
+    s.receive(.Change { id: "scratch", act: "DELETE" }, std.bytes.of_str("HTTP/1.0 409 Conflict\r\n\r\n{\"message\":\"volume is in use\"}"))
     assert s.problem == "volume is in use"
     s.open = .Some("web1")
     s.receive(.Logs { id: "job1" }, std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nold\n"))
@@ -98,6 +98,7 @@ test "a late answer cannot undo a stop in progress" {
 
 test "a slow change keeps only its own container busy" {
     let s = listed()
-    s.calls.push(Call { fd: -1, purpose: .Change { id: "web1" }, reply: std.bytes.Bytes.new() })
+    s.calls.push(Call { fd: -1, purpose: .Change { id: "web1", act: "POST/stop" }, reply: std.bytes.Bytes.new() })
     assert s.busy("web1") && !s.busy("job1")
+    assert s.asks(.Change { id: "web1", act: "POST/stop" }) && !s.asks(.Change { id: "web1", act: "DELETE?force=1" })
 }

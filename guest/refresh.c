@@ -452,6 +452,12 @@ static void child(const struct change *change, u32 mask)
     events++;
 }
 
+static void removed(struct inode *inode)
+{
+    if (inode->i_nlink > 1 && !S_ISDIR(inode->i_mode)) fsnotify_inode(inode, FS_ATTRIB);
+    else fsnotify_inoderemove(inode);
+}
+
 static void announce(const struct change *change)
 {
     struct inode *subject = change->after ?: change->before;
@@ -459,12 +465,12 @@ static void announce(const struct change *change)
     u32 kind = (subject ? S_ISDIR(subject->i_mode) : change->intent & SL_SHARE_DIRECTORY) ? FS_ISDIR : 0;
 
     if (!change->after) {
-        if (change->before) fsnotify_inoderemove(change->before);
+        if (change->before) removed(change->before);
         named(change, FS_DELETE | kind, change->before ?: change->directory, 0);
         if (!(change->intent & SL_SHARE_DELETED))
             note(change->directory, named_by(&change->name), (struct sl_share_state){0});
     } else if (change->before && change->before != change->after) {
-        fsnotify_inoderemove(change->before);
+        removed(change->before);
         named(change, FS_MOVED_TO | kind, change->after, fsnotify_get_cookie());
     } else if (!change->before && (!regular || change->intent & SL_SHARE_CREATED)) {
         named(change, FS_CREATE | kind, change->after, 0);
@@ -685,6 +691,7 @@ static int __init start(void)
         fsnotify_put_group(group);
         fsnotify_wait_marks_destroyed();
     }
+    for (index = 0; ret && index < ARRAY_SIZE(roots); index++) mntput(mounts[index]);
     return ret;
 }
 module_init(start);

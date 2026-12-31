@@ -100,7 +100,7 @@ When you leave the Mac port to Docker, as in `-p 80`, it comes from 40000 to 609
 
 Ports below 1024 work on every interface, as in `-p 80:80`. macOS refuses them on one specific address without root, so `-p 127.0.0.1:80:80` fails with `Permission denied`. Supalight has no privileged helper. With the macOS firewall on, macOS decides whether `supalight-vm` may accept connections from other machines. We have not tested that prompt.
 
-A TCP connection reaches the container on one of two paths. Virtio sockets open a connection about three times faster. The direct route carries a large transfer more than ten times faster. Every published port starts on virtio sockets. Once one of its connections has moved 16 MiB, later connections to that port take the direct route. Applications may see different source addresses on the two paths.
+A TCP connection reaches the container on one of two paths. Virtio sockets open a connection about three times faster. The direct route carries a large transfer more than ten times faster. Every published port starts on virtio sockets. Once a connection that moved 16 MiB has closed, later connections to that port take the direct route. Applications may see different source addresses on the two paths.
 
 For the direct route, the Mac looks up this VM's DHCP lease and opens a connection on the matching virtual bridge. Linux routes that connection to the published container through Docker's firewall. The route accepts traffic only from the Mac gateway and disappears when the port closes. If the lease or route is unavailable, Supalight uses virtio sockets.
 
@@ -224,7 +224,7 @@ Review isolation before you move a script to the Docker socket. A job or a `supa
 
 A repeated `supalight start` with different [settings](#settings) fails instead of reporting success. Stop the instance first to change them.
 
-Jobs held their files and logs in guest memory. On an instance started by an earlier build, read the logs you need from the jobs socket with that build before you run `supalight stop`. Images stay on the data disk. The first boot of this build removes the read-only views `supalight run` kept of them and leaves Docker's data as it was.
+Jobs held their files and logs in guest memory. On an instance started by an earlier build, read the logs you need from the jobs socket with that build before you run `supalight stop`. Images stay on the data disk. An instance that used `supalight run` keeps read-only views of those images, so `docker rmi` may not free their space. Delete its home directory to start clean.
 
 ## Settings
 

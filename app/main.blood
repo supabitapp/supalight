@@ -107,7 +107,7 @@ priv fn ready(mut s: State, fd: i32) needs { std.os.Libc, std.sys.Net, std.sys.C
 priv fn change(mut s: State, move ids: Vec<str>, method: str, prefix: str, suffix: str) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     s.problem = ""
     for id in ids {
-        if !call(mut s, .Change { id: id.clone() }, method, "$prefix$id$suffix") { s.problem = "Docker did not answer. Try again." }
+        if !call(mut s, .Change { id: id.clone(), act: "$method$suffix" }, method, "$prefix$id$suffix") { s.problem = "Docker did not answer. Try again." }
     }
 }
 
@@ -193,7 +193,7 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
                 let Target { kind, ids, made, .. } = move target
                 match kind {
                     .Container => {
-                        s.open = .None
+                        show(mut s, .None)
                         change(mut s, move ids, "DELETE", "/containers/", "?force=1")
                     }
                     .Image => change(mut s, move ids, "DELETE", "/images/", "")

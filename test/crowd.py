@@ -2,6 +2,7 @@ import resource
 import socket
 import sys
 import threading
+import time
 
 from network import docker
 
@@ -16,15 +17,17 @@ def main(image):
     container = docker("run", "-d", "--pull=never", "-p", "127.0.0.1::8080", image, "node", "-e", SERVER)
     try:
         port = int(docker("port", container, "8080").rsplit(":", 1)[1])
+        deadline = time.monotonic() + 30
         while "ready" not in docker("logs", container):
-            pass
-        gate = threading.Barrier(CLIENTS)
+            if time.monotonic() > deadline:
+                raise RuntimeError("the server did not start")
+        gate = threading.Barrier(CLIENTS, timeout=60)
         failures = []
 
         def client():
             held = []
-            gate.wait()
             try:
+                gate.wait()
                 for _ in range(HELD):
                     held.append(socket.create_connection(("127.0.0.1", port), timeout=20))
                 gate.wait()

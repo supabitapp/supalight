@@ -12,6 +12,7 @@ from cycles import NODE
 
 GIB = 1 << 30
 NETWORK = f"paths-{os.getpid()}"
+CREATED = []
 SERVER = """
 const http = require("node:http"), crypto = require("node:crypto")
 const block = crypto.randomBytes(64 << 20)
@@ -53,9 +54,10 @@ def serve(name, address, *flags):
         probe.bind((address, 0))
         port = probe.getsockname()[1]
     host = f"[{address}]" if ":" in address else address
-    docker("run", "-d", "--pull=never", "--name", f"{NETWORK}-{name}", *flags, "-p", f"{host}:{port}:9400", NODE, "node", "-e", SERVER)
+    container = docker("run", "-d", "--pull=never", *flags, "-p", f"{host}:{port}:9400", NODE, "node", "-e", SERVER)
+    CREATED.append(container)
     deadline = time.monotonic() + 30
-    while "ready" not in docker("logs", f"{NETWORK}-{name}"):
+    while "ready" not in docker("logs", container):
         if time.monotonic() > deadline:
             raise RuntimeError(f"{name} did not start")
         time.sleep(0.1)
@@ -144,7 +146,7 @@ def main():
                 print(f"{name} round {trial}: {rate:.0f} connections/s, median {median:.0f} us, p99 {slow:.0f} us, "
                       f"peers seen by the container {sources}", flush=True)
     finally:
-        subprocess.run(["docker", "rm", "-f", *(f"{NETWORK}-{name}" for name in names)], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", *CREATED], capture_output=True)
         docker("network", "rm", NETWORK)
 
 

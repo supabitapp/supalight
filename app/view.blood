@@ -217,7 +217,7 @@ priv fn links(l: Look, mut v: ui.View<Msg>, addresses: Vec<str>) {
     }
 }
 
-priv fn label(address: str) -> str { if address.starts_with("localhost") { address[9..address.len()].clone() } else { address.clone() } }
+priv fn label(address: str) -> str { if address.starts_with("localhost:") || address.starts_with("127.0.0.1:") { address[9..address.len()].clone() } else { address.clone() } }
 
 priv fn links_width(addresses: Vec<str>) -> f32 {
     let width: f32 = 0.0

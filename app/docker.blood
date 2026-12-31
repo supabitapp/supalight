@@ -77,7 +77,7 @@ pub fn Container.title(c: Container) -> str {
 pub fn Container.running(c: Container) -> bool { c.state == "running" || c.state == "restarting" || c.state == "paused" }
 
 pub fn Port.address(p: Port) -> str {
-    let local = p.ip == "" || p.ip == "0.0.0.0" || p.ip == "::" || p.ip == "127.0.0.1"
+    let local = p.ip == "" || p.ip == "0.0.0.0" || p.ip == "::"
     let host = if local { "localhost" } else if p.ip.contains(":") { "[${p.ip}]" } else { p.ip.clone() }
     "$host:${p.public}"
 }

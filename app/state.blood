@@ -25,7 +25,7 @@ pub enum Msg {
     Window { info: ui.WindowInfo }
 }
 
-@derive(Eq) pub enum Purpose { Containers, Images, Volumes, Logs { id: str }, Check { id: str, made: str }, Change { id: str } }
+@derive(Eq) pub enum Purpose { Containers, Images, Volumes, Logs { id: str }, Check { id: str, made: str }, Change { id: str, act: str } }
 
 pub fn Purpose.lists(p: Purpose) -> bool { p is .Containers | .Images | .Volumes }
 
@@ -87,7 +87,7 @@ pub fn State.asks(s: State, purpose: Purpose) -> bool {
 pub fn State.busy(s: State, wanted: str) -> bool {
     for c in s.calls {
         match c.purpose {
-            .Check { id, .. } | .Change { id } if id == wanted => return true
+            .Check { id, .. } | .Change { id, .. } if id == wanted => return true
             _ => {}
         }
     }

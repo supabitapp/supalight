@@ -49,7 +49,7 @@ priv fn bound(ip: str, public: u64) -> Port { Port { ip: ip.clone(), private: 80
 
 test "a port link keeps the address Docker bound" {
     let c = Container { id: "1", ports: .Some([
-        bound("0.0.0.0", 8080), bound("::", 8080), bound("192.168.1.5", 8080), bound("::1", 81), bound("", 0)
+        bound("0.0.0.0", 8080), bound("::", 8080), bound("192.168.1.5", 8080), bound("::1", 81), bound("127.0.0.1", 81), bound("", 0)
     ]) }
-    assert c.published() == ["[::1]:81", "192.168.1.5:8080", "localhost:8080"]
+    assert c.published() == ["127.0.0.1:81", "[::1]:81", "192.168.1.5:8080", "localhost:8080"]
 }
