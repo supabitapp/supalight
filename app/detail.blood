@@ -13,6 +13,9 @@ fn copy_pending(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs
 }
 
 fn State.reset_detail(mut s: State, move open: Option<str>, tab: Tab) {
+    s.project = .None
+    s.image = .None
+    s.browser = .None
     s.open = move open
     s.tab = tab
     s.listing.menu = .None
@@ -36,11 +39,12 @@ fn State.detail_request(s: State) -> Option<Purpose> {
 }
 
 fn refresh_detail(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if s.combined() { return refresh_project(mut s) }
     if s.detail_request() is .Some(purpose) { let _ = call(mut s, move purpose) }
 }
 
 fn cancel_detail(mut s: State) needs { std.os.Libc, std.sys.Net } {
-    hang_up(mut s, { c => c.purpose is .Logs { .. } | .Inspect { .. } | .Stats { .. } })
+    hang_up(mut s, { c => c.purpose is .ImageInfo { .. } | .ImageHistory { .. } | .ProjectLogs { .. } | .Logs { .. } | .Inspect { .. } | .Stats { .. } })
 }
 
 fn select_tab(mut s: State, tab: Tab) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
@@ -58,7 +62,10 @@ fn stopped_panel(s: State, l: Look, mut v: ui.View<Msg>, c: Container, reason: s
 }
 
 priv fn tab_button(s: State, l: Look, mut v: ui.View<Msg>, tab: Tab, label: str) {
-    let on = s.tab == tab
+    panel_button(l, mut v, label, s.tab == tab, .SelectTab { tab })
+}
+
+fn panel_button(l: Look, mut v: ui.View<Msg>, label: str, on: bool, move msg: Msg) {
     let st = v.style(ui.Style {
         font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
         radius: 6.0
@@ -68,7 +75,7 @@ priv fn tab_button(s: State, l: Look, mut v: ui.View<Msg>, tab: Tab, label: str)
         hover_bg: .Some(l.t.text.with_alpha(if on { 0.13 } else { 0.07 }))
         pressed_bg: .Some(l.t.text.with_alpha(0.17))
     })
-    v.button_styled(label, label, st, .SelectTab { tab })
+    v.button_styled(label, label, st, move msg)
     v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
 }
 
@@ -87,7 +94,7 @@ fn detail(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
     ui.kit.divider_h(mut v, "rule", l.theme)
     match s.tab {
         .Info => info_panel(s, l, mut v, c)
-        .Logs => logs(s, l, mut v, c)
+        .Logs => logs(s, l, mut v)
         .Terminal => terminal_panel(s, l, mut v, c)
         .Files => files_panel(s, l, mut v, c)
         .Stats => stats_panel(s, l, mut v, c)

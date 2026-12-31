@@ -45,16 +45,18 @@ priv fn image_items(i: Image) -> Vec<MenuItem> {
     let name = i.name()
     let items: Vec<MenuItem> = []
     if name != short(i.id) { items.push(MenuItem { label: "Copy Name", msg: .Some(.Copy { text: name.clone() }) }) }
+    items.push(MenuItem { label: "Run…", msg: .Some(.Image { id: i.id.clone(), page: .Run }) })
+    items.push(MenuItem { label: "Show History", msg: .Some(.Image { id: i.id.clone(), page: .History }) })
     items.push(MenuItem { label: "Copy ID", msg: .Some(.Copy { text: i.id.clone() }) })
     items.push(MenuItem { label: "Delete…", msg: .Some(.Ask { target: .Image { id: i.id.clone(), name: move name } }), rule: true, danger: true })
     items
 }
 
 priv fn volume_items(volume: Volume) -> Vec<MenuItem> {
-    [
-        MenuItem { label: "Copy Name", msg: .Some(.Copy { text: volume.name.clone() }) }
-        MenuItem { label: "Delete…", msg: .Some(.Ask { target: .Volume { name: volume.name.clone(), made: volume.created.clone() } }), rule: true, danger: true }
-    ]
+    let items = [MenuItem { label: "Copy Name", msg: .Some(.Copy { text: volume.name.clone() }) }]
+    if VOLUME_BROWSER_AVAILABLE { items.push(MenuItem { label: "Browse Files", msg: .Some(.BrowseVolume { name: volume.name.clone(), made: volume.created.clone() }) }) }
+    items.push(MenuItem { label: "Delete…", msg: .Some(.Ask { target: .Volume { name: volume.name.clone(), made: volume.created.clone() } }), rule: true, danger: true })
+    items
 }
 
 fn State.list_menu_items(s: State) -> Vec<MenuItem> {

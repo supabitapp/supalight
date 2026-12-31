@@ -66,7 +66,10 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         confirm(s, l, mut v)
     }
     if s.open.is_some() && s.asking.is_none() && s.tab != .Terminal && s.tab != .Files && s.tab != .Logs { v.key(ui.KeyIn.Escape, ui.Mods {}, .Back) }
-    if s.open.is_some() && s.asking.is_none() && s.tab == .Logs { log_keys(s, mut v) }
+    if s.asking.is_none() && s.listing.menu.is_none() {
+        if s.combined() || (s.open.is_some() && s.tab == .Logs) { log_keys(s, mut v) }
+        else if s.project.is_some() || s.image.is_some() { v.key(ui.KeyIn.Escape, ui.Mods {}, .Back) }
+    }
     v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, .Show { section: .Containers })
     v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, .Show { section: .Images })
     v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { cmd: true }, .Show { section: .Volumes })
@@ -78,6 +81,9 @@ fn sidebar(s: State, l: Look, mut v: ui.View<Msg>) {
         nav(s, l, mut v, .Containers, "Containers", "shippingbox")
         nav(s, l, mut v, .Images, "Images", "square.stack.3d.up")
         nav(s, l, mut v, .Volumes, "Volumes", "externaldrive")
+        nav(s, l, mut v, .Networks, "Networks", "network")
+        nav(s, l, mut v, .Storage, "Disk usage", "chart.pie")
+        if SETTINGS_AVAILABLE { nav(s, l, mut v, .Settings, "Settings", "gearshape") }
         v.spacer("push", .Fill, .Fill)
         engine(s, l, mut v)
     }
@@ -117,17 +123,24 @@ fn engine(s: State, l: Look, mut v: ui.View<Msg>) {
 
 fn content(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.problem != "" { banner(l, mut v, s.problem) }
+    if s.section == .Settings { return settings_view(s, l, mut v) }
     match s.engine {
         .Failed { reason } => empty(l, mut v, "The engine is not running", reason, "Start engine")
         .Stopped => empty(l, mut v, "The engine is stopped", "Containers, images and volumes stay on this Mac.", "Start engine")
         .Stopping => empty(l, mut v, "Stopping the engine…", "", "")
         _ if !s.loaded => empty(l, mut v, "Starting the engine…", "", "")
         _ => {
+            if s.browser.is_some() { return volume_browser(s, l, mut v) }
+            if s.image is .Some(i) { return image_panel(s, l, mut v, i) }
+            if s.project is .Some(p) { return project_view(s, l, mut v, p) }
             if s.opened() is .Some(c) { return detail(s, l, mut v, c) }
             match s.section {
                 .Containers => container_list(s, l, mut v)
                 .Images => image_list(s, l, mut v)
                 .Volumes => volume_list(s, l, mut v)
+                .Networks => networks_view(s, l, mut v)
+                .Storage => storage_view(s, l, mut v)
+                .Settings => settings_view(s, l, mut v)
             }
         }
     }
@@ -173,6 +186,8 @@ fn confirm(s: State, l: Look, mut v: ui.View<Msg>) {
         .Containers { .. } => "Data outside volumes is lost."
         .Image { .. } => "You can pull or build it again."
         .Volume { .. } => "Everything stored in it is lost."
+        .Network { .. } => "Docker refuses to delete a network with connected containers."
+        .Prune { cache } => if cache { "Unused build cache will be removed. Future builds may take longer." } else { "Only untagged images unused by containers will be removed. Volumes stay intact." }
     }
     ui.kit.dialog(mut v, "confirm", true, "Delete $what?", l.theme, .Dismiss) { mut v =>
         words(mut v, "warning", warning, 13.0, ui.FACE_REGULAR, l.t.muted, .Fill)

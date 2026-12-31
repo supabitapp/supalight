@@ -48,7 +48,7 @@ priv fn LogState.aim(mut v: LogState) {
     if v.target() is .Some(line) { v.reveal = .Some(LogReveal { line }) }
 }
 
-priv fn log_stamp_length(line: str) -> u64 {
+fn log_stamp_length(line: str) -> u64 {
     let shape = "0000-00-00T00:00:00"
     if line.len() <= shape.len() { return 0 }
     for i in 0..shape.len() {
@@ -200,8 +200,11 @@ fn receive_logs(mut s: State, _id: str, reply: Reply) {
         s.log_view.feed = .Refused { reason: problem(reply) }
         return
     }
+    accept_logs(mut s, readable_logs(reply.body, reply.framed))
+}
+
+fn accept_logs(mut s: State, move lines: Vec<str>) {
     s.log_view.feed = .Ready
-    let lines = readable_logs(reply.body, reply.framed)
     if !s.log_view.paused { return show_logs(mut s, move lines) }
     s.log_view.held = if lines == s.logs { .None } else { .Some(move lines) }
 }
@@ -409,7 +412,7 @@ priv fn log_area(s: State, l: Look, mut v: ui.View<Msg>) {
     }
 }
 
-fn logs(s: State, l: Look, mut v: ui.View<Msg>, _c: Container) {
+fn logs(s: State, l: Look, mut v: ui.View<Msg>) {
     log_tools(s, l, mut v)
     ui.kit.divider_h(mut v, "log-rule", l.theme)
     if s.logs.is_empty() {
@@ -461,7 +464,7 @@ priv fn place_logs(mut scene: ui.Scene<Msg>, mut s: State, now: u64) -> bool {
 }
 
 fn follow(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
-    if s.open.is_none() || s.tab != .Logs {
+    if !s.combined() && (s.open.is_none() || s.tab != .Logs) {
         s.logs_end = 0.0
         return
     }

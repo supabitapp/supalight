@@ -1,0 +1,10 @@
+namespace supalight.app
+pub struct VolumeBrowser { name: str, made: str }
+@derive(Copy) pub struct VolumeJobs {}
+@derive(Copy) pub enum VolumeMsg { Reload }
+fn update_volume(mut _s: State, move _action: VolumeMsg) {}
+fn volume_browser(_s: State, _l: Look, mut _v: ui.View<Msg>) {}
+fn drive_volume(mut _s: State, mut _jobs: VolumeJobs) -> bool { false }
+fn watch_volume(_s: State, _jobs: VolumeJobs, mut _shell: ui.app.Shell<ui.app.Main, Msg>) {}
+fn close_volume(move _jobs: VolumeJobs) {}
+const VOLUME_BROWSER_AVAILABLE: bool = false

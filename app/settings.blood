@@ -1,0 +1,7 @@
+namespace supalight.app
+@derive(Copy) pub struct Preferences {}
+@derive(Copy) pub enum SettingsMsg { Save }
+fn update_settings(mut _s: State, move _a: SettingsMsg) {}
+fn settings_view(_s: State, _l: Look, mut _v: ui.View<Msg>) {}
+fn drive_settings(mut _s: State) -> bool { false }
+const SETTINGS_AVAILABLE: bool = false

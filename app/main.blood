@@ -57,6 +57,7 @@ fn refresh(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
         }
         .Images => { let _ = call(mut s, .Images) }
         .Volumes => { let _ = call(mut s, .Volumes) }
+        .Networks | .Storage | .Settings => {}
     }
 }
 
@@ -82,7 +83,19 @@ priv fn ready(mut s: State, fd: i32) needs { std.os.Libc, std.sys.Net, std.sys.C
     let Call { fd: raw, purpose, reply } = s.calls.remove(at) ?? { return }
     std.sys.Net.close_quiet(std.os.from_raw(raw))
     let done = s.receive(purpose, reply)
+    if done && purpose is .CreateContainer { .. } {
+        if parse(reply) is .Some(response) && (try std.json.decode_bytes<CreatedContainer>(response.body)) is .Ok(created) && created.id != "" {
+            change(mut s, created.id, "POST", "/containers/${created.id}/start")
+            if s.image.is_some() {
+                s.section = .Containers
+                s.listing.search = .None
+                show(mut s, .None, .Logs)
+            }
+        } else { s.problem = "Docker did not return a container ID." }
+    }
     match purpose {
+        .AddNetwork { .. } | .Change { .. } if s.section == .Networks => { let _ = call(mut s, .Networks) }
+        .Prune { .. } if done => { let _ = call(mut s, .Disk) }
         .Check { name, .. } if done => change(mut s, name, "DELETE", "/volumes/$name")
         .Check { .. } | .Change { .. } => renew(mut s)
         _ => {}
@@ -158,6 +171,61 @@ fn begin(mut s: State, mut child: Option<std.sys.IoChild>) needs { std.os.Libc, 
 
 pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
     match move msg {
+        .SettingsAction { action } => update_settings(mut s, move action)
+        .BrowseVolume { name, made } => {
+            cancel_detail(mut s)
+            s.reset_detail(.None, .Logs)
+            s.browser = .Some(VolumeBrowser { name: move name, made: move made })
+        }
+        .VolumeAction { action } => update_volume(mut s, move action)
+        .Image { id, page } => {
+            let .Some(at) = std.slice.find_index(s.images, { i => i.id == id }) else { return }
+            let panel = ImagePanel { id: id.clone(), title: s.images[at].name(), size: s.images[at].size, page }
+            cancel_detail(mut s)
+            s.reset_detail(.None, .Logs)
+            s.image = .Some(move panel)
+            order(mut s, .ImageInfo { id: id.clone() })
+            order(mut s, .ImageHistory { id: move id })
+        }
+        .ImagePage { page } => if std.mem.replace(mut s.image, .None) is .Some(i) { s.image = .Some(ImagePanel { page, ..i }) }
+        .Input { field: .Network, text } => s.network_name = move text
+        .ReloadResources => reload_resources(mut s)
+        .AddNetwork => {
+            if valid_name(s.network_name) {
+                let name = s.network_name.clone()
+                order(mut s, .AddNetwork { name: move name })
+            }
+        }
+        .InspectNetwork { id } => {
+            s.network_id = if s.network_id == id { "" } else { id.clone() }
+            s.members.clear()
+            if s.network_id != "" { order(mut s, .NetworkInfo { id: move id }) }
+        }
+        .Input { field, text } => {
+            if std.mem.replace(mut s.image, .None) is .Some(panel) {
+                let i = panel
+                match field {
+                    .Name => i.name = move text
+                    .Host => i.host = move text
+                    .Guest => i.guest = move text
+                    .Network => {}
+                }
+                s.image = .Some(move i)
+            }
+        }
+        .RunImage => {
+            if s.image is .Some(i) && !s.creating() && i.issue() == "" {
+                let purpose = i.create()
+                s.problem = ""
+                order(mut s, move purpose)
+            }
+        }
+        .Project { name, logs } => {
+            cancel_detail(mut s)
+            s.reset_detail(.None, .Logs)
+            s.project = .Some(Project { name: move name, logs })
+            refresh_project(mut s)
+        }
         .SelectTab { tab } => select_tab(mut s, tab)
         .OpenTab { id, tab } => show(mut s, .Some(move id), tab)
         .Copy { text } => s.clipboard = .Some(move text)
@@ -168,7 +236,9 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
         .FileAction { action } => update_files(mut s, move action)
         .Show { section } => {
             s.section = section
+            s.asking = .None
             show(mut s, .None, .Logs)
+            reload_resources(mut s)
         }
         .Open { id } => show(mut s, .Some(move id), .Logs)
         .Back => show(mut s, .None, .Logs)
@@ -184,6 +254,11 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
                 .Some(.Containers { ids, .. }) => {
                     show(mut s, .None, .Logs)
                     for id in ids { change(mut s, id, "DELETE", "/containers/$id?force=1") }
+                }
+                .Some(.Network { id, .. }) => change(mut s, id, "DELETE", "/networks/$id")
+                .Some(.Prune { cache }) => {
+                    s.cleanup = ""
+                    order(mut s, .Prune { cache })
                 }
                 .Some(.Image { id, .. }) => change(mut s, id, "DELETE", "/images/$id")
                 .Some(.Volume { name, made }) => order(mut s, .Check { name, made })
@@ -256,6 +331,8 @@ pub fn main() -> u8 fails { std.NotFound } {
         defer close_terminals(move terminals)
         let runner = ui.app.Runner.open<ui.app.Main, Msg>()
         defer runner.close()
+        let volumes = VolumeJobs {}
+        defer close_volume(move volumes)
         let jobs = FileJobs {}
         defer close_files(move jobs)
         while runner.next(
@@ -263,11 +340,14 @@ pub fn main() -> u8 fails { std.NotFound } {
             { s, mut shell =>
                 declare(s, mut shell)
                 watch_terminals(terminals, mut shell)
+                watch_volume(s, volumes, mut shell)
             },
             { _, s, mut v => draw(s, mut v) },
             { mut s, move msg, mut cmds => dispatch(mut s, move msg, mut child, mut cmds) },
         ) {
             if drive_files(mut state, mut jobs) { runner.invalidate(ui.app.MAIN) }
+            if drive_settings(mut state) { runner.invalidate(ui.app.MAIN) }
+            if drive_volume(mut state, mut volumes) { runner.invalidate(ui.app.MAIN) }
             copy_pending(mut runner, mut state)
             follow(mut runner, mut state)
             drive_terminals(mut runner, mut state, mut terminals)

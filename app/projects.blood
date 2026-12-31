@@ -1,0 +1,64 @@
+namespace supalight.app
+
+pub struct ProjectFeed { id: str, lines: Vec<str> }
+pub struct Project { name: str, logs: bool = false, feeds: Vec<ProjectFeed> = [] }
+
+fn State.combined(s: State) -> bool { s.project is .Some(p) && p.logs }
+
+fn refresh_project(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let .Some(p) = s.project else { return }
+    if !p.logs { return }
+    let ids = [c.id.clone() for c in s.containers if c.project() == p.name]
+    let name = p.name.clone()
+    for id in ids { let _ = call(mut s, .ProjectLogs { project: name.clone(), id: id.clone() }) }
+}
+
+fn receive_project(mut s: State, project: str, id: str, reply: Reply) {
+    let .Some(p) = s.project else { return }
+    if !p.logs || p.name != project { return }
+    let .Some(at) = std.slice.find_index(s.containers, { c => c.id == id && c.project() == project }) else { return }
+    let name = s.containers[at].name()
+    let lines: Vec<str> = []
+    if reply.status >= 400 {
+        lines.push("[$name] ${problem(reply)}")
+    } else {
+        for line in readable_logs(reply.body, reply.framed) {
+            let at = log_stamp_length(line)
+            let prefix = if at == 0 { "" } else { "${line[0..at]} " }
+            lines.push("${prefix}[$name] ${log_message(line)}")
+        }
+    }
+    let .Some(active) = std.mem.replace(mut s.project, .None) else { return }
+    active.feeds.retain({ f => f.id != id && std.slice.any(s.containers, { c => c.id == f.id && c.project() == project }) })
+    active.feeds.push(ProjectFeed { id: id.clone(), lines: move lines })
+    let merged: Vec<str> = []
+    for feed in active.feeds { for line in feed.lines { merged.push(line.clone()) } }
+    s.project = .Some(move active)
+    merged.sort()
+    let first = if merged.len() > 1000 { merged.len() - 1000 } else { 0u64 }
+    accept_logs(mut s, merged[first..merged.len()].to_vec())
+}
+
+fn project_view(s: State, l: Look, mut v: ui.View<Msg>, p: Project) {
+    let members = [c.id.clone() for c in s.containers if c.project() == p.name]
+    let running = [c.id.clone() for c in s.containers if c.project() == p.name && c.running()]
+    let stopped = [id.clone() for id in members if !running.contains(id)]
+    v.row("project-top", ui.Box { h: .Fixed { pt: 56.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        icon_button(l, mut v, "back", "Back to containers", "chevron.left", .Back)
+        let name = clipped(mut v, p.name, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), v.width() - SIDEBAR - 240.0)
+        words(mut v, "project", name, 15.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
+        words(mut v, "summary", "${running.len()} of ${members.len()} running", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
+        if !stopped.is_empty() { switch(s, l, mut v, false, stopped.clone(), p.name) }
+        if !running.is_empty() { switch(s, l, mut v, true, running.clone(), p.name) }
+    }
+    v.row("project-tabs", ui.Box { pad: ui.Insets { left: 16.0, bottom: 8.0 }, gap: 4.0 }) { mut v =>
+        panel_button(l, mut v, "Services", !p.logs, .Project { name: p.name.clone(), logs: false })
+        panel_button(l, mut v, "Combined logs", p.logs, .Project { name: p.name.clone(), logs: true })
+    }
+    ui.kit.divider_h(mut v, "rule", l.theme)
+    if members.is_empty() { return empty(l, mut v, "No containers in this project", "Start the project to see its services.", "") }
+    if p.logs { return logs(s, l, mut v) }
+    v.scroll("services", ui.Box { pad: ui.Insets.all(8.0), ..ui.Box.fill() }) { mut v =>
+        for c in s.containers { if c.project() == p.name { container_row(s, l, mut v, c) } }
+    }
+}
