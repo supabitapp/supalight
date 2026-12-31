@@ -1,0 +1,14 @@
+namespace supalight.app
+
+const STATS_AVAILABLE: bool = false
+
+@derive(Copy) pub struct StatsState {}
+@derive(Copy) pub enum StatsMsg { Clear }
+
+fn update_stats(mut s: State, move _action: StatsMsg) { s.stats = StatsState {} }
+
+fn stats_panel(_s: State, _l: Look, mut _v: ui.View<Msg>, _c: Container) {}
+
+fn stats_request(id: str) -> str { request("GET", "/containers/$id/stats?stream=false&one-shot=true") }
+
+fn receive_stats(mut _s: State, _id: str, _reply: Reply) {}

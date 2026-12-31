@@ -1,0 +1,14 @@
+namespace supalight.app
+
+const INFO_AVAILABLE: bool = false
+
+@derive(Copy) pub struct InfoState {}
+@derive(Copy) pub enum InfoMsg { Clear }
+
+fn update_info(mut s: State, move _action: InfoMsg) { s.info = InfoState {} }
+
+fn info_panel(_s: State, _l: Look, mut _v: ui.View<Msg>, _c: Container) {}
+
+fn info_request(id: str) -> str { request("GET", "/containers/$id/json") }
+
+fn receive_info(mut _s: State, _id: str, _reply: Reply) {}

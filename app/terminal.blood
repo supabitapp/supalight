@@ -1,0 +1,10 @@
+namespace supalight.app
+
+const TERMINAL_AVAILABLE: bool = false
+
+@derive(Copy) pub struct TerminalState {}
+@derive(Copy) pub enum TerminalMsg { Clear }
+
+fn update_terminal(mut s: State, move _action: TerminalMsg) { s.terminal = TerminalState {} }
+
+fn terminal_panel(_s: State, _l: Look, mut _v: ui.View<Msg>, _c: Container) {}

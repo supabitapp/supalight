@@ -1,15 +1,15 @@
 namespace supalight.app
 
-priv const PAD: f32 = 20.0
-priv const SIDEBAR: f32 = 188.0
-priv const SIDEBAR_TOP: f32 = 40.0
-priv const ACTION: f32 = 28.0
-priv const ROW_PAD: ui.Insets = ui.Insets { left: 12.0, right: 8.0 }
-priv const NAME: f32 = 120.0
+const PAD: f32 = 20.0
+const SIDEBAR: f32 = 188.0
+const SIDEBAR_TOP: f32 = 40.0
+const ACTION: f32 = 28.0
+const ROW_PAD: ui.Insets = ui.Insets { left: 12.0, right: 8.0 }
+const NAME: f32 = 120.0
 
-priv struct Look { t: ui.Theme, theme: ui.tokens.Theme, ok: ui.Color, off: ui.Color, danger: ui.Color }
+struct Look { t: ui.Theme, theme: ui.tokens.Theme, ok: ui.Color, off: ui.Color, danger: ui.Color }
 
-priv fn look(s: State) -> Look {
+fn look(s: State) -> Look {
     let theme = s.theme()
     Look {
         t: if s.dark { ui.Theme.dark() } else { ui.Theme.light() }
@@ -20,12 +20,12 @@ priv fn look(s: State) -> Look {
     }
 }
 
-priv fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color, w: ui.Sizing) {
+fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color, w: ui.Sizing) {
     let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
     v.text_box(key, text, w, .Hug, st)
 }
 
-priv fn clipped(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+fn clipped(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
     if v.measure_text(text, font) <= room { return text.clone() }
     let low: u64 = 0
     let high = text.len()
@@ -37,7 +37,7 @@ priv fn clipped(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str
     "${text[0..low]}…"
 }
 
-priv fn icon_button(l: Look, mut v: ui.View<Msg>, key: str, label: str, symbol: str, move msg: Msg) {
+fn icon_button(l: Look, mut v: ui.View<Msg>, key: str, label: str, symbol: str, move msg: Msg) {
     let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.t.text.with_alpha(0.08)), pressed_bg: .Some(l.t.text.with_alpha(0.14)) })
     v.row(key, ui.Box { style: st, align: .Center, justify: .Center, ..ui.Box.fixed(ACTION, ACTION) }) { mut v =>
         v.on_click(move msg)
@@ -47,7 +47,7 @@ priv fn icon_button(l: Look, mut v: ui.View<Msg>, key: str, label: str, symbol: 
     }
 }
 
-priv fn dot(mut v: ui.View<Msg>, color: ui.Color) {
+fn dot(mut v: ui.View<Msg>, color: ui.Color) {
     let st = v.style(ui.Style { corners: .Circle, bg: .Some(color) })
     v.rect("dot", ui.Box { style: st, ..ui.Box.fixed(8.0, 8.0) })
 }
@@ -61,15 +61,17 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             ui.kit.divider_v(mut v, "edge", l.theme)
             v.col("content", ui.Box.fill()) { mut v => content(s, l, mut v) }
         }
+        list_overlay(s, l, mut v)
         confirm(s, l, mut v)
     }
-    if s.open.is_some() && s.asking.is_none() { v.key(ui.KeyIn.Escape, ui.Mods {}, .Back) }
+    if s.open.is_some() && s.asking.is_none() && s.tab != .Terminal && s.tab != .Files && s.tab != .Logs { v.key(ui.KeyIn.Escape, ui.Mods {}, .Back) }
+    if s.open.is_some() && s.asking.is_none() && s.tab == .Logs { log_keys(s, mut v) }
     v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, .Show { section: .Containers })
     v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, .Show { section: .Images })
     v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { cmd: true }, .Show { section: .Volumes })
 }
 
-priv fn sidebar(s: State, l: Look, mut v: ui.View<Msg>) {
+fn sidebar(s: State, l: Look, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(l.t.surface), pad: ui.Insets { top: SIDEBAR_TOP, ..ui.Insets.xy(10.0, 12.0) } })
     v.col("sidebar", ui.Box { style: st, w: .Fixed { pt: SIDEBAR }, h: .Fill, gap: 2.0 }) { mut v =>
         nav(s, l, mut v, .Containers, "Containers", "shippingbox")
@@ -80,7 +82,7 @@ priv fn sidebar(s: State, l: Look, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn nav(s: State, l: Look, mut v: ui.View<Msg>, section: Section, label: str, symbol: str) {
+fn nav(s: State, l: Look, mut v: ui.View<Msg>, section: Section, label: str, symbol: str) {
     let on = s.section == section
     let ink = if on { l.t.text } else { l.t.muted }
     let st = v.style(ui.Style {
@@ -97,7 +99,7 @@ priv fn nav(s: State, l: Look, mut v: ui.View<Msg>, section: Section, label: str
     }
 }
 
-priv fn engine(s: State, l: Look, mut v: ui.View<Msg>) {
+fn engine(s: State, l: Look, mut v: ui.View<Msg>) {
     let (label, color) = match s.engine {
         .Running => ("Running", l.ok)
         .Starting => ("Starting…", l.t.subtle)
@@ -112,7 +114,7 @@ priv fn engine(s: State, l: Look, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn content(s: State, l: Look, mut v: ui.View<Msg>) {
+fn content(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.problem != "" { banner(l, mut v, s.problem) }
     match s.engine {
         .Failed { reason } => empty(l, mut v, "The engine is not running", reason, "Start engine")
@@ -120,7 +122,7 @@ priv fn content(s: State, l: Look, mut v: ui.View<Msg>) {
         .Stopping => empty(l, mut v, "Stopping the engine…", "", "")
         _ if !s.loaded => empty(l, mut v, "Starting the engine…", "", "")
         _ => {
-            if s.opened() is .Some(c) { return logs(s, l, mut v, c) }
+            if s.opened() is .Some(c) { return detail(s, l, mut v, c) }
             match s.section {
                 .Containers => container_list(s, l, mut v)
                 .Images => image_list(s, l, mut v)
@@ -130,7 +132,7 @@ priv fn content(s: State, l: Look, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn banner(l: Look, mut v: ui.View<Msg>, text: str) {
+fn banner(l: Look, mut v: ui.View<Msg>, text: str) {
     let st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.t.bg, l.danger, 0.14)), pad: ui.Insets { left: PAD, top: 6.0, right: 12.0, bottom: 6.0 } })
     v.row("banner", ui.Box { style: st, gap: 12.0, align: .Center }) { mut v =>
         words(mut v, "text", text, 12.0, ui.FACE_REGULAR, l.t.text, .Fill)
@@ -139,7 +141,7 @@ priv fn banner(l: Look, mut v: ui.View<Msg>, text: str) {
     }
 }
 
-priv fn empty(l: Look, mut v: ui.View<Msg>, title: str, detail: str, action: str) {
+fn empty(l: Look, mut v: ui.View<Msg>, title: str, detail: str, action: str) {
     v.col("empty", ui.Box { justify: .Center, align: .Center, gap: 6.0, pad: ui.Insets.all(32.0), ..ui.Box.fill() }) { mut v =>
         let title_st = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), color: .Some(l.t.text) })
         v.text_box("title", title, .Fill, .Hug, title_st)
@@ -163,161 +165,7 @@ priv fn empty(l: Look, mut v: ui.View<Msg>, title: str, detail: str, action: str
     }
 }
 
-priv fn list(l: Look, mut v: ui.View<Msg>, title: str, note: str, rows: (mut ui.View<Msg>) -> ()) {
-    v.row("heading", ui.Box { h: .Fixed { pt: 52.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
-        words(mut v, "title", title, 16.0, ui.FACE_SEMIBOLD, l.t.text, .Hug)
-        v.describe_heading()
-        words(mut v, "note", note, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-    }
-    v.scroll("list", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 }, ..ui.Box.fill() }, rows)
-}
-
-priv fn name_and_note(l: Look, mut v: ui.View<Msg>, name: str, note: str, room: f32) {
-    let shown = clipped(mut v, name, ui.Font.sized(13.0, ui.FACE_MEDIUM), room)
-    let detail = clipped(mut v, note, ui.Font.sized(12.0, ui.FACE_REGULAR), room)
-    v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-        words(mut v, "title", shown, 13.0, ui.FACE_MEDIUM, l.t.text, .Fill)
-        if shown != name { v.describe_label(name) }
-        if note != "" { words(mut v, "note", detail, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill) }
-    }
-}
-
-priv fn trash(l: Look, mut v: ui.View<Msg>, move target: Target) {
-    icon_button(l, mut v, "delete", "Delete ${target.name()}", "trash", .Ask { target: move target })
-}
-
-priv fn switch(s: State, l: Look, mut v: ui.View<Msg>, on: bool, move ids: Vec<str>, name: str) {
-    if std.slice.any(ids, { id => s.busy(id) }) {
-        v.spacer("switch", .Fixed { pt: ACTION }, .Fixed { pt: ACTION })
-    } else if on {
-        icon_button(l, mut v, "switch", "Stop $name", "stop.fill", .Do { act: .Stop, ids: move ids })
-    } else {
-        icon_button(l, mut v, "switch", "Start $name", "play.fill", .Do { act: .Start, ids: move ids })
-    }
-}
-
-priv fn port(address: str) -> str { if address.starts_with("localhost:") || address.starts_with("127.0.0.1:") { address[9..address.len()].clone() } else { address.clone() } }
-
-priv fn links(l: Look, mut v: ui.View<Msg>, addresses: Vec<str>) {
-    let st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        radius: 5.0
-        pad: ui.Insets.xy(6.0, 3.0)
-        color: .Some(ui.Color.from_rgb(l.theme.ink(.Link).rgb, 1.0))
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(ui.Color.over_srgb(l.t.bg, l.t.text, 0.08))
-    })
-    for address in addresses {
-        v.button_styled(address, port(address), st, .Visit { address: address.clone() })
-        v.describe_label("Open $address")
-    }
-}
-
-priv fn container(s: State, l: Look, mut v: ui.View<Msg>, c: Container, alone: bool) {
-    let title = c.title()
-    let room = v.width() - SIDEBAR - if alone { 210.0 } else { 150.0 }
-    let ports: Vec<str> = []
-    for address in c.published() {
-        let width = v.measure_text(port(address), ui.Font.sized(12.0, ui.FACE_REGULAR)) + 16.0
-        if room - width < NAME { break }
-        room -= width
-        ports.push(address.clone())
-    }
-    dot(mut v, if c.running() { l.ok } else { l.off })
-    name_and_note(l, mut v, title, "${c.status}  ·  ${c.image}", room)
-    v.row("actions", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-        links(l, mut v, ports)
-        if alone && c.running() { icon_button(l, mut v, "restart", "Restart $title", "arrow.clockwise", .Do { act: .Restart, ids: [c.id.clone()] }) }
-        switch(s, l, mut v, c.running(), [c.id.clone()], title)
-        trash(l, mut v, .Containers { ids: [c.id.clone()], name: title.clone() })
-    }
-}
-
-priv fn container_list(s: State, l: Look, mut v: ui.View<Msg>) {
-    if s.containers.is_empty() { return empty(l, mut v, "No containers yet", "Containers you run with Docker appear here.", "") }
-    list(l, mut v, "Containers", "${s.running()} running") { mut v =>
-        let st = v.style(ui.Style { radius: 8.0, pad: ROW_PAD, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.over_srgb(l.t.bg, l.t.text, 0.05)) })
-        let project = ""
-        for c in s.containers {
-            let own = c.project()
-            if own != project {
-                if project != "" { v.spacer("after-$project", .Fill, .Fixed { pt: 12.0 }) }
-                if own != "" { project_row(s, l, mut v, own) }
-                project = own
-            }
-            v.row(c.id, ui.Box { style: st, h: .Fixed { pt: 50.0 }, gap: 12.0, align: .Center }) { mut v =>
-                v.on_click(.Open { id: c.id.clone() })
-                v.describe_click_label("Open ${c.title()}")
-                container(s, l, mut v, c, false)
-            }
-        }
-    }
-}
-
-priv fn project_row(s: State, l: Look, mut v: ui.View<Msg>, project: str) {
-    let ids: Vec<str> = []
-    let on = false
-    for c in s.containers {
-        if c.project() == project {
-            ids.push(c.id.clone())
-            if c.running() { on = true }
-        }
-    }
-    let room = v.width() - SIDEBAR - 150.0
-    let name = clipped(mut v, project, ui.Font.sized(12.0, ui.FACE_MEDIUM), room)
-    v.row("group-$project", ui.Box { h: .Fixed { pt: 36.0 }, gap: 4.0, align: .Center, pad: ROW_PAD }) { mut v =>
-        words(mut v, "name", name, 12.0, ui.FACE_MEDIUM, l.t.muted, .Fill)
-        switch(s, l, mut v, on, ids.clone(), project)
-        trash(l, mut v, .Containers { ids: ids.clone(), name: project.clone() })
-    }
-}
-
-priv fn stored(l: Look, mut v: ui.View<Msg>, key: str, name: str, note: str, used: bool, move target: Target) {
-    let room = v.width() - SIDEBAR - 150.0
-    v.row(key, ui.Box { h: .Fixed { pt: if note == "" { 42.0 } else { 50.0 } }, gap: 12.0, align: .Center, pad: ROW_PAD }) { mut v =>
-        name_and_note(l, mut v, name, note, room)
-        if used { words(mut v, "use", "In use", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
-        trash(l, mut v, move target)
-    }
-}
-
-priv fn image_list(s: State, l: Look, mut v: ui.View<Msg>) {
-    if s.images.is_empty() { return empty(l, mut v, "No images yet", "Images you pull or build with Docker appear here.", "") }
-    let total: i64 = 0
-    for i in s.images { total += i.size }
-    list(l, mut v, "Images", bytes(total)) { mut v =>
-        for i in s.images {
-            let name = i.name()
-            stored(l, mut v, i.id, name, "${bytes(i.size)}  ·  ${age(i.created, s.now)}", s.uses_image(i.id), .Image { id: i.id.clone(), name: name.clone() })
-        }
-    }
-}
-
-priv fn volume_list(s: State, l: Look, mut v: ui.View<Msg>) {
-    if s.volumes.is_empty() { return empty(l, mut v, "No volumes yet", "Volumes keep a container’s data after you delete it.", "") }
-    list(l, mut v, "Volumes", "${s.volumes.len()}") { mut v =>
-        for volume in s.volumes {
-            stored(l, mut v, volume.name, volume.name, "", s.uses_volume(volume.name), .Volume { name: volume.name.clone(), made: volume.created.clone() })
-        }
-    }
-}
-
-priv fn logs(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
-    v.row("top", ui.Box { h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
-        icon_button(l, mut v, "back", "Back to containers", "chevron.left", .Back)
-        container(s, l, mut v, c, true)
-    }
-    ui.kit.divider_h(mut v, "rule", l.theme)
-    if s.logs.is_empty() { return empty(l, mut v, "No logs yet", "Output from the container appears here.", "") }
-    v.scroll("logs", ui.Box { pad: ui.Insets.xy(16.0, 12.0), ..ui.Box.fill() }) { mut v =>
-        v.col_rev("lines", s.logs_rev * 2 + if s.dark { 1 } else { 0 }, ui.Box {}) { mut v =>
-            let mono = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(l.t.text) })
-            for i in 0..s.logs.len() { v.item_styled(i, s.logs[i], mono) }
-        }
-    }
-}
-
-priv fn confirm(s: State, l: Look, mut v: ui.View<Msg>) {
+fn confirm(s: State, l: Look, mut v: ui.View<Msg>) {
     let .Some(target) = s.asking else { return }
     let what = match target { .Containers { ids, name } if ids.len() > 1 => "${ids.len()} containers in $name", _ => target.name() }
     let warning = match target {

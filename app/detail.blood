@@ -1,0 +1,75 @@
+namespace supalight.app
+
+fn copy_pending(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
+    let .Some(text) = std.mem.replace(mut s.clipboard, .None) else { return }
+    let .Some(slot) = runner.find_slot(ui.app.MAIN) else { return }
+    let .Some(window) = runner.take_slot(slot) else { return }
+    let copied = window.sh.clipboard_write(text)
+    runner.restore_slot(slot, move window)
+    if !copied {
+        s.problem = "Could not copy to the clipboard."
+        runner.invalidate(ui.app.MAIN)
+    }
+}
+
+fn refresh_detail(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    let .Some(open) = s.open else { return }
+    let id = open.clone()
+    match s.tab {
+        .Info => { let _ = call(mut s, .Inspect { id }) }
+        .Logs => { let _ = call(mut s, .Logs { id }) }
+        .Stats => {
+            if s.opened() is .Some(c) && c.running() { let _ = call(mut s, .Stats { id }) }
+        }
+        _ => {}
+    }
+}
+
+fn cancel_detail(mut s: State) needs { std.os.Libc, std.sys.Net } {
+    hang_up(mut s, { c => c.purpose is .Logs { .. } | .Inspect { .. } | .Stats { .. } })
+}
+
+fn select_tab(mut s: State, tab: Tab) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if s.tab == tab || s.open.is_none() { return }
+    cancel_detail(mut s)
+    s.tab = tab
+    refresh_detail(mut s)
+}
+
+priv fn tab_button(s: State, l: Look, mut v: ui.View<Msg>, tab: Tab, label: str) {
+    let on = s.tab == tab
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        radius: 6.0
+        pad: ui.Insets.xy(11.0, 5.0)
+        color: .Some(if on { l.t.text } else { l.t.muted })
+        bg: .Some(if on { l.t.border } else { ui.Color.clear() })
+        hover_bg: .Some(l.t.text.with_alpha(0.08))
+    })
+    v.button_styled(label, label, st, .SelectTab { tab })
+    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+}
+
+fn detail(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
+    v.row("top", ui.Box { h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
+        icon_button(l, mut v, "back", "Back to containers", "chevron.left", .Back)
+        container(s, l, mut v, c, true)
+    }
+    if INFO_AVAILABLE || TERMINAL_AVAILABLE || FILES_AVAILABLE || STATS_AVAILABLE {
+        v.row("tabs", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, bottom: 10.0 } }) { mut v =>
+            if INFO_AVAILABLE { tab_button(s, l, mut v, .Info, "Info") }
+            tab_button(s, l, mut v, .Logs, "Logs")
+            if TERMINAL_AVAILABLE { tab_button(s, l, mut v, .Terminal, "Terminal") }
+            if FILES_AVAILABLE { tab_button(s, l, mut v, .Files, "Files") }
+            if STATS_AVAILABLE { tab_button(s, l, mut v, .Stats, "Stats") }
+        }
+    }
+    ui.kit.divider_h(mut v, "rule", l.theme)
+    match s.tab {
+        .Info => info_panel(s, l, mut v, c)
+        .Logs => logs(s, l, mut v, c)
+        .Terminal => terminal_panel(s, l, mut v, c)
+        .Files => files_panel(s, l, mut v, c)
+        .Stats => stats_panel(s, l, mut v, c)
+    }
+}

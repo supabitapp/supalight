@@ -1,0 +1,52 @@
+namespace supalight.app
+
+@derive(Copy) pub struct LogState {}
+@derive(Copy) pub enum LogMsg { Clear }
+
+fn update_logs(mut s: State, move _action: LogMsg) { s.log_view = LogState {} }
+
+fn log_keys(_s: State, mut v: ui.View<Msg>) { v.key(ui.KeyIn.Escape, ui.Mods {}, .Back) }
+
+fn log_request(id: str) -> str { request("GET", "/containers/$id/logs?stdout=1&stderr=1&tail=1000") }
+
+fn receive_logs(mut s: State, id: str, reply: Reply) {
+    if reply.status >= 400 { return }
+    if s.open == .Some(id.clone()) {
+        let lines = log_lines(reply.body, reply.framed)
+        if lines != s.logs {
+            s.logs = move lines
+            s.logs_rev += 1
+        }
+    }
+}
+
+fn logs(s: State, l: Look, mut v: ui.View<Msg>, _c: Container) {
+    if s.logs.is_empty() { return empty(l, mut v, "No logs yet", "Output from the container appears here.", "") }
+    v.scroll("logs", ui.Box { pad: ui.Insets.xy(16.0, 12.0), ..ui.Box.fill() }) { mut v =>
+        v.col_rev("lines", s.logs_rev * 2 + if s.dark { 1 } else { 0 }, ui.Box {}) { mut v =>
+            let mono = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(l.t.text) })
+            for i in 0..s.logs.len() { v.item_styled(i, s.logs[i], mono) }
+        }
+    }
+}
+
+fn follow(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
+    if s.logs_seen != s.logs_rev {
+        s.logs_seen = s.logs_rev
+        runner.wake_now()
+    }
+    if s.open.is_none() || s.tab != .Logs { return }
+    let .Some(slot) = runner.find_slot(ui.app.MAIN) else { return }
+    let .Some(window) = runner.take_slot(slot) else { return }
+    let id = ui.key("window").child("root").child("content").child("logs")
+    let moved = false
+    if window.session.scene.scroll_range_of(id) is .Some(range) {
+        let at = window.session.scene.scroll_of(id)
+        if range.most > s.logs_end && at >= s.logs_end - 2.0 {
+            moved = window.session.scene.eph.scroll_by(id, range.most - at, range.most, window.session.now_ns())
+        }
+        s.logs_end = range.most
+    }
+    runner.restore_slot(slot, move window)
+    if moved { runner.invalidate(ui.app.MAIN) }
+}

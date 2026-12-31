@@ -16,7 +16,18 @@ pub fn Target.name(t: Target) -> str {
     match t { .Containers { name, .. } | .Image { name, .. } | .Volume { name, .. } => name.clone() }
 }
 
+@derive(Copy, Eq) pub enum Tab { Info, Logs, Terminal, Files, Stats }
+
 pub enum Msg {
+    SelectTab { tab: Tab }
+    OpenTab { id: str, tab: Tab }
+    Copy { text: str }
+    ListAction { action: ListMsg }
+    LogAction { action: LogMsg }
+    InfoAction { action: InfoMsg }
+    StatsAction { action: StatsMsg }
+    TerminalAction { action: TerminalMsg }
+    FileAction { action: FileMsg }
     Show { section: Section }
     Open { id: str }
     Back
@@ -36,6 +47,8 @@ pub enum Msg {
     Images
     Volumes
     Logs { id: str }
+    Inspect { id: str }
+    Stats { id: str }
     Check { name: str, made: str }
     Change { id: str, method: str, path: str }
 }
@@ -47,7 +60,9 @@ pub fn Purpose.request(p: Purpose) -> str {
         .Containers => request("GET", "/containers/json?all=1")
         .Images => request("GET", "/images/json")
         .Volumes => request("GET", "/volumes")
-        .Logs { id } => request("GET", "/containers/$id/logs?stdout=1&stderr=1&tail=1000")
+        .Logs { id } => log_request(id)
+        .Inspect { id } => info_request(id)
+        .Stats { id } => stats_request(id)
         .Check { name, .. } => request("GET", "/volumes/$name")
         .Change { method, path, .. } => request(method, path)
     }
@@ -60,6 +75,14 @@ pub struct State {
     engine: Engine = .Stopped
     section: Section = .Containers
     open: Option<str> = .None
+    tab: Tab = .Logs
+    listing: ListState = ListState {}
+    log_view: LogState = LogState {}
+    info: InfoState = InfoState {}
+    stats: StatsState = StatsState {}
+    terminal: TerminalState = TerminalState {}
+    files: FileState = FileState {}
+    clipboard: Option<str> = .None
     asking: Option<Target> = .None
     problem: str = ""
     containers: Vec<Container> = []
@@ -114,8 +137,10 @@ pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
     if s.waiting() { return false }
     let .Some(reply) = parse(raw) else { return false }
     s.engine = .Running
-    if reply.status >= 400 {
-        if !(purpose is .Logs { .. }) { s.problem = problem(reply) }
+    if purpose is .Logs { id } | .Inspect { id } | .Stats { id } {
+        if s.open != .Some(id.clone()) { return false }
+    } else if reply.status >= 400 {
+        s.problem = problem(reply)
         return false
     }
     match purpose {
@@ -134,15 +159,9 @@ pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
             let list: Option<Vec<Volume>> = try volumes(reply.body)
             if move list is .Some(found) { s.volumes = move found }
         }
-        .Logs { id } => {
-            if s.open == .Some(id.clone()) {
-                let lines = log_lines(reply.body, reply.framed)
-                if lines != s.logs {
-                    s.logs = move lines
-                    s.logs_rev += 1
-                }
-            }
-        }
+        .Logs { id } => receive_logs(mut s, id, reply)
+        .Inspect { id } => receive_info(mut s, id, reply)
+        .Stats { id } => receive_stats(mut s, id, reply)
         .Check { name, made } => {
             if created(reply.body) != made {
                 s.problem = "$name was replaced since you asked. Nothing was deleted."
@@ -152,7 +171,7 @@ pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
         .Change { .. } => {}
     }
     if purpose.lists() && s.asking is .Some(target) && !s.has(target) { s.asking = .None }
-    true
+    reply.status < 400
 }
 
 pub fn arranged(move list: Vec<Container>) -> Vec<Container> {

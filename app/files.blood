@@ -1,0 +1,18 @@
+namespace supalight.app
+
+const FILES_AVAILABLE: bool = false
+
+@derive(Copy) pub struct FileState {}
+@derive(Copy) pub enum FileMsg { Clear }
+
+fn update_files(mut s: State, move _action: FileMsg) { s.files = FileState {} }
+
+fn files_panel(_s: State, _l: Look, mut _v: ui.View<Msg>, _c: Container) {}
+
+@derive(Copy) struct FileJobs {}
+
+fn watch_files(_s: State, mut _shell: ui.app.Shell<ui.app.Main, Msg>) {}
+
+fn drive_files(mut _s: State, mut _jobs: FileJobs) -> bool { false }
+
+fn close_files(move _jobs: FileJobs) {}
