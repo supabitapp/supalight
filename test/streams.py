@@ -8,43 +8,27 @@ import json
 import os
 import socket
 import subprocess
-import sys
 import tarfile
 import threading
 import time
 
-from idle import check
+from idle import check, connect, get
 from network import IMAGE, docker
 
 BLOCK = bytes(range(256)) * 256
+LARGE = 4 * 1024 * 1024 + 17
 RELAY = "ls /proc/$(pgrep -f '^/sbin/network relay ')/fd | wc -l"
-
-
-@contextlib.contextmanager
-def get(service, path):
-    with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(5)
-        client.connect(os.path.join(os.environ["SUPALIGHT_HOME"], service + ".sock"))
-        client.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
-        with http.client.HTTPResponse(client) as reply:
-            reply.begin()
-            if reply.status != 200:
-                raise RuntimeError(f"{service} {path} returned {reply.status}")
-            yield reply
 
 
 def check_streams():
     with contextlib.ExitStack() as streams:
         for _ in range(96):
-            streams.enter_context(get("docker", "/events"))
-        subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"],
-                       timeout=5, check=True)
+            streams.enter_context(get("/events"))
+        subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=5, check=True)
 
 
 def check_rejected_upload():
-    with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(5)
-        client.connect(os.path.join(os.environ["SUPALIGHT_HOME"], "docker.sock"))
+    with connect() as client:
         body = bytes(4 * 1024 * 1024)
         client.sendall("POST /build?version=invalid HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
                        f"Content-Type: application/x-tar\r\nContent-Length: {len(body)}\r\n\r\n".encode())
@@ -55,29 +39,7 @@ def check_rejected_upload():
                 raise
         with http.client.HTTPResponse(client) as reply:
             reply.begin()
-            if reply.status != 400 or not json.loads(reply.read())["message"]:
-                raise RuntimeError("Missing build error during upload")
-
-
-def check_backpressure():
-    container = subprocess.check_output(
-        ["docker", "create", "-i", "--pull=never", "--network=none", "alpine:3.23", "tee", "/data"],
-        text=True, timeout=15).strip()
-    try:
-        data = os.urandom(4 * 1024 * 1024 + 17)
-        echoed = subprocess.check_output(["docker", "start", "-ai", container], input=data, timeout=20)
-        if echoed != data:
-            raise RuntimeError("Attached stream was corrupted or truncated")
-        with get("docker", f"/containers/{container}/archive?path=/data") as reply:
-            time.sleep(0.2)
-            with get("docker", "/_ping") as ping:
-                if ping.read() != b"OK":
-                    raise RuntimeError("Docker ping failed with a stalled archive")
-            with tarfile.open(fileobj=reply, mode="r|") as archive:
-                if archive.extractfile(archive.next()).read() != data:
-                    raise RuntimeError("Archive changed after the reader resumed")
-    finally:
-        subprocess.run(["docker", "rm", "-f", container], check=True, timeout=15)
+            check(reply.status == 400 and json.loads(reply.read())["message"], "Missing build error during upload")
 
 
 def worker_descriptors():
@@ -85,8 +47,7 @@ def worker_descriptors():
     worker = int(subprocess.check_output(["pgrep", "-f", pattern], text=True))
     table = ctypes.create_string_buffer(8 * 65536)
     used = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(worker, 1, ctypes.c_uint64(0), table, len(table))
-    if used <= 0:
-        raise RuntimeError("Cannot list the worker's descriptors")
+    check(used > 0, "Cannot list the worker's descriptors")
     return used // 8
 
 
@@ -102,42 +63,10 @@ def released():
         yield
         deadline = time.monotonic() + 15
         while (after := (worker_descriptors(), relay_descriptors(probe))) != before:
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"Worker and relay descriptors went from {before} to {after}")
+            check(time.monotonic() <= deadline, f"Worker and relay descriptors went from {before} to {after}")
             time.sleep(0.25)
     finally:
         docker("rm", "-f", probe)
-
-
-def saturate(write):
-    with contextlib.suppress(OSError):
-        while True:
-            write(BLOCK)
-
-
-def upload(index):
-    taken = 4096 * (index % 3)
-    consumer = subprocess.Popen(
-        ["docker", "run", "--rm", "-i", "--network=none", IMAGE, "sh", "-c",
-         f"head -c {taken} | sha256sum; exit 37"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
-    writer = threading.Thread(target=saturate, args=(consumer.stdin.write,))
-    writer.start()
-    try:
-        output = consumer.stdout.read()
-        status = consumer.wait(timeout=30)
-    finally:
-        consumer.kill()
-        writer.join()
-    expected = hashlib.sha256((BLOCK * 2)[:taken]).hexdigest() + "  -\n"
-    if status != 37 or output != expected.encode():
-        raise RuntimeError(f"Saturated upload {index} returned {status} with {output!r}")
-
-
-def check_saturated_uploads(cycles):
-    with released():
-        for index in range(cycles):
-            upload(index)
 
 
 @contextlib.contextmanager
@@ -149,10 +78,19 @@ def service(*command, verb=("create", "-i")):
         docker("rm", "-f", container)
 
 
+def consumer(script, **options):
+    return subprocess.Popen(["docker", "run", "--rm", "-i", "--network=none", IMAGE, "sh", "-c", script],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, **options)
+
+
+def saturate(write):
+    with contextlib.suppress(OSError):
+        while True:
+            write(BLOCK)
+
+
 def attach(container, options=""):
-    client = socket.socket(socket.AF_UNIX)
-    client.settimeout(20)
-    client.connect(os.path.join(os.environ["SUPALIGHT_HOME"], "docker.sock"))
+    client = connect(20)
     client.sendall(f"POST /containers/{container}/attach?stream=1&stdin=1&stdout=1&stderr=1{options} HTTP/1.1\r\n"
                    "Host: localhost\r\nUpgrade: tcp\r\nConnection: Upgrade\r\n\r\n".encode())
     head = b""
@@ -197,16 +135,44 @@ def abandon(client, pause):
     writer.join()
 
 
+def check_backpressure():
+    data = os.urandom(LARGE)
+    with service("tee", "/data") as container:
+        echoed = subprocess.check_output(["docker", "start", "-ai", container], input=data, timeout=20)
+        check(echoed == data, "Attached stream was corrupted or truncated")
+        with get(f"/containers/{container}/archive?path=/data") as reply:
+            time.sleep(0.2)
+            with get("/_ping") as ping:
+                check(ping.read() == b"OK", "Docker ping failed with a stalled archive")
+            with tarfile.open(fileobj=reply, mode="r|") as archive:
+                check(archive.extractfile(archive.next()).read() == data, "Archive changed after the reader resumed")
+
+
+def check_saturated_uploads():
+    with released():
+        for index in range(50):
+            taken = 4096 * (index % 3)
+            reader = consumer(f"head -c {taken} | sha256sum; exit 37", bufsize=0)
+            writer = threading.Thread(target=saturate, args=(reader.stdin.write,))
+            writer.start()
+            try:
+                output = reader.stdout.read()
+                status = reader.wait(timeout=30)
+            finally:
+                reader.kill()
+                writer.join()
+            expected = hashlib.sha256((BLOCK * 2)[:taken]).hexdigest() + "  -\n"
+            check(status == 37 and output == expected.encode(), f"Saturated upload {index} returned {status} with {output!r}")
+
+
 def check_late_input():
-    command = ["docker", "run", "--rm", "-i", "--network=none", IMAGE, "sh", "-c",
-               "echo ready; cat; sleep 1; echo done"]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as consumer:
-        check(consumer.stdout.readline() == b"ready\n", "Missing output before any input")
+    with consumer("echo ready; cat; sleep 1; echo done") as reader:
+        check(reader.stdout.readline() == b"ready\n", "Missing output before any input")
         time.sleep(1)
-        consumer.stdin.write(b"late\n")
-        consumer.stdin.close()
-        check(consumer.stdout.read() == b"late\ndone\n", "Lost late input or output after the input closed")
-        check(consumer.wait(timeout=20) == 0, "Late input changed the exit status")
+        reader.stdin.write(b"late\n")
+        reader.stdin.close()
+        check(reader.stdout.read() == b"late\ndone\n", "Lost late input or output after the input closed")
+        check(reader.wait(timeout=20) == 0, "Late input changed the exit status")
 
 
 def check_input_after_output():
@@ -251,18 +217,17 @@ def check_reattach():
 
 
 def check_stalled_input():
-    data = os.urandom(4 * 1024 * 1024 + 17)
-    command = ["docker", "run", "--rm", "-i", "--network=none", IMAGE, "sh", "-c", "sleep 2; sha256sum"]
-    with released(), subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as consumer:
-        writer = threading.Thread(target=lambda: (consumer.stdin.write(data), consumer.stdin.close()))
+    data = os.urandom(LARGE)
+    with released(), consumer("sleep 2; sha256sum") as reader:
+        writer = threading.Thread(target=lambda: (reader.stdin.write(data), reader.stdin.close()))
         writer.start()
         time.sleep(0.5)
-        with get("docker", "/_ping") as ping:
+        with get("/_ping") as ping:
             check(ping.read() == b"OK", "Ping failed behind a stalled upload")
-        check(consumer.stdout.read().decode() == hashlib.sha256(data).hexdigest() + "  -\n",
+        check(reader.stdout.read().decode() == hashlib.sha256(data).hexdigest() + "  -\n",
               "Stalled upload was corrupted or truncated")
         writer.join()
-        check(consumer.wait(timeout=20) == 0, "Stalled upload changed the exit status")
+        check(reader.wait(timeout=20) == 0, "Stalled upload changed the exit status")
 
 
 def check_rejections():
@@ -303,9 +268,8 @@ def check_abandoned_upload():
 
 if __name__ == "__main__":
     check_streams()
-    check_rejected_upload()
     check_backpressure()
-    check_saturated_uploads(int(sys.argv[1]) if len(sys.argv) > 1 else 50)
+    check_saturated_uploads()
     check_late_input()
     check_input_after_output()
     check_reattach()

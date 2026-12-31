@@ -4,45 +4,38 @@ import subprocess
 import sys
 from pathlib import Path
 
-from idle import wait_for_sleep
-from network import IMAGE, callback, docker, listen
+from idle import check, supalight, wait_for_sleep
+from network import callback, listen
 
 
 def fresh_disk():
     with (Path(os.environ["SUPALIGHT_HOME"]) / "data.raw").open("rb") as disk:
         disk.seek(1024)
         superblock = disk.read(1024)
-    if struct.unpack_from("<H", superblock, 0x38)[0] != 0xef53:
-        raise RuntimeError("Expected an ext4 data disk")
+    check(struct.unpack_from("<H", superblock, 0x38)[0] == 0xef53, "Expected an ext4 data disk")
     compat, _, ro_compat = struct.unpack_from("<III", superblock, 0x5c)
     has_journal = bool(compat & 0x4)
     fast_commit = bool(compat & 0x400)
     verity = bool(ro_compat & 0x8000)
-    if not has_journal or fast_commit or not verity:
-        raise RuntimeError(f"Unexpected ext4 features: {has_journal=}, {fast_commit=}, {verity=}")
+    check(has_journal and not fast_commit and verity, f"Unexpected ext4 features: {has_journal=}, {fast_commit=}, {verity=}")
 
 
 def restart(**settings):
-    cli = sys.argv[1]
-    subprocess.run([cli, "stop"], check=True, timeout=35)
-    subprocess.run([cli, "start"], check=True, timeout=35, env={**os.environ, **settings})
-
-
-def start(**settings):
-    return subprocess.run([sys.argv[1], "start"], capture_output=True, timeout=35, text=True,
-                          env={**os.environ, **settings})
+    supalight("stop")
+    supalight("start", **settings)
 
 
 def status():
-    return subprocess.run([sys.argv[1], "status"], capture_output=True, timeout=10, text=True).stdout.splitlines()
+    return supalight("status").splitlines()
 
 
 def refused(active, **settings):
-    result = start(**active, **settings)
+    result = subprocess.run([sys.argv[1], "start"], capture_output=True, timeout=35, text=True,
+                            env={**os.environ, **active, **settings})
     reason = result.stderr
     named = all(f"{name}={value}" in reason for name, value in settings.items())
-    if result.returncode != 1 or result.stdout or reason.count("\n") != 1 or not named or "supalight stop" not in reason:
-        raise RuntimeError(f"start accepted or misreported changed settings {settings}: {result!r}")
+    check(result.returncode == 1 and not result.stdout and reason.count("\n") == 1 and named and "supalight stop" in reason,
+          f"start accepted or misreported changed settings {settings}: {result!r}")
 
 
 def host_ports():
@@ -53,8 +46,8 @@ def host_ports():
         callback(blocked, allowed=False, host="192.0.2.254")
         restart(SUPALIGHT_HOST_PORTS="none")
         callback(permitted, allowed=False)
-        if status()[1:] != ["Host callback ports: none"]:
-            raise RuntimeError(f"status hid the callback restriction: {status()}")
+        seen = status()
+        check(seen[1:] == ["Host callback ports: none"], f"status hid the callback restriction: {seen}")
 
 
 def repeated_start():
@@ -65,19 +58,20 @@ def repeated_start():
                    {"SUPALIGHT_CPUS": "2", "SUPALIGHT_MEMORY_MIB": "2048"}]
         for change in changes:
             refused({}, **change)
-        if start().returncode or status() != ["Running at " + os.environ["DOCKER_HOST"], *grants]:
-            raise RuntimeError(f"an unchanged start failed or status lost the grants: {status()}")
+        supalight("start")
+        seen = status()
+        check(seen == ["Running at " + os.environ["DOCKER_HOST"], *grants], f"an unchanged start lost the grants: {seen}")
         callback(service)
         nap = {"SUPALIGHT_IDLE_SECONDS": "1"}
         restart(**nap)
-        wait_for_sleep(sys.argv[1])
+        wait_for_sleep()
         for change in changes:
             refused(nap, **change)
-        if status() != ["Sleeping at " + os.environ["DOCKER_HOST"], *grants]:
-            raise RuntimeError(f"a refused start or status woke the VM: {status()}")
+        seen = status()
+        check(seen == ["Sleeping at " + os.environ["DOCKER_HOST"], *grants], f"a refused start or status woke the VM: {seen}")
         restart(SUPALIGHT_HOST_PORTS="none")
-        if status()[1] != "Host callback ports: none":
-            raise RuntimeError(f"an explicit restart did not apply the new grant: {status()}")
+        seen = status()
+        check(seen[1] == "Host callback ports: none", f"an explicit restart did not apply the new grant: {seen}")
         callback(service, allowed=False)
 
 

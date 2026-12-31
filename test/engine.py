@@ -3,17 +3,15 @@ import http.client
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import urllib.parse
 from pathlib import Path
 
-from idle import check
+from idle import check, connect, get
 from network import IMAGE, docker
 from settings import restart
-from streams import get
 
 
 SERVICE = ["sh", "-ec", "trap 'exit 0' TERM; while :; do sleep .1; done"]
@@ -24,9 +22,7 @@ class Api(http.client.HTTPConnection):
         super().__init__("localhost", timeout=30)
 
     def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(os.environ["DOCKER_HOST"].removeprefix("unix://"))
+        self.sock = connect(self.timeout)
 
     def call(self, method, route, body=None):
         self.request(method, "/v1.48/containers/" + route, json.dumps(body) if body else None,
@@ -48,7 +44,7 @@ def check_sockets():
 @contextlib.contextmanager
 def events():
     filters = urllib.parse.quote(json.dumps({"type": ["container"]}))
-    with get("docker", "/events?filters=" + filters) as stream:
+    with get("/events?filters=" + filters) as stream:
         def actions(identifier, last):
             seen = []
             while last not in seen:
@@ -148,7 +144,8 @@ def check_service():
         docker("rm", "-f", service)
 
 
-def main(cli):
+def main():
+    check_sockets()
     with events() as actions, contextlib.closing(Api()) as api:
         check_cli_container(api, actions)
         check_api_container(api, actions)
@@ -157,4 +154,4 @@ def main(cli):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main()
