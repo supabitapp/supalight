@@ -88,7 +88,7 @@ Containers can reach all TCP ports on your Mac's loopback interface by default. 
 
 ## Shared folders
 
-Mount folders under `/Users`, `/Volumes`, `/private`, `/tmp` and `/var/folders` by their Mac paths.
+Mount folders under `/Users`, `/Volumes`, `/private`, `/tmp` and `/var/folders` by their Mac paths. A container sees a change you make on the Mac the next time it opens the file. If a Mac program changes a file through a memory map, as some databases do, the container sees the change after that program flushes or closes the map.
 
 ```sh
 docker run --rm -v "$PWD":/work -w /work alpine ls

@@ -47,6 +47,10 @@ The worker shares `/Users`, `/Volumes` and `/private` with the guest over virtio
 
 When an editor replaces a file on the Mac, Linux can still have the old file cached under that name. If a read-only open returns `ENOENT` on virtiofs, [the guest kernel patch](../guest/virtiofs-open.patch) expires the cached entry and asks Linux to look up the path again. This works even when no process watches the directory. The patch excludes writes, creation and truncation.
 
+Linux keeps the contents of a shared file in memory after it is closed. [A second patch](../guest/virtiofs-cache.patch) asks the Mac for the file's attributes at each open and keeps the contents only if the change time (`ctime`) is the same. Tools can set the modification time, so the patch does not rely on it. HFS+ and exFAT round the change time, so the patch reads files on those volumes again at each open. The patch also stops a read from expiring the file's attributes and lets a program close a file without waiting for the Mac, unless the file holds a lock. `refresh.c` turns this on for the shared folders only.
+
+macOS does not move the change time while a program writes through a memory map. The contents become current when that program calls `msync` or unmaps the file.
+
 For applications that watch files, three components deliver change notifications:
 
 1. The `refresh.c` module lists the paths that containers watch. `guest/share.blood` sends that list to the worker once a second over port 2381.

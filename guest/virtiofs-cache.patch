@@ -1,0 +1,129 @@
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -334,7 +334,7 @@
+  */
+ void fuse_invalidate_atime(struct inode *inode)
+ {
+-	if (!IS_RDONLY(inode))
++	if (!IS_RDONLY(inode) && !get_fuse_conn(inode)->host_share)
+ 		fuse_invalidate_attr_mask(inode, STATX_ATIME);
+ }
+ 
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -247,6 +247,56 @@
+ 	fuse_invalidate_attr_mask(inode, FUSE_STATX_MODSIZE);
+ }
+ 
++/*
++ * HFS+ and exFAT round ctime to 10 ms or more, so two changes can share one.
++ */
++static bool fuse_ctime_is_exact(const struct timespec64 *ctime)
++{
++	return ctime->tv_nsec % (10 * NSEC_PER_MSEC);
++}
++
++static void fuse_set_cached_ctime(struct inode *inode, struct timespec64 ctime)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	spin_lock(&fi->lock);
++	fi->cached_ctime = ctime;
++	spin_unlock(&fi->lock);
++}
++
++static void fuse_revalidate_cache(struct inode *inode, struct file *file)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct timespec64 ctime, cached_ctime;
++	struct kstat stat;
++
++	spin_lock(&fi->lock);
++	ctime = inode_get_ctime(inode);
++	cached_ctime = fi->cached_ctime;
++	spin_unlock(&fi->lock);
++
++	/* Pages cached from here on are no older than ctime. */
++	smp_rmb();
++	if (!inode->i_mapping->nrpages) {
++		fuse_set_cached_ctime(inode, ctime);
++		return;
++	}
++
++	/*
++	 * Judge by this reply. A concurrent one can leave an older ctime in
++	 * the inode.
++	 */
++	if (vfs_getattr_nosec(&file->f_path, &stat, STATX_BASIC_STATS,
++			      AT_STATX_FORCE_SYNC))
++		stat.ctime = (struct timespec64){};
++	else if (fuse_ctime_is_exact(&stat.ctime) &&
++		 timespec64_equal(&stat.ctime, &cached_ctime))
++		return;
++
++	invalidate_inode_pages2(inode->i_mapping);
++	fuse_set_cached_ctime(inode, stat.ctime);
++}
++
+ static int fuse_open(struct inode *inode, struct file *file)
+ {
+ 	struct fuse_mount *fm = get_fuse_mount(inode);
+@@ -298,6 +348,8 @@
+ 	if (!err) {
+ 		if (is_truncate)
+ 			truncate_pagecache(inode, 0);
++		else if (fc->host_share)
++			fuse_revalidate_cache(inode, file);
+ 		else if (!(ff->open_flags & FOPEN_KEEP_CACHE))
+ 			invalidate_inode_pages2(inode->i_mapping);
+ 	}
+@@ -390,7 +442,8 @@
+ 	 * before commencing with fs shutdown doesn't work if submounts are
+ 	 * used.
+ 	 */
+-	fuse_file_put(ff, ff->fm->fc->auto_submounts);
++	fuse_file_put(ff, ff->fm->fc->auto_submounts &&
++			  (!ff->fm->fc->host_share || ff->flock));
+ }
+ 
+ void fuse_release_common(struct file *file, bool isdir)
+@@ -1262,6 +1315,8 @@
+ 	err = fuse_simple_request(fm, &ap->args);
+ 	if (!err && ia->write.out.size > count)
+ 		err = -EIO;
++	if (err || ia->write.out.size < count)
++		fuse_set_cached_ctime(inode, (struct timespec64){});
+ 
+ 	for (i = 0; i < ap->num_folios; i++) {
+ 		struct folio *folio = ap->folios[i];
+@@ -2042,6 +2097,8 @@
+ 	struct fuse_conn *fc = get_fuse_conn(inode);
+ 
+ 	mapping_set_error(inode->i_mapping, error);
++	if (error)
++		fuse_set_cached_ctime(inode, (struct timespec64){});
+ 	/*
+ 	 * A writeback finished and this might have updated mtime/ctime on
+ 	 * server making local mtime/ctime stale.  Hence invalidate attrs.
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -123,6 +123,9 @@
+ 	/** @inval_mask: Which attributes are invalid */
+ 	u32 inval_mask;
+ 
++	/** @cached_ctime: Host ctime no newer than the cached pages */
++	struct timespec64 cached_ctime;
++
+ 	/**
+ 	 * @orig_i_mode: The sticky bit in inode->i_mode may have been removed,
+ 	 * so preserve the original mode
+@@ -661,6 +664,9 @@
+ 
+ 	/** @destroy: Send DESTROY request */
+ 	unsigned int destroy:1;
++
++	/** @host_share: Mac folder; keep cached data while its ctime holds */
++	unsigned int host_share:1;
+ 
+ 	/** @delete_stale: Delete dentries that have gone stale */
+ 	unsigned int delete_stale:1;

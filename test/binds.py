@@ -1,3 +1,4 @@
+import contextlib
 import os
 import subprocess
 import tempfile
@@ -94,6 +95,56 @@ def beside_volume(folder):
         docker("volume", "rm", volume)
 
 
+def fresh(folder):
+    target = folder / "fresh"
+    target.write_text("first")
+    stamp = target.stat()
+    reader = subprocess.Popen(["docker", "run", "-i", "--rm", "--pull=never", "--network=none", "-v", f"{folder}:/shared", IMAGE,
+                               "sh", "-c", "while read -r _; do cat /shared/fresh; echo; done"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    with reader:
+        for index in range(100):
+            for replaced in (False, True):
+                content = f"{index:04d}{'r' if replaced else 'w'}"
+                staged = folder / "staged" if replaced else target
+                staged.write_text(content)
+                os.utime(staged, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                if replaced:
+                    os.replace(staged, target)
+                for _ in range(2):
+                    reader.stdin.write("\n")
+                    reader.stdin.flush()
+                    reply = reader.stdout.readline().strip()
+                    check(reply == content, f"A container opened {target} and read {reply!r} instead of {content!r}")
+
+
+def reused(folder):
+    (folder / "reused").write_text("kept")
+    reads = docker("run", "--rm", "--pull=never", "--network=none", "--privileged", "-v", f"{folder}:/shared", IMAGE, "sh", "-ec", """
+        cd /sys/kernel/tracing 2>/dev/null
+        mount -t tracefs tracefs .
+        cd "$PWD"
+        echo 1 >events/fuse/fuse_request_send/enable
+        for _ in first second; do
+            echo >trace
+            cat /shared/reused >/dev/null
+            grep -c 'FUSE_READ[^A-Z]' trace || :
+        done
+        echo 0 >events/fuse/fuse_request_send/enable""").split()
+    check(reads == ["1", "0"], f"Reading an unchanged file twice sent {reads} reads to the Mac")
+
+
+@contextlib.contextmanager
+def coarse_volume(folder):
+    name = f"supalight-{os.getpid()}"
+    subprocess.run(["hdiutil", "create", "-quiet", "-size", "16m", "-fs", "HFS+", "-volname", name, folder / "coarse.dmg"], check=True)
+    subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", folder / "coarse.dmg"], check=True)
+    try:
+        yield Path("/Volumes") / name
+    finally:
+        subprocess.run(["hdiutil", "detach", "-quiet", "-force", f"/Volumes/{name}"], check=True)
+
+
 def instance_directory():
     home = Path(os.environ["SUPALIGHT_HOME"]).resolve()
     check((home / "data.raw").exists(), "This test needs the instance directory on the Mac")
@@ -118,6 +169,10 @@ def main():
         single_file(Path(fixed))
         clock()
         beside_volume(Path(fixed))
+        fresh(Path(project))
+        reused(Path(project))
+        with coarse_volume(Path(fixed)) as volume:
+            fresh(volume)
     instance_directory()
 
 
