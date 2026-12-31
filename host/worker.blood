@@ -79,7 +79,7 @@ priv fn settings(args: [str]) -> Option<Settings> {
 
 priv fn command_line(rosetta: bool, home: str) -> str {
     let line = BOOT.clone()
-    if rosetta { line.push(" supalight.cache supalight.rosetta") }
+    if rosetta { line.push(" supalight.rosetta") }
     if !home.is_empty() { line.push(" supalight.home=${std.enc.hex_str(home)}") }
     line
 }
@@ -158,6 +158,6 @@ test "the worker takes six settings and two sockets" {
 
 test "the kernel command line names each enabled feature once" {
     assert command_line(false, "") == BOOT
-    assert command_line(true, "") == "$BOOT supalight.cache supalight.rosetta"
-    assert command_line(true, "/a b") == "$BOOT supalight.cache supalight.rosetta supalight.home=2f612062"
+    assert command_line(true, "") == "$BOOT supalight.rosetta"
+    assert command_line(true, "/a b") == "$BOOT supalight.rosetta supalight.home=2f612062"
 }
