@@ -145,4 +145,4 @@ make app
 
 ## License
 
-Supalight uses the [MIT License](LICENSE). The software bundled with the app keeps its own licenses. The release includes the notices in `Contents/Resources/Licenses` and a separate source archive.
+Supalight uses the [MIT License with Commons Clause v1.0](LICENSE). The software bundled with the app keeps its own licenses. The release includes the notices in `Contents/Resources/Licenses` and a separate source archive.
