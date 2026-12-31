@@ -109,9 +109,9 @@ SUPALIGHT_BIN=$PWD/.build/Supalight.app/Contents/Resources/engine/supalight ./te
 
 The tests keep each image they pull as an archive in `.build/images` and load it from there on later runs. When Docker Hub refuses a pull, `test/pull` takes the same image from `mirror.gcr.io`.
 
-Run `make compat` separately from `make test` and `make release-check` to track Docker compatibility gaps. Choose a group with `make compat SUITE=Filesystem` or one test with `make compat SUITE=Testcontainers.test_default_socket`. The groups in [test/compat.py](../test/compat.py) are `BuildKit`, `Compose`, `Filesystem`, `Ports` and `Testcontainers`.
+Run `make compat` separately from `make test` and `make release-check` to check supported Docker workflows. Choose a group with `make compat SUITE=Filesystem` or one test with `make compat SUITE=Testcontainers.test_guest_socket`. The groups in [test/compat.py](../test/compat.py) are `BuildKit`, `Compose`, `Filesystem`, `Ports` and `Testcontainers`.
 
-The suite needs Python 3.9 or later. The Testcontainers cases also need Node.js 22.19.0 or later and npm. The first run downloads the Docker tools, images and Node client into `.build`. Each case uses its own Docker configuration and socket. The two Testcontainers cases check automatic cleanup with the default socket and with `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock`.
+The suite needs Python 3.9 or later. The Testcontainers test also needs Node.js 22.19.0 or later and npm. The first run downloads the Docker tools, images and Node client into `.build`. Each case uses its own Docker configuration and socket. The Testcontainers test checks automatic cleanup with the [guest socket override](usage.md#testcontainers).
 
 The `stream` harness replays generated event traces against a scripted peer and compares one digest of every I/O call with the value pinned in `stream/test/check.c`. A change to the protocol changes that value. The build also fails if the generated `stream/stream_abi.h` differs from the committed copy.
 

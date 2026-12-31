@@ -75,6 +75,8 @@ docker run -d --name web -p 127.0.0.1:8080:80 nginx:alpine
 
 Run `docker rm -f web` to remove it. Use `-p 8080:80` to allow access from other machines on your network.
 
+If you omit the host port with `-p 127.0.0.1::80`, Docker picks a port inside the VM. If a Mac app already uses that port, the container can fail to start. Specify a free host port as in the example above.
+
 For Compose, save this as `compose.yaml`. Run `docker compose up -d` to start it and `docker compose down` to remove it.
 
 ```yaml

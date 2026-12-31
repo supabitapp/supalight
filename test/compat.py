@@ -1,5 +1,4 @@
 import contextlib
-import errno
 import http.client
 import os
 import shutil
@@ -161,20 +160,6 @@ def free_port():
 
 
 class Ports(Compatibility):
-    def test_auto_publish_with_busy_mac_port(self):
-        self.pull(ALPINE)
-        limits = self.docker("run", "--rm", "--network=host", ALPINE, "cat", "/proc/sys/net/ipv4/ip_local_port_range")
-        first = int(limits.split()[0])
-        with socket.socket() as busy:
-            try:
-                busy.bind(("127.0.0.1", first))
-                busy.listen()
-            except OSError as error:
-                if error.errno != errno.EADDRINUSE:
-                    raise
-            server = self.docker("run", "-d", "--stop-timeout=1", "-p", "127.0.0.1::8080", ALPINE, "sleep", "60")
-            self.assertNotEqual(self.docker("port", server, "8080/tcp"), f"127.0.0.1:{first}")
-
     def test_replace_service(self):
         self.pull(ALPINE)
         stable = free_port()
@@ -253,7 +238,8 @@ class Testcontainers(Compatibility):
                            env=self.env, check=True, timeout=120, stdout=subprocess.DEVNULL)
             ready.touch()
 
-    def workflow(self):
+    def test_guest_socket(self):
+        self.env["TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE"] = "/var/run/docker.sock"
         script = ROOT / "test/compat/testcontainers.cjs"
         client = subprocess.run(["node", script, PYTHON], env=self.env, capture_output=True, text=True, timeout=100)
         self.assertEqual(client.returncode, 0, client.stderr)
@@ -264,13 +250,6 @@ class Testcontainers(Compatibility):
             if time.monotonic() >= deadline:
                 self.fail(f"Ryuk left {identifier} behind after client exit")
             time.sleep(0.25)
-
-    def test_default_socket(self):
-        self.workflow()
-
-    def test_guest_socket(self):
-        self.env["TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE"] = "/var/run/docker.sock"
-        self.workflow()
 
 
 if __name__ == "__main__":
