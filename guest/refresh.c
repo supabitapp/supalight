@@ -2,7 +2,6 @@
 #include <linux/dcache.h>
 #include <linux/fs.h>
 #include <linux/fsnotify.h>
-#include <linux/fsnotify_backend.h>
 #include <linux/hash.h>
 #include <linux/jiffies.h>
 #include <linux/miscdevice.h>
@@ -372,6 +371,7 @@ static size_t located(struct inode *inode, const char *root, char *scratch, char
 
 static ssize_t watched(struct file *file, char __user *output, size_t size, loff_t *offset)
 {
+    struct path bases[ARRAY_SIZE(roots)];
     char *names, *scratch;
     unsigned int index;
     size_t used = 0;
@@ -383,17 +383,12 @@ static ssize_t watched(struct file *file, char __user *output, size_t size, loff
     names = kvmalloc(size + PATH_MAX, GFP_KERNEL);
     if (!names) return -ENOMEM;
     scratch = names + size;
+    ret = based(bases);
+    if (ret) goto free;
     for (index = 0; index < ARRAY_SIZE(roots) && !full; index++) {
+        struct super_block *sb = bases[index].dentry->d_sb;
         struct inode *inode, *kept = NULL;
-        struct super_block *sb;
-        struct path root;
 
-        if (kern_path(roots[index], LOOKUP_DIRECTORY, &root)) continue;
-        sb = root.dentry->d_sb;
-        if (strcmp(sb->s_type->name, "virtiofs")) {
-            path_put(&root);
-            continue;
-        }
         spin_lock(&sb->s_inode_list_lock);
         list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
             size_t length;
@@ -421,10 +416,11 @@ static ssize_t watched(struct file *file, char __user *output, size_t size, loff
         }
         spin_unlock(&sb->s_inode_list_lock);
         iput(kept);
-        path_put(&root);
     }
+    for (index = 0; index < ARRAY_SIZE(roots); index++) path_put(&bases[index]);
     *offset = used ? seen : 0;
     ret = copy_to_user(output, names, used) ? -EFAULT : used;
+free:
     kvfree(names);
     return ret;
 }
