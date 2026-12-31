@@ -6,7 +6,7 @@ cli=.build/Supalight.app/Contents/Resources/engine/supalight
 SUPALIGHT_HOME=$(mktemp -d /tmp/supalight.XXXXXX)
 project=$(mktemp -d /tmp/supalight-app.XXXXXX)
 export SUPALIGHT_HOME
-unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER
+unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER SUPALIGHT_CPUS SUPALIGHT_MEMORY_MIB SUPALIGHT_DISK_SYNC
 DOCKER_HOST=$("$cli" socket)
 export DOCKER_HOST
 cleanup() {
@@ -27,7 +27,7 @@ services:
     stop_grace_period: 0s
   db:
     image: alpine:3.23
-    command: sleep 100000
+    command: sh -c 'echo "Database ready"; exec sleep 100000'
     stop_grace_period: 0s
     volumes: ["orders:/data"]
 volumes: { orders: {} }
@@ -35,4 +35,10 @@ YAML
 docker compose -f "$project/compose.yaml" up -d --quiet-pull
 docker run --name one-off alpine:3.23 true
 docker volume create scratch >/dev/null
+docker run --rm -v scratch:/data alpine:3.23 sh -c 'mkdir /data/folder; echo sample >/data/folder/test.txt'
+fixture=$(docker create python:3.14-alpine python -m http.server 8000)
+docker commit "$fixture" local/app-http:latest >/dev/null
+docker rm "$fixture" >/dev/null
+APP_CHECK_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+export APP_CHECK_PORT
 "$check"

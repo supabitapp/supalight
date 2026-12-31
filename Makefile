@@ -90,8 +90,14 @@ app-check: app
 app-preview:
 	mkdir -p .build/previews
 	blood build supalight.app.preview.main -o .build/app-preview
-	for screen in containers info logs terminal files stats images volumes confirm problem stopped failed empty starting; do for theme in dark light; do \
-		.build/app-preview $$screen $$theme --headless-render $(CURDIR)/.build/previews/$$screen-$$theme.png --frames 40 >/dev/null & done; done; wait
+	@for theme in dark light; do \
+		jobs=""; \
+		for screen in containers info logs terminal files stats project combined images image history run volumes volume networks storage settings confirm problem stopped failed empty starting; do \
+			.build/app-preview $$screen $$theme --headless-render "$(CURDIR)/.build/previews/$$screen-$$theme.png" --frames 40 >/dev/null & \
+			jobs="$$jobs $$!"; \
+		done; \
+		for job in $$jobs; do wait $$job || exit 1; done; \
+	done
 
 stream: .build/stream/check
 	$<

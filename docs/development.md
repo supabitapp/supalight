@@ -96,7 +96,7 @@ Before each commit, hk runs the lint checks that match the staged files. Before 
 | `make release-check` | Runs `make test`, `make app-check` and the smoke suite against the bundled engine without release credentials. |
 | `make compat` | Runs developer workflows in a fresh VM per test. Reports all failures and exits nonzero if any case fails. |
 | `make smoke` | Runs `test/smoke` against a temporary VM with its own folder under `/tmp`. Needs Python 3.9 or later. |
-| `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM. |
+| `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM. Exercises Compose logs, image inspection, container creation, a loopback HTTP request, network changes, cleanup, volume browsing and saved settings across engine restarts. |
 | `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
 
 `test/smoke` starts the VM, runs a few checks inline and then one Python file per area: `streams.py`, `network.py`, `datagrams.py`, `crowd.py`, `routes.py`, `binds.py`, `engine.py`, `settings.py`, `share.py` and `idle.py`. `SUPALIGHT_TEST_AMD64=1` adds the Intel image checks, which need Rosetta. `SUPALIGHT_BIN` points the suite at another build:

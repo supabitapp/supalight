@@ -54,7 +54,7 @@ priv fn image_items(i: Image) -> Vec<MenuItem> {
 
 priv fn volume_items(volume: Volume) -> Vec<MenuItem> {
     let items = [MenuItem { label: "Copy Name", msg: .Some(.Copy { text: volume.name.clone() }) }]
-    if VOLUME_BROWSER_AVAILABLE { items.push(MenuItem { label: "Browse Files", msg: .Some(.BrowseVolume { name: volume.name.clone(), made: volume.created.clone() }) }) }
+    items.push(MenuItem { label: "Browse Files", msg: .Some(.BrowseVolume { name: volume.name.clone(), made: volume.created.clone() }) })
     items.push(MenuItem { label: "Delete…", msg: .Some(.Ask { target: .Volume { name: volume.name.clone(), made: volume.created.clone() } }), rule: true, danger: true })
     items
 }

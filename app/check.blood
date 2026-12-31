@@ -38,6 +38,39 @@ priv fn scratch(s: supalight.app.State) -> supalight.app.Target {
 
 priv fn is_running(s: supalight.app.State, name: str) -> bool { match named(s, name) { .Some(c) => c.running(), .None => false } }
 
+priv fn read_volume(mut s: supalight.app.State, mut jobs: supalight.app.VolumeJobs, step: str, done: |supalight.app.VolumeBrowser| -> bool) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Unmet } {
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 15000000000 {
+        let _ = supalight.app.drive_volume(mut s, mut jobs)
+        let .Some(b) = s.browser else { fail Unmet { step: step.clone(), problem: "browser closed" } }
+        if b.notice is .Failed { text } { fail Unmet { step: step.clone(), problem: text.clone() } }
+        if done(b) {
+            std.sys.Stdio.eprintln("$step: ${(std.sys.Clock.now() - started) / 1000000} ms")
+            return
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+    fail Unmet { step: step.clone(), problem: "timed out" }
+}
+
+priv fn browse(mut s: supalight.app.State) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.desktop.Host } fails { Unmet } {
+    let jobs = supalight.app.VolumeJobs {}
+    defer supalight.app.close_volume(move jobs)
+    assert supalight.app.drive_volume(mut s, mut jobs) && s.browser is .Some(b) && b.gate == .Asking
+    supalight.app.update_volume(mut s, .Allow)
+    read_volume(mut s, mut jobs, "unattached volume listed") { b => b.listed && std.slice.any(b.entries, { e => e.name == "folder" }) }?
+    supalight.app.update_volume(mut s, .Go { path: "/folder" })
+    read_volume(mut s, mut jobs, "volume folder opened") { b => b.path == "/folder" && std.slice.any(b.entries, { e => e.name == "test.txt" }) }?
+    supalight.app.update_volume(mut s, .Open { path: "/folder/test.txt" })
+    read_volume(mut s, mut jobs, "volume text previewed") { b => b.pane == .Text && b.doc.text.text == "sample\n" }?
+    let to = "${s.home}/downloaded file.txt"
+    let .Some(browser) = std.mem.replace(mut s.browser, .None) else { fail Unmet { step: "download", problem: "browser closed" } }
+    browser.save = .Some(supalight.app.VolumeSave { path: "/folder/test.txt", to: to.clone() })
+    s.browser = .Some(move browser)
+    read_volume(mut s, mut jobs, "volume file downloaded") { b => b.notice is .Saved { .. } }?
+    assert (std.sys.Fs.read_text(to) ?? "") == "sample\n"
+}
+
 pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unmet } {
     provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Live } {
         let s = supalight.app.State { home: std.os.env("SUPALIGHT_HOME")? }
@@ -47,6 +80,10 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         until(mut s, mut child, "engine started and containers listed") { s => s.loaded }?
         let .Some(web) = named(s, "shop-web-1") else { fail Unmet { step: "find shop-web-1", problem: "missing" } }
         until(mut s, mut child, "compose project running") { s => is_running(s, "shop-web-1") && is_running(s, "shop-db-1") }?
+        supalight.app.update(mut s, .Project { name: "shop", logs: true }, mut child)
+        until(mut s, mut child, "combined logs include both services") { s =>
+            std.slice.any(s.logs, { line => line.contains("Database ready") }) && std.slice.any(s.logs, { line => line.contains("GET / 200") })
+        }?
         supalight.app.update(mut s, .Open { id: web.id.clone() }, mut child)
         until(mut s, mut child, "logs shown") { s => s.logs.len() > 2 && s.logs[s.logs.len() - 1].contains("GET / 200") }?
         let seen = s.logs_rev
@@ -67,16 +104,76 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         until(mut s, mut child, "stats resume after start") { s => std.slice.any(s.stats.samples, { sample => sample.at > last && sample.cpu.is_some() }) }?
         supalight.app.update(mut s, .Back, mut child)
         assert !s.asks(.Stats { id: web.id.clone() }) && s.stats.samples.is_empty()
+        assert s.project is .Some(p) && p.name == "shop" && !p.logs
+        supalight.app.update(mut s, .Back, mut child)
+        assert s.project.is_none()
         supalight.app.update(mut s, .Show { section: .Images }, mut child)
         until(mut s, mut child, "images listed") { s => s.images.len() >= 2 }?
+        let http = ""
+        for image in s.images { if image.name() == "local/app-http:latest" { http = image.id.clone() } }
+        if http == "" { fail Unmet { step: "find HTTP image", problem: "missing" } }
+        let port = std.os.env("APP_CHECK_PORT")?
+        supalight.app.update(mut s, .Image { id: move http, page: .Run }, mut child)
+        until(mut s, mut child, "HTTP image inspected") { s => s.image is .Some(i) && i.info.is_some() }?
+        supalight.app.update(mut s, .Input { field: .Name, text: "published" }, mut child)
+        supalight.app.update(mut s, .Input { field: .Host, text: port.clone() }, mut child)
+        supalight.app.update(mut s, .Input { field: .Guest, text: "8000" }, mut child)
+        supalight.app.update(mut s, .RunImage, mut child)
+        until(mut s, mut child, "port published on loopback only") { s =>
+            named(s, "published") is .Some(c) && c.running() && c.published() == ["127.0.0.1:$port"]
+        }?
+        let probe = std.sys.command("/usr/bin/curl")
+        probe.args = ["--noproxy", "*", "-fsS", "--max-time", "3", "--retry", "5", "--retry-all-errors", "--retry-delay", "1", "http://127.0.0.1:$port/"]
+        let result = std.sys.Process.run(probe)?
+        assert result.status == .Code(0) && std.text.from_utf8_lossy(result.stdout).contains("Directory listing")
+        let .Some(server) = named(s, "published") else { fail Unmet { step: "find HTTP server", problem: "missing" } }
+        supalight.app.update(mut s, .Ask { target: .Containers { ids: [server.id.clone()], name: "published" } }, mut child)
+        supalight.app.update(mut s, .Delete, mut child)
+        until(mut s, mut child, "removed published container") { s => named(s, "published").is_none() }?
+        supalight.app.update(mut s, .Show { section: .Images }, mut child)
         let used = ""
         for i in s.images { if i.name() == "alpine:3.23" { used = i.id.clone() } }
+        supalight.app.update(mut s, .Image { id: used.clone(), page: .Details }, mut child)
+        until(mut s, mut child, "image layers and history loaded") { s =>
+            s.image is .Some(i) && i.info is .Some(info) && info.root is .Some(root) && root.layers is .Some(layers) && !layers.is_empty()
+                && i.history is .Some(steps) && !steps.is_empty()
+        }?
+        supalight.app.update(mut s, .ImagePage { page: .Run }, mut child)
+        supalight.app.update(mut s, .Input { field: .Name, text: "from-image" }, mut child)
+        supalight.app.update(mut s, .RunImage, mut child)
+        until(mut s, mut child, "image ran its default command") { s => named(s, "from-image") is .Some(c) && c.status.starts_with("Exited (0)") }?
+        supalight.app.update(mut s, .Show { section: .Images }, mut child)
         supalight.app.update(mut s, .Ask { target: .Image { id: used.clone(), name: "alpine:3.23" } }, mut child)
         supalight.app.update(mut s, .Delete, mut child)
         until(mut s, mut child, "deleting an image in use is refused") { s => s.problem.contains("container") }?
         supalight.app.update(mut s, .Dismiss, mut child)
+        supalight.app.update(mut s, .Show { section: .Networks }, mut child)
+        until(mut s, mut child, "network list loaded") { s => std.slice.any(s.networks, { n => n.name == "shop_default" }) }?
+        let network = ""
+        for n in s.networks { if n.name == "shop_default" { network = n.id.clone() } }
+        supalight.app.update(mut s, .InspectNetwork { id: move network }, mut child)
+        until(mut s, mut child, "network members loaded") { s => std.slice.any(s.members, { text => text.contains("shop-web-1") }) }?
+        supalight.app.update(mut s, .Input { field: .Network, text: "app-check" }, mut child)
+        supalight.app.update(mut s, .AddNetwork, mut child)
+        until(mut s, mut child, "created bridge") { s => std.slice.any(s.networks, { n => n.name == "app-check" }) }?
+        let bridge = ""
+        for n in s.networks { if n.name == "app-check" { bridge = n.id.clone() } }
+        supalight.app.update(mut s, .Ask { target: .Network { id: move bridge, name: "app-check" } }, mut child)
+        supalight.app.update(mut s, .Delete, mut child)
+        until(mut s, mut child, "deleted bridge") { s => !std.slice.any(s.networks, { n => n.name == "app-check" }) }?
+        supalight.app.update(mut s, .Show { section: .Storage }, mut child)
+        until(mut s, mut child, "measured image storage") { s => s.disk is .Some(d) && d.images > 0 }?
+        for cache in [false, true] {
+            supalight.app.update(mut s, .Ask { target: .Prune { cache } }, mut child)
+            supalight.app.update(mut s, .Delete, mut child)
+            until(mut s, mut child, if cache { "build cache cleaned" } else { "dangling images cleaned" }) { s => s.cleanup != "" && !s.asks(.Disk) }?
+        }
         supalight.app.update(mut s, .Show { section: .Volumes }, mut child)
         until(mut s, mut child, "volumes listed") { s => s.uses_volume("shop_orders") && !s.uses_volume("scratch") && s.volumes.len() == 2 }?
+        let .Volume { name, made } = scratch(s) else { fail Unmet { step: "find volume", problem: "missing" } }
+        supalight.app.update(mut s, .BrowseVolume { name: move name, made: move made }, mut child)
+        browse(mut s)?
+        supalight.app.update(mut s, .Back, mut child)
         supalight.app.update(mut s, .Ask { target: scratch(s) }, mut child)
         let replace = std.sys.command("/bin/sh")
         replace.args = ["-c", "sleep 1.1; docker volume rm scratch && docker volume create scratch"]
@@ -94,10 +191,26 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         supalight.app.update(mut s, .Delete, mut child)
         until(mut s, mut child, "container deleted") { s => named(s, "one-off").is_none() }?
         assert s.problem == ""
+        supalight.app.update(mut s, .Show { section: .Settings }, mut child)
+        s.focused = true
+        let _ = supalight.app.drive_settings(mut s)
+        assert s.preferences.report is .Some(initial) && !initial.pending
+        supalight.app.update(mut s, .SettingsAction { action: .Cpus { count: 2 } }, mut child)
+        supalight.app.update(mut s, .SettingsAction { action: .Memory { mib: 2048 } }, mut child)
+        supalight.app.update(mut s, .SettingsAction { action: .Sync { mode: "full" } }, mut child)
+        supalight.app.update(mut s, .SettingsAction { action: .Save }, mut child)
+        let _ = supalight.app.drive_settings(mut s)
+        assert s.preferences.report is .Some(saved) && saved.pending && saved.chosen.sync == "full"
         supalight.app.update(mut s, .Power, mut child)
         until(mut s, mut child, "engine stopped") { s => s.engine is .Stopped && s.containers.is_empty() }?
         supalight.app.update(mut s, .Power, mut child)
+        let _ = supalight.app.drive_settings(mut s)
         until(mut s, mut child, "engine started again") { s => s.loaded }?
+        let _ = supalight.app.drive_settings(mut s)
+        assert s.preferences.report is .Some(applied) && !applied.pending && applied.chosen.cpus == 2 && applied.chosen.memory == 2048 && applied.chosen.sync == "full"
+        supalight.app.update(mut s, .SettingsAction { action: .Reset }, mut child)
+        let _ = supalight.app.drive_settings(mut s)
+        assert s.preferences.report is .Some(reset) && reset.chosen.sync_from == .Default
         supalight.app.update(mut s, .Power, mut child)
         until(mut s, mut child, "engine stopped again") { s => s.engine is .Stopped }?
         s.home = "/dev/null/nowhere"

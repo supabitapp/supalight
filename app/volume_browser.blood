@@ -1,7 +1,5 @@
 namespace supalight.app
 
-const VOLUME_BROWSER_AVAILABLE: bool = true
-
 @derive(Copy, Eq) pub enum VolumeGate { Checking, Asking, Open }
 
 pub enum VolumeNotice { None, Failed { text: str }, Saved { to: str } }

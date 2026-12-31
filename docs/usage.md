@@ -27,6 +27,18 @@ Open a container to switch between five tabs.
 
 The Files tab also works with stopped containers and images without a shell. In either case, start a container with a shell to save through a symbolic link. Save your changes before quitting. If you quit again after the warning, Supalight discards unsaved edits.
 
+## Projects and resources
+
+These controls are available when you [build from source](development.md#build). The 0.2.0 download includes the five container tabs above.
+
+- **Containers** → click a Compose project name. Start or stop its services, open a container, or choose **Combined logs** to follow messages from multiple services in time order. Each line identifies its source.
+- **Images** → click an image to see its configuration and layers. **History** shows the build steps. **Run** creates a container using the image’s default command. Leave the name blank for an automatic name. To publish a TCP port on this Mac only, enter the Mac port and the port the server listens on inside the container.
+- **Volumes** → open a volume, then choose **Browse files**. You can preview text files up to 1 MB and download individual files, even if no container uses the volume. Supalight mounts the volume read-only in a temporary container without network access.
+- **Networks** (**⌘4**) → expand a network to see connected containers and their addresses. Create a bridge by name or remove an unused network. Docker keeps the built-in networks.
+- **Disk usage** (**⌘5**) → compare image layers, containers, volumes and build cache. Confirm each cleanup separately. Removing dangling images leaves tagged images in place. Clearing unused build cache can slow the next build. Neither action removes volumes.
+
+The menu bar shows the running container count. Use its menu to open Supalight or start and stop the engine. Stopping the engine interrupts running containers.
+
 ## Docker CLI and context
 
 Supalight includes the Docker CLI, Compose, Buildx and the macOS Keychain helper. It appends `~/.supalight/bin` to `PATH` for zsh, bash and fish. Add it manually for other shells. Missing plugin links go in `~/.docker/cli-plugins` by default.
@@ -103,14 +115,16 @@ The VM returns memory and unused disk space to macOS on sleep or shutdown. Image
 
 ## Settings
 
-Stop the engine before changing settings. Running and sleeping instances keep their startup values.
+In a build from source, press **⌘,** to save CPU, memory and disk sync preferences for both the app and the CLI. Run `supalight settings` to see which values will apply, or `supalight settings reset` to clear saved preferences. Environment variables take precedence.
+
+Running and sleeping instances keep their startup values. Stop and start the engine to apply a change. For example, to set a 4 GiB memory limit for one start, run
 
 ```sh
 supalight stop
 SUPALIGHT_MEMORY_MIB=4096 supalight start
 ```
 
-Set variables in your shell profile for future command-line starts. Launching from Finder uses the defaults.
+Set variables in your shell profile for future command-line starts. Apps launched from Finder do not read your shell profile.
 
 | Variable | Default | Effect |
 | --- | --- | --- |

@@ -9,16 +9,32 @@ priv fn note(mut p: Probe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
     move cmds
 }
 
-priv fn press(s: State, path: [str]) -> Vec<Msg> {
+priv fn deliver(s: State, event: ui.Input) -> Vec<Msg> {
     let probe = Probe { s: s.clone(), sent: [] }
     let scene = ui.Scene.open<Msg>(256, 860.0, 560.0)
     let shell = ui.FakeShell {}
     let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
-    let id = ui.key("window")
-    for part in path { id = id.child(part) }
-    scene.input_with(mut probe, .Activate { id }, paint, note)
+    scene.input_with(mut probe, event, paint, note)
     let Probe { sent, .. } = move probe
     sent
+}
+
+priv fn press(s: State, path: [str]) -> Vec<Msg> {
+    let id = ui.key("window")
+    for part in path { id = id.child(part) }
+    deliver(s, .Activate { id })
+}
+
+test "sidebar shortcuts respect an open confirmation" {
+    let s = preview.sample(false)
+    let shortcuts: [(u32, Section); 3] = [('4', .Networks), ('5', .Storage), (',', .Settings)]
+    for (ch, target) in shortcuts {
+        let sent = deliver(s, .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } })
+        assert sent.len() == 1 && sent[0] is .Show { section } && section == target
+        s.asking = .Some(.Containers { ids: ["web"], name: "web" })
+        assert deliver(s, .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }).is_empty()
+        s.asking = .None
+    }
 }
 
 test "a row opens the container and its buttons act on it" {
@@ -146,4 +162,27 @@ test "log display choices follow navigation but searches and pause stay local" {
     s.reset_detail(.Some("web"), .Logs)
     assert s.log_view.stamps && s.log_view.clip && s.log_view.only
     assert !s.log_view.paused && s.log_view.matches.is_empty() && !s.log_view.filters()
+}
+
+test "project headers, merged logs and image rows open the matching detail" {
+    let s = preview.sample(true)
+    let group = press(s, ["root", "content", "list", "group-shop"])
+    assert group.len() == 1 && group[0] is .Project { name, logs } && name == "shop" && !logs
+    let feed = press(s, ["root", "content", "list", "group-shop", "logs"])
+    assert feed.len() == 1 && feed[0] is .Project { name, logs } && name == "shop" && logs
+    s.section = .Images
+    let image = press(s, ["root", "content", "list", "sha256:node"])
+    assert image.len() == 1 && image[0] is .Image { id, page } && id == "sha256:node" && page == .Details
+    assert press(s, ["root", "sidebar", "Networks"])[0] is .Show { section } && section == .Networks
+    assert press(s, ["root", "sidebar", "Disk usage"])[0] is .Show { section } && section == .Storage
+}
+
+test "volume rows identify the exact volume and settings are available while stopped" {
+    let s = preview.sample(false)
+    s.section = .Volumes
+    let row = press(s, ["root", "content", "list", "scratch"])
+    assert row.len() == 1 && row[0] is .BrowseVolume { name, made } && name == "scratch" && made == "2026-12-30T22:41:00Z"
+    s.engine = .Stopped
+    let settings = press(s, ["root", "sidebar", "Settings"])
+    assert settings.len() == 1 && settings[0] is .Show { section } && section == .Settings
 }

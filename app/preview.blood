@@ -32,8 +32,60 @@ fn sample(dark: bool) -> supalight.app.State {
     s
 }
 
+priv fn resources(mut s: supalight.app.State, name: str) {
+    if name == "project" || name == "combined" {
+        s.project = .Some(supalight.app.Project { name: "shop", logs: name == "combined" })
+        if name == "combined" {
+            s.receive(.ProjectLogs { project: "shop", id: "api" }, answer("2026-12-30T23:10:07.100Z Listening on :3000\n2026-12-30T23:10:09.120Z GET /orders 200\n"))
+            s.receive(.ProjectLogs { project: "shop", id: "db" }, answer("2026-12-30T23:10:06.100Z Ready for connections\n"))
+        }
+    }
+    if name == "image" || name == "history" || name == "run" {
+        s.section = .Images
+        let image = s.images[0]
+        s.image = .Some(supalight.app.ImagePanel {
+            id: image.id.clone(), title: image.name(), size: image.size
+            page: if name == "run" { .Run } else if name == "history" { .History } else { .Details }
+        })
+        s.receive(.ImageInfo { id: "sha256:node" }, answer(r#"{"Architecture":"arm64","Os":"linux","Config":{"Entrypoint":["docker-entrypoint.sh"],"Cmd":["node"],"WorkingDir":"/app"},"RootFS":{"Layers":["sha256:e74975891812079bf71c870c65d949f23499399a9347ff0154c225fd8abdd498","sha256:8137492969fde46c6ccb1c87d024c0716b70509df9867ffa60683fcc521c57c4"]}}"#))
+        s.receive(.ImageHistory { id: "sha256:node" }, answer(r#"[{"CreatedBy":"CMD [\"node\"]","Size":0,"Created":1797408000},{"CreatedBy":"COPY docker-entrypoint.sh /usr/local/bin/","Size":388,"Created":1797407998},{"CreatedBy":"WORKDIR /app","Size":0,"Created":1797407997}]"#))
+    }
+    if name == "volume" {
+        s.section = .Volumes
+        s.browser = .Some(supalight.app.VolumeBrowser {
+            name: "shop_db", made: "2026-12-01T09:30:00Z", gate: .Open, listed: true
+            entries: [
+                supalight.app.FileEntry { name: "base", kind: .Folder }
+                supalight.app.FileEntry { name: "global", kind: .Folder }
+                supalight.app.FileEntry { name: "pg_wal", kind: .Folder }
+                supalight.app.FileEntry { name: "PG_VERSION", kind: .File, size: .Some(3) }
+                supalight.app.FileEntry { name: "postgresql.conf", kind: .File, size: .Some(31520) }
+            ]
+        })
+    }
+    if name == "settings" {
+        s.section = .Settings
+        s.preferences.report = .Some(supalight.app.SettingsReport {
+            chosen: supalight.app.ChosenSettings { cpus: 6, cpus_from: .Saved, memory: 8192, memory_from: .Default, sync: "fsync", sync_from: .Default }
+            cores: 12, physical: 32768, pending: false
+            disk: .Some(supalight.app.DataDisk { used: 8500000000, limit: 274877906944 })
+        })
+    }
+    if name == "networks" {
+        s.section = .Networks
+        s.receive(.Networks, answer(r#"[{"Id":"first","Name":"bridge","Driver":"bridge","Scope":"local"},{"Id":"second","Name":"host","Driver":"host","Scope":"local"},{"Id":"third","Name":"none","Driver":"null","Scope":"local"},{"Id":"fourth","Name":"shop_default","Driver":"bridge","Scope":"local","Labels":{"com.docker.compose.project":"shop"},"IPAM":{"Config":[{"Subnet":"172.18.0.0/16","Gateway":"172.18.0.1"}]}}]"#))
+        s.network_id = "fourth"
+        s.receive(.NetworkInfo { id: "fourth" }, answer(r#"{"Containers":{"api":{"Name":"shop-api-1","IPv4Address":"172.18.0.2/16"},"web":{"Name":"shop-web-1","IPv4Address":"172.18.0.3/16"}}}"#))
+    }
+    if name == "storage" {
+        s.section = .Storage
+        let _ = s.receive(.Disk, answer(r#"{"LayersSize":3251222000,"Images":[{"RepoTags":["node:22-slim"],"Size":229000000,"Containers":2},{"RepoTags":null,"Size":45400000,"SharedSize":3200000,"Containers":0}],"Containers":[{"SizeRw":21138142}],"Volumes":[{"UsageData":{"Size":1458500000}}],"BuildCache":[{"Size":421000000,"InUse":false}]}"#))
+    }
+}
+
 priv fn screen(name: str, dark: bool) -> supalight.app.State {
     let s = sample(dark)
+    resources(mut s, name)
     if name == "images" { s.section = .Images }
     if name == "volumes" { s.section = .Volumes }
     if name == "empty" { s.containers.clear() }

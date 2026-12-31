@@ -184,7 +184,7 @@ priv fn project_row(s: State, l: Look, mut v: ui.View<Msg>, project: str, member
 priv fn stored(s: State, l: Look, mut v: ui.View<Msg>, key: str, name: str, note: str, used: bool, on: Subject, move target: Target) {
     let room = v.width() - SIDEBAR - 182.0
     v.row(key, ui.Box { style: row_style(s, l, mut v, on, true), h: .Fixed { pt: if note == "" { 42.0 } else { 50.0 } }, gap: 12.0, align: .Center }) { mut v =>
-        if VOLUME_BROWSER_AVAILABLE && on is .Volume { name: volume, made } { v.on_click(.BrowseVolume { name: volume.clone(), made: made.clone() }) }
+        if on is .Volume { name: volume, made } { v.on_click(.BrowseVolume { name: volume.clone(), made: made.clone() }) }
         if on is .Image { id } { v.on_click(.Image { id: id.clone(), page: .Details }) }
         name_and_note(l, mut v, name, note, room)
         if used { words(mut v, "use", "In use", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
