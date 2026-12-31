@@ -19,7 +19,6 @@ priv struct Machine { priv raw: u64 }
 priv enum Step { Stay, Arm, Ask, Part }
 
 priv extern service Adapter {
-    fn unix_socket(fd: i32) -> bool = "sl_unix_socket"
     fn run(config: Configuration, mut life: Life, api: i32, stop: i32, home: [u8], host_ports: [u8]) -> bool = "sl_run"
     @objc("listen") fn listen(machine: Machine)
     @objc("part") fn part(machine: Machine)
@@ -133,12 +132,7 @@ pub fn vm_failed(mut life: Life) {
 
 @export("sl_sleeping")
 pub fn sleeping(life: Life) -> bool {
-    life.sleeping
-}
-
-@export("sl_wakeable")
-pub fn wakeable(life: Life) -> bool {
-    life.code() == 2
+    life.sleeping && !life.failed
 }
 
 priv fn serving(idle: u32) -> Life {

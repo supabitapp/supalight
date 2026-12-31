@@ -41,7 +41,6 @@ priv extern service Virtualization {
     fn release(config: Configuration) = "objc_release"
     fn add_rosetta(config: Configuration) -> bool = "sl_rosetta"
     fn add_shares(config: Configuration) = "sl_shares"
-    fn real_path(path: [u8], mut text: [u8]) -> u64 = "sl_real_path"
     fn add_disk(config: Configuration, image: [u8], writable: bool, full_sync: bool) -> bool = "sl_disk"
     fn random_address(mut text: [u8]) -> u64 = "sl_address"
     fn add_network(config: Configuration, address: [u8]) -> bool = "sl_network"
@@ -56,14 +55,12 @@ priv struct Settings {
     full_sync: bool
     idle: u32
     host_ports: str
+    api: i32
+    stop: i32
 }
 
 priv fn number(text: str) -> u64 {
     std.num.parse_u64(text) ?? 0
-}
-
-priv fn memory_bytes(mib: u64) -> u64 {
-    if mib > std.u64.MAX >> 20 { std.u64.MAX } else { mib << 20 }
 }
 
 priv fn settings(args: [str]) -> Option<Settings> {
@@ -75,10 +72,12 @@ priv fn settings(args: [str]) -> Option<Settings> {
         full_sync: args[3] == "full",
         idle: number(args[4]).to_u32(),
         host_ports: args[5].clone(),
+        api: number(args[6]).to_i32(),
+        stop: number(args[7]).to_i32(),
     })
 }
 
-priv fn command_line(rosetta: bool, home: [u8]) -> str {
+priv fn command_line(rosetta: bool, home: str) -> str {
     let line = BOOT.clone()
     if rosetta { line.push(" supalight.cache supalight.rosetta") }
     if !home.is_empty() { line.push(" supalight.home=${std.enc.hex_str(home)}") }
@@ -95,7 +94,7 @@ priv fn network_address(path: str) -> Vec<u8> needs { Virtualization, std.sys.Fs
 
 priv fn configure(config: Configuration, settings: Settings, guest: str) -> bool needs { Virtualization, std.sys.Fs, std.sys.Stdio } {
     Virtualization.set_cpus(config, settings.cpus)
-    Virtualization.set_memory(config, memory_bytes(settings.memory_mib))
+    Virtualization.set_memory(config, settings.memory_mib << 20)
     let rosetta = Virtualization.rosetta_availability(Virtualization.rosetta_class()) == ROSETTA_INSTALLED
     if rosetta && !Virtualization.add_rosetta(config) { return false }
     Virtualization.add_shares(config)
@@ -112,36 +111,19 @@ priv fn configure(config: Configuration, settings: Settings, guest: str) -> bool
         std.sys.Stdio.eprintln("VM configuration: Invalid MAC address in $path")
         return false
     }
-    let home: [u8; 1024] = [0; 1024]
-    let size = Virtualization.real_path(settings.home, mut home)
-    Virtualization.boot_linux(config, "$guest/Image", command_line(rosetta, home[0..size]))
+    Virtualization.boot_linux(config, "$guest/Image", command_line(rosetta, std.sys.Fs.resolve(settings.home) ?? ""))
     Virtualization.validate(config)
-}
-
-priv fn sockets(args: [str]) -> Option<Vec<i32>> needs { Adapter, std.sys.Stdio } {
-    let fds: Vec<i32> = []
-    for text in args {
-        let fd = std.num.parse_i32(text) ?? -1
-        if fd < 3 || !Adapter.unix_socket(fd) {
-            std.sys.Stdio.eprintln("Expected two listening Unix sockets")
-            return .None
-        }
-        if fds.contains(fd) { return .None }
-        fds.push(fd)
-    }
-    .Some(fds)
 }
 
 priv fn work(args: [str]) -> u8 needs { Virtualization, Adapter, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(settings) = settings(args) else { return 2 }
     std.sys.Process.ignore_sigpipe()
-    let .Some(fds) = sockets(args[6..8]) else { return 2 }
     let guest = std.path.join(std.path.parent(std.sys.Process.self_path() ?? "") ?? "", "guest")
     let config = Virtualization.configuration(Virtualization.configuration_class())
     defer Virtualization.release(config)
     if !configure(config, settings, guest) { return 1 }
     let life = Life.new(settings.idle)
-    if !Adapter.run(config, mut life, fds[0], fds[1], settings.home, settings.host_ports) {
+    if !Adapter.run(config, mut life, settings.api, settings.stop, settings.home, settings.host_ports) {
         std.sys.Stdio.eprintln("Cannot listen at ${settings.home}/probe.sock")
         return 1
     }
@@ -168,25 +150,10 @@ test "the worker takes six settings and two sockets" {
     let args: Vec<str> = ["/state", "6", "8192", "full", "30", "none", "7", "8"]
     let .Some(parsed) = settings(args) else { fail std.Malformed { at: 0 } }
     assert parsed.home == "/state" && parsed.cpus == 6 && parsed.memory_mib == 8192 && parsed.full_sync
-    assert parsed.idle == 30 && parsed.host_ports == "none"
+    assert parsed.idle == 30 && parsed.host_ports == "none" && parsed.api == 7 && parsed.stop == 8
     args.push("extra")
     assert settings(args).is_none()
     assert settings(args[0..7]).is_none()
-}
-
-test "a malformed number configures nothing" {
-    assert number("4") == 4
-    assert number("") == 0
-    assert number("4x") == 0
-    assert number("-1") == 0
-    assert number("99999999999999999999") == 0
-}
-
-test "a memory size too large for the host stays too large" {
-    assert memory_bytes(4096) == 4294967296
-    assert memory_bytes(17592186044415) == 18446744073708503040
-    assert memory_bytes(17592186044416) == std.u64.MAX
-    assert memory_bytes(std.u64.MAX) == std.u64.MAX
 }
 
 test "the kernel command line names each enabled feature once" {

@@ -38,8 +38,7 @@ void sl_udp(int fd, VZVirtioSocketConnection *lease) {
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity));
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &capacity, sizeof(capacity));
     dispatch_queue_t queue = dispatch_get_main_queue();
-    dispatch_io_t channel = dispatch_io_create(DISPATCH_IO_STREAM, lease.fileDescriptor, queue, ^(int error) {
-        (void)error;
+    dispatch_io_t channel = dispatch_io_create(DISPATCH_IO_STREAM, lease.fileDescriptor, queue, ^(int __unused error) {
         [lease close];
     });
     dispatch_io_set_low_water(channel, 1);
@@ -50,9 +49,7 @@ void sl_udp(int fd, VZVirtioSocketConnection *lease) {
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
     dispatch_io_read(channel, 0, SIZE_MAX, queue, ^(bool done, dispatch_data_t data, int error) {
         if (data) {
-            dispatch_data_apply(data, ^bool(dispatch_data_t region, size_t offset, const void *buffer, size_t size) {
-                (void)region;
-                (void)offset;
+            dispatch_data_apply(data, ^bool(dispatch_data_t __unused region, size_t __unused offset, const void *buffer, size_t size) {
                 [input appendBytes:buffer length:size];
                 return true;
             });
@@ -77,9 +74,7 @@ void sl_udp(int fd, VZVirtioSocketConnection *lease) {
             size_t count = sizeof(packet.header) + size;
             dispatch_data_t data = dispatch_data_create(&packet, count, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
             pending += count;
-            dispatch_io_write(channel, 0, data, queue, ^(bool done, dispatch_data_t remaining, int error) {
-                (void)remaining;
-                (void)error;
+            dispatch_io_write(channel, 0, data, queue, ^(bool done, dispatch_data_t __unused remaining, int __unused error) {
                 if (done) pending -= count;
             });
         }

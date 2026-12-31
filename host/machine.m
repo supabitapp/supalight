@@ -18,7 +18,6 @@ void sl_idle_answered(struct sl_life *life, Machine *machine, uint64_t generatio
 void sl_stop_requested(struct sl_life *life, Machine *machine);
 void sl_vm_failed(struct sl_life *life);
 bool sl_sleeping(const struct sl_life *life);
-bool sl_wakeable(const struct sl_life *life);
 
 enum { SL_PROBES = 8, SL_QUEUE = 128, SL_ANSWER = 8184 };
 static const char SL_PING[] = "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -199,8 +198,7 @@ static NSUInteger answerEnd(NSData *reply) {
 }
 
 - (void)listen {
-    __weak Machine *weak = self;
-    self.listener = sl_listen(self.api, dispatch_get_main_queue(), ^(int client) { [weak accept:client]; });
+    self.listener = sl_listen(self.api, dispatch_get_main_queue(), ^(int client) { [self accept:client]; });
 }
 
 - (void)part {
@@ -231,14 +229,6 @@ static NSUInteger answerEnd(NSData *reply) {
     }];
 }
 
-- (void)idleElapsed {
-    sl_idle_elapsed(self.life, self);
-}
-
-- (void)stopRequested {
-    sl_stop_requested(self.life, self);
-}
-
 - (void)waitForRelay:(int)stop {
     if (!self.device) return;
     [self.device connectToPort:2375 completionHandler:^(VZVirtioSocketConnection *socket, NSError *__unused error) {
@@ -249,10 +239,9 @@ static NSUInteger answerEnd(NSData *reply) {
             return;
         }
         [socket close];
-        __weak Machine *weak = self;
         self.control = sl_listen(stop, dispatch_get_main_queue(), ^(int client) {
-            VZVirtioSocketConnection *channel = weak.shutdownChannel;
-            [weak stopRequested];
+            VZVirtioSocketConnection *channel = self.shutdownChannel;
+            sl_stop_requested(self.life, self);
             sl_ready(client, DISPATCH_SOURCE_TYPE_READ, ^{
                 char request;
                 if (channel && read(client, &request, 1) == 1 && request == 'F' &&
@@ -261,11 +250,11 @@ static NSUInteger answerEnd(NSData *reply) {
             });
         });
         self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        dispatch_source_set_event_handler(self.timer, ^{ [weak idleElapsed]; });
+        dispatch_source_set_event_handler(self.timer, ^{ sl_idle_elapsed(self.life, self); });
         dispatch_resume(self.timer);
         self.node = [self served];
         self.probing = [NSMutableSet set];
-        self.prober = sl_listen(self.status, dispatch_get_main_queue(), ^(int client) { [weak probe:client]; });
+        self.prober = sl_listen(self.status, dispatch_get_main_queue(), ^(int client) { [self probe:client]; });
         sl_relay_ready(self.life, self);
     }];
 }
@@ -282,12 +271,6 @@ static NSUInteger answerEnd(NSData *reply) {
     self.device = nil;
 }
 @end
-
-bool sl_unix_socket(int fd) {
-    struct sockaddr_un address;
-    socklen_t size = sizeof(address);
-    return getsockname(fd, (struct sockaddr *)&address, &size) == 0 && address.sun_family == AF_UNIX;
-}
 
 static int statusSocket(NSString *home, int backlog) {
     const char *path = [home stringByAppendingPathComponent:@"probe.sock"].fileSystemRepresentation;
@@ -333,7 +316,7 @@ bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api
     }];
     CFRunLoopRun();
     if ([socketNode(endpoint) isEqual:owned]) {
-        if (sl_wakeable(life)) close(statusSocket(home, 0));
+        if (sl_sleeping(life)) close(statusSocket(home, 0));
         else unlink(endpoint.fileSystemRepresentation);
     }
     [delegate finish];

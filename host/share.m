@@ -118,11 +118,6 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     dispatch_resume(incoming);
 }
 
-- (void)forget {
-    [_known removeAllObjects];
-    [_listed removeAllObjects];
-}
-
 - (void)leave {
     dispatch_source_cancel(_incoming);
     [_guest close];
@@ -165,7 +160,10 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     BOOL attributes = same && (before.mode != entry.mode || before.owner != entry.owner || before.group != entry.group);
     BOOL first = !reported && !earlier && entry.present;
     entry.told = !first || entry.changed.tv_sec + 2 < time(NULL);
-    if (_known.count >= SL_SHARE_KNOWN) [self forget];
+    if (_known.count >= SL_SHARE_KNOWN) {
+        [_known removeAllObjects];
+        [_listed removeAllObjects];
+    }
     _known[key] = [NSData dataWithBytes:&entry length:sizeof(entry)];
     if (first || (same && folder && !attributes) || !(entry.present || before.present || _behind)) return folder;
     unsigned char intent = SL_SHARE_INTENT;

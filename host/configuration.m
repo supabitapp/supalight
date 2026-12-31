@@ -35,13 +35,6 @@ void sl_shares(VZVirtualMachineConfiguration *config) {
     }
 }
 
-size_t sl_real_path(const uint8_t *path, size_t size, uint8_t *text, size_t capacity) {
-    char real[PATH_MAX];
-    if (!realpath(sl_text(path, size).fileSystemRepresentation, real) || strlen(real) > capacity) return 0;
-    memcpy(text, real, strlen(real));
-    return strlen(real);
-}
-
 bool sl_disk(VZVirtualMachineConfiguration *config, const uint8_t *path, size_t size, bool writable, bool fullSync) {
     NSError *error;
     VZDiskImageStorageDeviceAttachment *disk = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:file(path, size)
