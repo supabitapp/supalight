@@ -6,13 +6,11 @@ ADD --checksum=sha256:8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6
 WORKDIR /linux
 COPY kernel.config /kernel.config
 ENV KBUILD_BUILD_TIMESTAMP="2026-12-23 00:00:00 UTC" KBUILD_BUILD_USER=supalight KBUILD_BUILD_HOST=builder KBUILD_BUILD_VERSION=1 SOURCE_DATE_EPOCH=1797984000 KCFLAGS=-frandom-seed=1797984000
-ARG KERNEL_JOBS=7
 RUN tar -xJf /linux.tar.xz --strip-components=1 && \
     cp /kernel.config .config && make -s olddefconfig && \
     grep -Fxf /kernel.config .config | diff -u /kernel.config - && \
-    sha256sum .config && make -s -j"$KERNEL_JOBS" Image modules && \
-    make -s INSTALL_MOD_STRIP=1 modules_install && \
-    rm /lib/modules/*/build && install -Dm644 arch/arm64/boot/Image /boot/Image
+    make -s -j7 Image modules && \
+    make -s INSTALL_MOD_STRIP=1 modules_install && rm /lib/modules/*/build
 COPY Kbuild flow.c refresh.c share.h /src/
 RUN make -s M=/src modules && strip --strip-debug /src/*.ko
 
@@ -25,22 +23,20 @@ FROM scratch AS sysroot
 COPY --from=musl /out/ /
 
 FROM base AS system
-RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq
+RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs curl jq dnsmasq git && \
+    ln -s network /sbin/share && mkdir /rosetta /Users /Volumes /private /var/folders
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
-RUN apk add --no-cache --no-scripts dnsmasq git
-COPY --from=kernel /boot/ /boot/
 COPY --from=kernel /lib/modules/ /lib/modules/
 COPY --from=kernel /src/flow.ko /src/refresh.ko /lib/
 COPY --from=programs --chmod=755 network /sbin/network
-RUN ln -s network /sbin/share
 COPY inittab rosetta.json /etc/
 COPY --chmod=755 boot shutdown lease idle /sbin/
 
-FROM base AS builder
-RUN apk add --no-cache e2fsprogs
+FROM system AS builder
 COPY --from=system / /system/
-COPY assemble /assemble
-RUN sh /assemble
+COPY --from=kernel /linux/arch/arm64/boot/Image /out/Image
+RUN ln -sf /run/resolv.conf /system/etc/resolv.conf && \
+    truncate -s 384M /out/system.ext4 && mkfs.ext4 -q -F -d /system /out/system.ext4
 
 FROM scratch
 COPY --from=builder /out/ /
