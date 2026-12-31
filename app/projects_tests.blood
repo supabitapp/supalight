@@ -1,0 +1,260 @@
+namespace supalight.app
+
+priv const MISSING: str = "HTTP/1.0 404 Not Found\r\n\r\n{\"message\":\"No such container\"}"
+priv const UNREADABLE: str = "HTTP/1.0 501 Not Implemented\r\n\r\n{\"message\":\"logging driver does not support reading\"}"
+
+priv fn combined(name: str) -> State {
+    let s = preview.sample(true)
+    s.project = .Some(Project { name: name.clone(), logs: true })
+    s
+}
+
+priv fn service(id: str, project: str, name: str, title: str, state: str) -> Container {
+    Container { id: id.clone(), names: .Some(["/$name"]), state: state.clone(), status: state.clone(), labels: .Some(Labels { project: project.clone(), service: title.clone() }) }
+}
+
+priv fn project_reply(mut s: State, id: str, raw: [u8]) -> bool {
+    let project = match s.project { .Some(p) => p.name.clone(), .None => "" }
+    s.receive(.ProjectLogs { project: move project, id: id.clone() }, raw)
+}
+
+priv fn finish_request(mut s: State, id: str, raw: [u8]) needs { std.sys.Net } {
+    let .Some(at) = std.slice.find_index(s.calls, { c => c.purpose is .ProjectLogs { id: asked, .. } && asked == id }) else { return }
+    let Call { fd, purpose, .. } = s.calls.remove(at) ?? { return }
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+    let _ = s.receive(purpose, raw)
+}
+
+priv fn serve_logs(listener: std.os.Fd, second: u64) -> str needs { std.os.Libc, std.sys.Net } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    let peer = std.os.unix_accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let request = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(peer, mut request)?
+    let asked = request.to_str()?
+    let id = asked.split("/")[2].clone()
+    if !asked.starts_with("GET /containers/$id/logs?") || !asked.contains("timestamps=1") { fail std.Malformed { at: 0 } }
+    std.sys.Net.send(peer, preview.answer("2026-12-30T23:10:0$second.000000000Z from $id\n"))?
+    id
+}
+
+priv fn asked_for(s: State) -> Vec<str> {
+    let ids: Vec<str> = []
+    for c in s.calls { if c.purpose is .ProjectLogs { id, .. } { ids.push(id.clone()) } }
+    ids
+}
+
+priv fn project_frame(s: State) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(LogProbe { s: s.clone(), sent: [] }, mut shell, ui.OutlineText {}, paint_logs)
+    scene
+}
+
+priv fn pressed(s: State, path: str) -> Vec<Msg> { sent_by(s, .Activate { id: list_node(path) }) }
+
+test "refreshes share one request per service and the replies become one log" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let home = std.r#test.TempDir.new_in("/tmp", "sl")?
+        defer home.close_quiet()
+        let listener = std.os.unix_listen(home.join("docker.sock"), 16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let s = preview.sample(true)
+        s.home = home.path().clone()
+        let child: Option<std.sys.IoChild> = .None
+        defer abandon(move child)
+        update(mut s, .Project { name: "shop", logs: true }, mut child)
+        assert asked_for(s) == ["api", "db", "web", "worker"]
+        refresh_project(mut s)
+        refresh_project(mut s)
+        assert asked_for(s) == ["api", "db", "web", "worker"]
+        let before = s.logs_rev
+        for round in 0..2u64 {
+            for n in 0..4u64 {
+                let id = serve_logs(listener, 9 - n)?
+                let .Some(at) = std.slice.find_index(s.calls, { c => c.purpose is .ProjectLogs { id: open, .. } && open == id }) else { fail std.Malformed { at: n } }
+                assert s.logs_rev == before + if round == 0 { 0 } else { 1 }
+                let fd = s.calls[at].fd
+                while std.slice.any(s.calls, { c => c.fd == fd }) { ready(mut s, fd) }
+            }
+            assert s.calls.is_empty() && s.logs_rev == before + 1
+            assert copied(mut s) == "[worker] from worker\n[web] from web\n[db] from db\n[api] from api"
+            if round == 0 { refresh_project(mut s) }
+        }
+    }
+}
+
+test "lines are ordered by the instant they name, not by their text" {
+    let s = combined("shop")
+    project_reply(mut s, "api", preview.answer("2026-12-30T23:10:07.5Z half\n2026-12-30T23:10:07.500000001Z later\n2026-12-31T06:10:08+07:00 eighth\n"))
+    project_reply(mut s, "db", preview.answer("2026-12-30T23:10:07.123456789Z early\nno stamp\n2026-12-30T23:10:07.5Z tie\n2026-12-30T23:10:09Z ninth\n"))
+    assert copied(mut s) == "[db] early\n[db] no stamp\n[api] half\n[db] tie\n[api] later\n[api] eighth\n[db] ninth"
+}
+
+test "the combined log keeps the newest lines of all services" {
+    let s = combined("shop")
+    let old = std.text.join(["2026-12-30T22:00:${10 + i % 50}.000000000Z old" for i in 0..600u64], "\n")
+    let new = std.text.join(["2026-12-30T23:00:${10 + i / 20}.000000000Z new" for i in 0..900u64], "\n")
+    project_reply(mut s, "api", preview.answer(new))
+    project_reply(mut s, "db", preview.answer(old))
+    assert s.logs.len() == 1000 && s.logs[99].ends_with("[db] old") && s.logs[100].ends_with("[api] new") && s.logs[999].ends_with("[api] new")
+}
+
+test "every line names one service, even when a service has replicas" {
+    let pair = [service("1", "shop", "shop-web-1", "web", "running"), service("2", "shop", "shop-web-2", "web", "running"), service("3", "shop", "database", "db", "running")]
+    assert project_sources("shop", pair) == ["web-1", "web-2", "db"]
+    let swap = [service("1", "shop", "0a1b_shop-web-1", "web", "exited"), service("2", "shop", "shop-web-1", "web", "running")]
+    assert project_sources("shop", swap) == ["0a1b_shop-web-1", "web-1"]
+    let clash = [service("1", "shop", "shop-web-1", "web", "running"), service("2", "shop", "shop-web-2", "web", "running"), service("3", "shop", "other", "web-1", "running")]
+    assert project_sources("shop", clash) == ["shop-web-1", "shop-web-2", "other"]
+    let s = combined("shop")
+    project_reply(mut s, "web", preview.answer("$AT [api] not from api\n"))
+    assert s.logs == ["$AT [web] [api] not from api"]
+    assert split_source(s, log_message(s.logs[0])) == ("web", "[api] not from api")
+}
+
+test "a replaced service brings its own lines and takes the old ones away" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new_in("/tmp", "sl")?
+        defer home.close_quiet()
+        let listener = std.os.unix_listen(home.join("docker.sock"), 16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let s = combined("shop")
+        s.home = home.path().clone()
+        s.containers = arranged([service("api", "shop", "shop-api-1", "api", "running"), service("old", "shop", "shop-web-1", "web", "running")])
+        refresh_project(mut s)
+        finish_request(mut s, "api", preview.answer("2026-12-30T23:10:01Z api\n"))
+        finish_request(mut s, "old", preview.answer("2026-12-30T23:10:02Z old\n"))
+        assert copied(mut s) == "[api] api\n[web] old"
+        refresh_project(mut s)
+        finish_request(mut s, "api", preview.answer("2026-12-30T23:10:01Z api\n"))
+        finish_request(mut s, "old", std.bytes.of_str(MISSING))
+        assert s.calls.is_empty() && copied(mut s) == "[api] api\n[web] old" && s.log_view.feed == .Ready
+        s.containers = arranged([service("api", "shop", "shop-api-1", "api", "running"), service("new", "shop", "shop-web-1", "web", "running")])
+        project_reply(mut s, "old", preview.answer("2026-12-30T23:10:03Z late\n"))
+        assert copied(mut s) == "[api] api\n[web] old"
+        refresh_project(mut s)
+        assert copied(mut s) == "[api] api" && asked_for(s) == ["api", "new"]
+        finish_request(mut s, "api", preview.answer("2026-12-30T23:10:01Z api\n"))
+        finish_request(mut s, "new", preview.answer("2026-12-30T23:10:04Z new\n"))
+        assert copied(mut s) == "[api] api\n[web] new"
+        s.containers.clear()
+        refresh_project(mut s)
+        assert s.logs.is_empty() && s.calls.is_empty()
+    }
+}
+
+test "a service that cannot be read is named without hiding the others" {
+    let s = combined("shop")
+    project_reply(mut s, "api", preview.answer("$AT ready\n"))
+    assert !project_reply(mut s, "db", std.bytes.of_str(UNREADABLE))
+    project_reply(mut s, "web", std.bytes.of_str(UNREADABLE))
+    assert s.log_view.feed == .Refused { reason: "db, web: logging driver does not support reading" }
+    assert copied(mut s) == "[api] ready" && s.problem == ""
+    assert project_frame(s).rect_of(list_node("root/content/refused")).is_some()
+    project_reply(mut s, "api", std.bytes.of_str(UNREADABLE))
+    assert copied(mut s) == "[api] ready"
+    for id in ["api", "db", "web"] { project_reply(mut s, id, preview.answer("$AT ready\n")) }
+    assert s.log_view.feed == .Ready && s.logs.len() == 3
+}
+
+test "a slow service delays the others by one refresh at most" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new_in("/tmp", "sl")?
+        defer home.close_quiet()
+        let listener = std.os.unix_listen(home.join("docker.sock"), 16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let s = combined("shop")
+        s.home = home.path().clone()
+        refresh_project(mut s)
+        for id in ["api", "db", "web"] { finish_request(mut s, id, preview.answer("$AT $id\n")) }
+        assert s.logs.is_empty() && s.log_view.feed == .Waiting
+        refresh_project(mut s)
+        assert copied(mut s) == "[api] api\n[db] db\n[web] web"
+        assert asked_for(s).len() == 4
+        hang_up(mut s, { _ => true })
+    }
+}
+
+test "a stopped service is read again only after its status changes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.r#test.TempDir.new_in("/tmp", "sl")?
+        defer home.close_quiet()
+        let listener = std.os.unix_listen(home.join("docker.sock"), 16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let s = combined("wiki")
+        s.home = home.path().clone()
+        refresh_project(mut s)
+        assert asked_for(s) == ["wiki"]
+        finish_request(mut s, "wiki", std.bytes.of_str(UNREADABLE))
+        refresh_project(mut s)
+        assert asked_for(s) == ["wiki"]
+        finish_request(mut s, "wiki", preview.answer("$AT bye\n"))
+        refresh_project(mut s)
+        assert asked_for(s).is_empty() && copied(mut s) == "[server] bye"
+        for i in 0..s.containers.len() { if s.containers[i].id == "wiki" { s.containers[i].status = "Exited (1) Less than a second ago" } }
+        refresh_project(mut s)
+        assert asked_for(s) == ["wiki"]
+        hang_up(mut s, { _ => true })
+    }
+}
+
+test "a paused combined log holds still while services keep writing" {
+    let s = combined("shop")
+    project_reply(mut s, "api", preview.answer("$AT one\n"))
+    update_logs(mut s, .Follow)
+    project_reply(mut s, "api", preview.answer("$AT one\n$AT two\n"))
+    project_reply(mut s, "db", preview.answer("$AT ready\n"))
+    assert copied(mut s) == "[api] one"
+    update_logs(mut s, .Follow)
+    assert copied(mut s) == "[api] one\n[api] two\n[db] ready"
+    search(mut s, "[db]")
+    update_logs(mut s, .Only)
+    assert copied(mut s) == "[db] ready"
+}
+
+test "a partly running project starts, restarts and stops only the containers it says" {
+    let s = preview.sample(true)
+    s.project = .Some(Project { name: "shop" })
+    let top = "root/content/project-top/actions"
+    let running = project_frame(s)
+    assert running.rect_of(list_node("$top/start")).is_none() && running.rect_of(list_node("$top/stop")).is_some()
+    for i in 0..s.containers.len() { if s.containers[i].id == "db" { s.containers[i].state = "exited" } }
+    let started = pressed(s, "$top/start")
+    assert started.len() == 1 && started[0] is .Do { act, ids } && act == .Start && ids == ["db"]
+    let restarted = pressed(s, "$top/restart")
+    assert restarted.len() == 1 && restarted[0] is .Do { act, ids } && act == .Restart && ids == ["api", "web", "worker"]
+    let stopped = pressed(s, "$top/stop")
+    assert stopped.len() == 1 && stopped[0] is .Do { act, ids } && act == .Stop && ids == ["api", "web", "worker"]
+    let deleted = pressed(s, "$top/delete")
+    assert deleted.len() == 1 && deleted[0] is .Ask { target } && target is .Containers { ids, name } && ids.len() == 4 && name == "shop"
+    s.calls.push(Call { fd: -1, purpose: .Change { id: "db", method: "POST", path: "/containers/db/start" }, reply: std.bytes.Bytes.new() })
+    assert pressed(s, "$top/start").is_empty() && pressed(s, "$top/stop").len() == 1
+}
+
+test "project controls fit the smallest window under the longest name" {
+    let s = preview.sample(true)
+    let name = std.text.repeat("long-project-", 8)
+    s.containers = arranged([service("1", name, "one", "one", "running"), service("2", name, "two", "two", "exited")])
+    s.project = .Some(Project { name: name.clone() })
+    let scene = project_frame(s)
+    let edge: f32 = 188.0
+    for key in ["back", "project", "summary", "actions/start", "actions/restart", "actions/stop", "actions/delete"] {
+        let .Some(r) = scene.rect_of(list_node("root/content/project-top/$key")) else { fail std.Malformed { at: 0 } }
+        assert r.x >= edge && r.x + r.w <= 620.0 && r.w >= 28.0 && r.h <= 60.0
+        edge = r.x + r.w
+    }
+}
+
+test "a project leads to its services, its logs and back to the list" {
+    let s = preview.sample(true)
+    s.project = .Some(Project { name: "shop" })
+    let opened = pressed(s, "root/content/services/web")
+    assert opened.len() == 1 && opened[0] is .Open { id } && id == "web"
+    let logs = pressed(s, "root/content/project-tabs/Combined logs")
+    assert logs.len() == 1 && logs[0] is .Project { name, logs: on } && name == "shop" && on
+    assert std.slice.all(pressed(s, "root/content/project-tabs/Services"), { m => !(m is .Project { .. }) })
+    assert pressed(s, "root/content/project-top/back")[0] is .Back && sent_by(s, .Key { key: .Escape })[0] is .Back
+    s.containers.clear()
+    assert project_frame(s).rect_of(list_node("root/content/empty")).is_some()
+    assert pressed(s, "root/content/project-top/back")[0] is .Back
+}

@@ -351,19 +351,22 @@ priv fn log_rows(s: State, l: Look, mut v: ui.View<Msg>) {
     let ink = v.style(ui.Style { font: LOG_FONT, color: .Some(l.t.text) })
     let inset = v.style(ui.Style { font: LOG_FONT, color: .Some(l.t.text), pad })
     let faint = v.style(ui.Style { font: LOG_FONT, color: .Some(l.t.muted) })
+    let sources = source_width(s, mut v)
     let next: u64 = 0
     for i in 0..s.logs.len() {
         let hit = next < view.matches.len() && view.matches[next] == i
         if hit { next += 1 } else if view.filters() { continue }
-        let text = log_excerpt(log_message(s.logs[i]))
+        let (source, message) = split_source(s, log_message(s.logs[i]))
+        let text = log_excerpt(message)
         let at = if view.stamps { log_stamp(s.logs[i]) } else { "" }
-        if !hit && at == "" {
+        if !hit && at == "" && source == "" {
             v.item_styled(i, text, inset)
             continue
         }
         let st = if hit && next == view.current + 1 { focal } else if hit && !view.only { found } else { plain }
         v.row_ix(i, ui.Box { style: st, gap: 12.0 }) { mut v =>
             if at != "" { v.text("at", at, faint) }
+            if source != "" { v.text_box("source", source, .Fixed { pt: sources }, .Hug, faint) }
             v.text_box("text", text, .Fill, .Hug, ink)
         }
     }
@@ -374,7 +377,7 @@ priv fn log_area(s: State, l: Look, mut v: ui.View<Msg>) {
     let room = v.width() - SIDEBAR - 1.0
     let cell = std.num.max(v.measure_text("0000000000", LOG_FONT) / 10.0, LOG_FONT.size_pt * 0.6)
     let columns = std.num.min(view.columns, LOG_LONGEST) + 2
-    let wide = if view.clip { std.num.max(room, columns.to_f32() * cell + LOG_PAD * 2.0) } else { room }
+    let wide = if view.clip { std.num.max(room, columns.to_f32() * cell + LOG_PAD * 2.0 + source_width(s, mut v)) } else { room }
     let across: ui.Sizing = if view.clip { .Fixed { pt: wide } } else { .Fill }
     let slide = std.num.min(view.slide, wide - room)
     let look = (if s.dark { 1 } else { 0 }) + (if view.only { 2 } else { 0 }) + (if view.stamps { 4 } else { 0 }) + view.current * 8
@@ -418,7 +421,7 @@ fn logs(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.logs.is_empty() {
         match s.log_view.feed {
             .Waiting => v.spacer("waiting", .Fill, .Fill)
-            .Ready => empty(l, mut v, "No logs yet", "Output from the container appears here.", "")
+            .Ready => empty(l, mut v, "No logs yet", if s.combined() { "Output from every service appears here." } else { "Output from the container appears here." }, "")
             .Refused { reason } => empty(l, mut v, "Could not load logs", reason, "")
         }
         return
@@ -426,7 +429,7 @@ fn logs(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.log_view.feed is .Refused { reason } {
         let st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(l.t.bg, l.danger, 0.14)), pad: ui.Insets.xy(LOG_PAD, 6.0) })
         v.row("refused", ui.Box { style: st }) { mut v =>
-            words(mut v, "text", "Could not load new lines: $reason", 12.0, ui.FACE_REGULAR, l.t.text, .Fill)
+            words(mut v, "text", if s.combined() { "Could not load logs from $reason" } else { "Could not load new lines: $reason" }, 12.0, ui.FACE_REGULAR, l.t.text, .Fill)
             v.describe_live_polite()
         }
     }

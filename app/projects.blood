@@ -1,64 +1,194 @@
 namespace supalight.app
 
-pub struct ProjectFeed { id: str, lines: Vec<str> }
-pub struct Project { name: str, logs: bool = false, feeds: Vec<ProjectFeed> = [] }
+priv const PROJECT_LINES: u64 = 1000
+priv const SOURCE_WIDEST: f32 = 160.0
+
+struct ProjectLine { at: i64, text: str }
+
+pub struct ProjectFeed {
+    id: str
+    source: str = ""
+    seen: Option<str> = .None
+    body: Vec<u8> = []
+    lines: Vec<ProjectLine> = []
+    trouble: str = ""
+}
+
+pub struct Project { name: str, logs: bool = false, feeds: Vec<ProjectFeed> = [], stale: bool = false }
 
 fn State.combined(s: State) -> bool { s.project is .Some(p) && p.logs }
 
+priv fn State.members(s: State, project: str) -> [Container] from { s } {
+    let start = std.slice.find_index(s.containers, { c => c.project() == project }) ?? s.containers.len()
+    let end = start
+    while end < s.containers.len() && s.containers[end].project() == project { end += 1 }
+    s.containers[start..end]
+}
+
+priv fn repeats(names: Vec<str>, name: str) -> bool {
+    let count: u64 = 0
+    for other in names { if other == name { count += 1 } }
+    count > 1
+}
+
+fn project_sources(project: str, members: [Container]) -> Vec<str> {
+    let titles = [c.title() for c in members]
+    let brief: Vec<str> = []
+    for n in 0..members.len() {
+        let name = members[n].name()
+        brief.push(if !repeats(titles, titles[n]) { titles[n].clone() } else if name.starts_with("$project-") { name[project.len() + 1..name.len()].clone() } else { move name })
+    }
+    if std.slice.any(brief, { source => source == "" || repeats(brief, source) }) { [c.name() for c in members] } else { brief }
+}
+
+priv fn Project.track(mut p: Project, members: [Container]) {
+    let sources = project_sources(p.name, members)
+    let same = p.feeds.len() == members.len()
+    for n in 0..members.len() { same = same && p.feeds[n].id == members[n].id && p.feeds[n].source == sources[n] }
+    if same { return }
+    let known = std.mem.replace(mut p.feeds, [])
+    if std.slice.any(known, { f => f.seen.is_some() }) { p.stale = true }
+    for n in 0..members.len() {
+        let feed = ProjectFeed { id: members[n].id.clone() }
+        if std.slice.find_index(known, { f => f.id == members[n].id }) is .Some(at) { feed = known.remove(at) ?? { return } }
+        feed.source = sources[n].clone()
+        p.feeds.push(move feed)
+    }
+}
+
+priv fn ProjectFeed.settled(f: ProjectFeed, c: Container) -> bool { !c.running() && f.trouble == "" && f.seen == .Some(c.status.clone()) }
+
+priv fn ProjectFeed.take(mut f: ProjectFeed, reply: Reply, status: str) -> bool {
+    let trouble = if reply.status >= 400 { problem(reply) } else { "" }
+    let changed = f.seen.is_none() || f.trouble != trouble
+    f.seen = .Some(status.clone())
+    f.trouble = move trouble
+    if reply.status >= 400 || f.body == reply.body { return changed }
+    f.body = reply.body.clone()
+    f.lines.clear()
+    let at: i64 = 0
+    for line in readable_logs(reply.body, reply.framed) {
+        if (try std.time.parse_rfc3339(line[0..log_stamp_length(line)])) is .Ok(time) { at = time.ns }
+        f.lines.push(ProjectLine { at, text: line.clone() })
+    }
+    true
+}
+
+priv fn Project.merged(p: Project) -> Vec<str> {
+    let order: Vec<(i64, u64, u64)> = []
+    for f in 0..p.feeds.len() { for n in 0..p.feeds[f].lines.len() { order.push((p.feeds[f].lines[n].at, f, n)) } }
+    order.sort()
+    let first = std.num.max(order.len(), PROJECT_LINES) - PROJECT_LINES
+    let lines: Vec<str> = []
+    for (_, f, n) in order[first..order.len()] {
+        let line: view ProjectLine = p.feeds[f].lines[n]
+        let stamp = log_stamp_length(line.text)
+        let gap = if stamp == 0 { "" } else { " " }
+        lines.push("${line.text[0..stamp]}$gap[${p.feeds[f].source}] ${log_message(line.text)}")
+    }
+    lines
+}
+
+fn split_source(s: State, message: str) -> (str, str) {
+    if !s.combined() || !message.starts_with("[") { return ("", message.clone()) }
+    let end = message.find("] ") catch { std.NotFound {} => return ("", message.clone()) }
+    (message[1..end].clone(), message[end + 2..message.len()].clone())
+}
+
+fn source_width(s: State, mut v: ui.View<Msg>) -> f32 {
+    let widest: f32 = 0.0
+    if s.project is .Some(p) && p.logs { for f in p.feeds { widest = std.num.max(widest, v.measure_text(f.source, LOG_FONT)) } }
+    std.num.min(widest, SOURCE_WIDEST)
+}
+
+priv fn Project.trouble(p: Project) -> str {
+    let reasons: Vec<str> = []
+    for f in p.feeds { if f.trouble != "" && !reasons.contains(f.trouble) { reasons.push(f.trouble.clone()) } }
+    std.text.join(["${std.text.join([f.source.clone() for f in p.feeds if f.trouble == reason], ", ")}: $reason" for reason in reasons], "; ")
+}
+
+priv fn publish_project(mut s: State) {
+    let .Some(p) = std.mem.replace(mut s.project, .None) else { return }
+    p.stale = false
+    let lines = p.merged()
+    let trouble = p.trouble()
+    s.project = .Some(move p)
+    accept_logs(mut s, move lines)
+    if trouble != "" { s.log_view.feed = .Refused { reason: move trouble } }
+}
+
 fn refresh_project(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
-    let .Some(p) = s.project else { return }
-    if !p.logs { return }
-    let ids = [c.id.clone() for c in s.containers if c.project() == p.name]
-    let name = p.name.clone()
-    for id in ids { let _ = call(mut s, .ProjectLogs { project: name.clone(), id: id.clone() }) }
+    if !s.combined() { return }
+    let .Some(p) = std.mem.replace(mut s.project, .None) else { return }
+    p.track(s.members(p.name))
+    let wanted: Vec<Purpose> = []
+    for c in s.members(p.name) {
+        if !std.slice.any(p.feeds, { f => f.id == c.id && f.settled(c) }) { wanted.push(.ProjectLogs { project: p.name.clone(), id: c.id.clone() }) }
+    }
+    let stale = p.stale
+    s.project = .Some(move p)
+    if stale { publish_project(mut s) }
+    for purpose in move wanted { if !call(mut s, move purpose) { return } }
 }
 
 fn receive_project(mut s: State, project: str, id: str, reply: Reply) {
-    let .Some(p) = s.project else { return }
-    if !p.logs || p.name != project { return }
-    let .Some(at) = std.slice.find_index(s.containers, { c => c.id == id && c.project() == project }) else { return }
-    let name = s.containers[at].name()
-    let lines: Vec<str> = []
-    if reply.status >= 400 {
-        lines.push("[$name] ${problem(reply)}")
-    } else {
-        for line in readable_logs(reply.body, reply.framed) {
-            let at = log_stamp_length(line)
-            let prefix = if at == 0 { "" } else { "${line[0..at]} " }
-            lines.push("${prefix}[$name] ${log_message(line)}")
+    let .Some(member) = std.slice.find_index(s.containers, { c => c.id == id && c.project() == project }) else { return }
+    let .Some(p) = std.mem.replace(mut s.project, .None) else { return }
+    if !std.slice.any(p.feeds, { f => f.id == id }) { p.track(s.members(project)) }
+    let leaving = reply.status == 404 || reply.status == 409
+    if !leaving && std.slice.find_index(p.feeds, { f => f.id == id }) is .Some(at) {
+        let changed = p.feeds[at].take(reply, s.containers[member].status)
+        p.stale = p.stale || changed
+    }
+    let ready = p.stale && !std.slice.any(s.calls, { c => c.purpose is .ProjectLogs { .. } })
+    s.project = .Some(move p)
+    if ready { publish_project(mut s) }
+}
+
+priv fn project_action(s: State, l: Look, mut v: ui.View<Msg>, key: str, label: str, symbol: str, act: Act, move ids: Vec<str>) {
+    if ids.is_empty() { return }
+    if std.slice.any(ids, { id => s.busy(id) }) { return v.spacer(key, .Fixed { pt: ACTION }, .Fixed { pt: ACTION }) }
+    icon_button(l, mut v, key, label, symbol, .Do { act, ids: move ids })
+}
+
+priv fn project_top(s: State, l: Look, mut v: ui.View<Msg>, name: str, members: [Container]) {
+    let running = [c.id.clone() for c in members if c.running()]
+    let stopped = [c.id.clone() for c in members if !c.running()]
+    let busy = std.slice.any(members, { c => s.busy(c.id) })
+    let summary = if members.is_empty() { "" } else if busy { "Updating…" } else { "${running.len()} of ${members.len()} running" }
+    let some = !running.is_empty() && !stopped.is_empty()
+    v.row("project-top", ui.Box { h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        icon_button(l, mut v, "back", "Back to containers", "chevron.left", .Back)
+        let shown = clipped(mut v, name, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), v.width() - SIDEBAR - 310.0)
+        words(mut v, "project", shown, 15.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
+        v.describe_heading()
+        if shown != name { v.describe_label(name) }
+        if summary != "" {
+            words(mut v, "summary", summary, 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
+            v.describe_live_polite()
+        }
+        if members.is_empty() { return }
+        v.row("actions", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            project_action(s, l, mut v, "start", if some { "Start stopped containers in $name" } else { "Start $name" }, "play.fill", .Start, stopped.clone())
+            project_action(s, l, mut v, "restart", if some { "Restart running containers in $name" } else { "Restart $name" }, "arrow.clockwise", .Restart, running.clone())
+            project_action(s, l, mut v, "stop", "Stop $name", "stop.fill", .Stop, running.clone())
+            icon_button(l, mut v, "delete", "Delete $name", "trash", .Ask { target: .Containers { ids: [c.id.clone() for c in members], name: name.clone() } })
         }
     }
-    let .Some(active) = std.mem.replace(mut s.project, .None) else { return }
-    active.feeds.retain({ f => f.id != id && std.slice.any(s.containers, { c => c.id == f.id && c.project() == project }) })
-    active.feeds.push(ProjectFeed { id: id.clone(), lines: move lines })
-    let merged: Vec<str> = []
-    for feed in active.feeds { for line in feed.lines { merged.push(line.clone()) } }
-    s.project = .Some(move active)
-    merged.sort()
-    let first = if merged.len() > 1000 { merged.len() - 1000 } else { 0u64 }
-    accept_logs(mut s, merged[first..merged.len()].to_vec())
 }
 
 fn project_view(s: State, l: Look, mut v: ui.View<Msg>, p: Project) {
-    let members = [c.id.clone() for c in s.containers if c.project() == p.name]
-    let running = [c.id.clone() for c in s.containers if c.project() == p.name && c.running()]
-    let stopped = [id.clone() for id in members if !running.contains(id)]
-    v.row("project-top", ui.Box { h: .Fixed { pt: 56.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        icon_button(l, mut v, "back", "Back to containers", "chevron.left", .Back)
-        let name = clipped(mut v, p.name, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), v.width() - SIDEBAR - 240.0)
-        words(mut v, "project", name, 15.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
-        words(mut v, "summary", "${running.len()} of ${members.len()} running", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
-        if !stopped.is_empty() { switch(s, l, mut v, false, stopped.clone(), p.name) }
-        if !running.is_empty() { switch(s, l, mut v, true, running.clone(), p.name) }
-    }
-    v.row("project-tabs", ui.Box { pad: ui.Insets { left: 16.0, bottom: 8.0 }, gap: 4.0 }) { mut v =>
-        panel_button(l, mut v, "Services", !p.logs, .Project { name: p.name.clone(), logs: false })
-        panel_button(l, mut v, "Combined logs", p.logs, .Project { name: p.name.clone(), logs: true })
+    let members = s.members(p.name)
+    project_top(s, l, mut v, p.name, members)
+    let stay: Msg = .ListAction { action: .CloseMenu }
+    v.row("project-tabs", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, bottom: 7.0 } }) { mut v =>
+        panel_button(l, mut v, "Services", !p.logs, if p.logs { .Project { name: p.name.clone(), logs: false } } else { stay.clone() })
+        panel_button(l, mut v, "Combined logs", p.logs, if p.logs { stay.clone() } else { .Project { name: p.name.clone(), logs: true } })
     }
     ui.kit.divider_h(mut v, "rule", l.theme)
-    if members.is_empty() { return empty(l, mut v, "No containers in this project", "Start the project to see its services.", "") }
+    if members.is_empty() { return empty(l, mut v, "No containers in this project", "Run docker compose up in its folder to bring the services back.", "") }
     if p.logs { return logs(s, l, mut v) }
-    v.scroll("services", ui.Box { pad: ui.Insets.all(8.0), ..ui.Box.fill() }) { mut v =>
-        for c in s.containers { if c.project() == p.name { container_row(s, l, mut v, c) } }
+    v.scroll("services", ui.Box { pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 12.0 }, ..ui.Box.fill() }) { mut v =>
+        for c in members { container_row(s, l, mut v, c) }
     }
 }
