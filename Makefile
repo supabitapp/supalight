@@ -1,4 +1,4 @@
-.PHONY: all test smoke app bundle bench app-check app-preview stream stream-linux
+.PHONY: all test smoke app bundle bench app-check app-preview stream
 
 VERSION := $(shell sed -n 's/^ *version: "\(.*\)"$$/\1/p' package.blood)
 ENGINE := .build/supalight .build/supalight-vm
@@ -8,9 +8,6 @@ SIGNED := $(APP)/Contents/_CodeSignature/CodeResources
 ARCHIVE := supalight-$(VERSION)-arm64.zip
 STREAM_BLOOD := $(wildcard stream/*.blood) workspace.blood
 STREAM_NATIVE := stream/stream.h stream/stream_abi.h stream/io.c
-STREAM_HARNESS := $(STREAM_NATIVE) $(wildcard stream/test/*.c stream/test/*.h)
-STREAM_ARCHIVE = cd stream && blood build --release --emit staticlib --emit-header ../$(@D)/stream_abi.h -o ../$@
-STREAM_HEADER = cmp $(@D)/stream_abi.h stream/stream_abi.h
 ZIG := zig-aarch64-macos-0.16.0
 
 all: $(ENGINE) $(GUEST)
@@ -42,11 +39,8 @@ app-preview:
 	for screen in containers logs images volumes confirm problem stopped failed empty starting; do for theme in dark light; do \
 		.build/app-preview $$screen $$theme --headless-render $(CURDIR)/.build/previews/$$screen-$$theme.png --frames 40 >/dev/null & done; done; wait
 
-stream: .build/stream/macos/check
+stream: .build/stream/check
 	$<
-
-stream-linux: .build/stream/linux/check
-	cat $<.txt
 
 .build/supalight: $(wildcard *.blood)
 	mkdir -p $(@D)
@@ -76,39 +70,23 @@ $(GUEST): $(wildcard guest/*) .build/linux/network
 	docker buildx build --platform linux/arm64 --target sysroot --output type=local,dest=$(@D) guest
 	touch $@
 
-.build/toolchain/llvm-ar:
+.build/toolchain/ld.lld:
 	mkdir -p $(@D)
-	curl -fsSL https://ziglang.org/download/0.16.0/$(ZIG).tar.xz -o $(@D)/zig.tar.xz
+	curl -fsSL --retry 2 --speed-limit 1000 --speed-time 30 https://ziglang.org/download/0.16.0/$(ZIG).tar.xz -o $(@D)/zig.tar.xz
 	echo 'b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489  $(@D)/zig.tar.xz' | shasum -a 256 -c
 	tar -xJf $(@D)/zig.tar.xz -C $(@D) --strip-components=1 $(ZIG)/zig
 	rm $(@D)/zig.tar.xz
-	printf '#!/bin/sh\nexec "$$(dirname "$$0")/zig" ar "$$@"\n' >$@.tmp
-	chmod +x $@.tmp
-	mv $@.tmp $@
-
-.build/toolchain/ld.lld: .build/toolchain/llvm-ar
 	printf '#!/bin/sh\nexec "$$(dirname "$$0")/zig" ld.lld "$$@"\n' >$@.tmp
 	chmod +x $@.tmp
 	mv $@.tmp $@
 
-.build/stream/macos/libstream.a: $(STREAM_BLOOD) $(STREAM_NATIVE)
+.build/stream/libstream.a: $(STREAM_BLOOD) $(STREAM_NATIVE)
 	mkdir -p $(@D)
-	$(STREAM_ARCHIVE)
-	$(STREAM_HEADER)
+	cd stream && blood build --release --emit staticlib --emit-header ../$(@D)/stream_abi.h -o ../$@
+	cmp $(@D)/stream_abi.h stream/stream_abi.h
 
-.build/stream/macos/check: .build/stream/macos/libstream.a $(STREAM_HARNESS)
+.build/stream/check: .build/stream/libstream.a $(wildcard stream/test/*.c stream/test/*.h)
 	$(CC) -O2 -std=c17 -Wall -Wextra -Werror -pthread $(wildcard stream/test/*.c) $< -o $@
-
-.build/stream/linux/libstream.a: $(STREAM_BLOOD) $(STREAM_NATIVE) .build/toolchain/llvm-ar
-	mkdir -p $(@D)
-	export BLOOD_LLVM_BIN=$(abspath .build/toolchain) && $(STREAM_ARCHIVE) --target aarch64-linux-musl
-	$(STREAM_HEADER)
-
-.build/stream/linux/check: .build/stream/linux/libstream.a $(STREAM_HARNESS) stream/Dockerfile
-	docker buildx build --platform linux/arm64 --build-context blood=$(@D) --output type=local,dest=$(@D)/export stream
-	mv $(@D)/export/check.txt $(@D)/check.txt
-	mv $(@D)/export/check $@
-	touch $@
 
 .build/supalight-app: $(wildcard app/*.blood) workspace.blood
 	mkdir -p $(@D)
