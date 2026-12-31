@@ -1,0 +1,340 @@
+namespace supalight.app
+
+priv const VOLUME_LIST: str = r#"b=/bin/busybox
+cd -P -- "/volume$1" 2>/dev/null || exit 2
+case $PWD/ in /volume/*) ;; *) exit 3;; esac
+set -- * .[!.]* ..?*
+[ $# -le 50000 ] || exit 4
+for f do
+  if [ -L "$f" ]; then
+    k=o
+    case $($b readlink -f -- "$f")/ in
+      /volume/*) if [ -d "$f" ]; then k=D; elif [ -f "$f" ]; then k=F; fi;;
+    esac
+  elif [ -d "$f" ]; then k=d
+  elif [ -f "$f" ]; then k=f
+  elif [ -e "$f" ]; then k=o
+  else continue; fi
+  printf '%s%s\0' "$k" "$f"
+done
+printf '\0'
+printf '%s\0' "$@" | $b xargs -0 $b stat -c '%s %Y %n' -- 2>/dev/null
+exit 0"#
+
+priv const VOLUME_READ: str = r#"b=/bin/busybox
+f=/volume$1
+[ -e "$f" ] || exit 2
+case $($b readlink -f -- "$f") in /volume/*) ;; *) exit 3;; esac
+[ -f "$f" ] || exit 3
+[ -z "$2" ] || exec $b head -c "$2" -- "$f"
+$b stat -Lc %s -- "$f" >&2
+exec $b cat -- "$f""#
+
+priv const VOLUME_RUN: str = r#"docker=$1 host=$2 name=$3 made=$4 to=$5 script=$6
+shift 6
+work='' box='' image='' run='' watch='' main=$$
+d() { "$docker" --host "$host" "$@"; }
+finish() {
+  code=$?
+  trap '' USR1
+  exec >/dev/null 2>&1
+  [ -z "$watch" ] || kill "$watch"
+  if [ -n "$run" ]; then kill -9 "$run"; wait "$run"; fi
+  for pause in 0 .2 .5 1; do
+    [ -n "$image" ] || break
+    sleep "$pause"
+    [ -z "$run" ] || d rm -f "$box"
+    d rmi "$image" && break
+  done
+  [ -z "$work" ] || rm -rf -- "$work"
+  exit "$code"
+}
+trap finish EXIT
+trap 'exit 1' USR1
+exec 3<&0 </dev/null
+(read -r _; kill -USR1 "$main") <&3 >/dev/null 2>&1 &
+watch=$!
+exec 3<&-
+work=$(mktemp -d -t supalight-volume) || exit 1
+box=${work##*/}
+image=$(head -c 1024 /dev/zero | d import -) || exit 1
+if [ -n "$to" ]; then exec 4>"$work/data"; else exec 4>&1; fi
+d run --rm --name "$box" --pull never --network none --read-only --log-driver none \
+  --cap-drop ALL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges \
+  --mount type=bind,src=/bin/busybox,dst=/bin/busybox,readonly \
+  --mount type=bind,src=/lib/ld-musl-aarch64.so.1,dst=/lib/ld-musl-aarch64.so.1,readonly \
+  --mount "type=volume,src=$name,dst=/volume,readonly,volume-nocopy,volume-opt=supalight-existing-only=1" \
+  "$image" /bin/busybox sh -c "$script" sh "$@" >&4 2>"$work/note" 4>&- &
+run=$!
+exec 4>&-
+wait "$run"
+code=$?
+run=''
+if ! now=$(d volume inspect -f '{{.CreatedAt}}' "$name" 2>"$work/why"); then
+  if grep -qi 'no such volume' "$work/why"; then exit 5; fi
+  cat "$work/why" >&2
+  exit 1
+fi
+[ "$now" = "$made" ] || exit 5
+if [ "$code" != 0 ]; then
+  cat "$work/note" >&2
+  exit "$code"
+fi
+[ -n "$to" ] || exit 0
+[ "$(wc -c <"$work/data")" -ge "$(tail -n 1 "$work/note")" ] || exit 6
+mv -fh -- "$work/data" "$to""#
+
+priv const VOLUME_PATIENCE: u64 = 60000000000
+
+enum VolumeWork { Read { read: VolumeRead }, Save { save: VolumeSave } }
+
+@derive(Eq) struct VolumeKey { name: str, made: str }
+
+struct VolumeJob {
+    key: VolumeKey
+    work: VolumeWork
+    child: std.sys.IoChild
+    out: std.bytes.Bytes
+    ended: bool
+    began: u64
+}
+
+struct VolumeResult { key: VolumeKey, work: VolumeWork, out: std.bytes.Bytes, code: Option<u8>, reason: str }
+
+pub struct VolumeJobs {
+    agreed: bool = false
+    read: Option<VolumeJob> = .None
+    save: Option<VolumeJob> = .None
+    ending: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+}
+
+fn volume_reason(text: str) -> str {
+    let last = ""
+    for line in text.trim().split("\n") {
+        let said = try line.find("Error response from daemon: ")
+        if said is .Ok(at) { return line[at + 28..line.len()].clone() }
+        if line.trim() != "" && !line.starts_with("Run 'docker") { last = line.trim() }
+    }
+    last
+}
+
+priv fn volume_cause(code: Option<u8>, reason: str) -> str {
+    match code {
+        .Some(2) => "It no longer exists"
+        .Some(3) => "It is outside the volume or is not a regular file"
+        .Some(4) => "It has more than 50,000 items"
+        .Some(5) => "The volume was removed or replaced"
+        .Some(6) => "The data was cut short, so nothing was saved"
+        _ => reason.clone()
+    }
+}
+
+fn volume_args(docker: str, home: str, key: VolumeKey, work: VolumeWork) -> Vec<str> {
+    let (script, path, limit, to) = match work {
+        .Read { read: .Folder { path } } => (VOLUME_LIST.clone(), path.clone(), "", "")
+        .Read { read: .File { path } } => (VOLUME_READ.clone(), path.clone(), "${FILE_LIMIT + 1}", "")
+        .Save { save } => (VOLUME_READ.clone(), save.path.clone(), "", save.to.clone())
+    }
+    ["-c", VOLUME_RUN.clone(), "sh", docker.clone(), "unix://$home/docker.sock", key.name.clone(), key.made.clone(), move to, move script, move path, move limit]
+}
+
+fn volume_start(docker: str, home: str, key: VolumeKey, move work: VolumeWork) -> VolumeJob needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let command = std.sys.command("/bin/sh")
+    command.args = volume_args(docker, home, key, work)
+    command.env = .Some(["HOME=/var/empty", "DOCKER_CONFIG=/var/empty", "PATH=/usr/bin:/bin"])
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    VolumeJob { key: key.clone(), work: move work, child: move child, out: std.bytes.Bytes.new(), ended: false, began: std.sys.Clock.now() }
+}
+
+fn VolumeJob.pump(mut j: VolumeJob, until: u64) -> bool needs { std.sys.Clock } {
+    let chunk = std.bytes.Bytes.new()
+    while !j.ended && std.sys.Clock.now() < until {
+        chunk.clear()
+        let got = try j.child.read_stdout_within(mut chunk, if j.out.is_empty() { 0 } else { FILE_LULL })
+        match got {
+            .Ok(0) => j.ended = true
+            .Ok(_) => j.out.push_bytes(chunk)
+            .Err(e) => {
+                if e.kind is .TimedOut { return false }
+                j.ended = true
+            }
+        }
+    }
+    j.ended && (j.child.try_wait() ?? .None).is_some()
+}
+
+fn VolumeJob.finish(move j: VolumeJob) -> VolumeResult needs { std.sys.Process } {
+    let VolumeJob { key, work, child, out, .. } = move j
+    let result = VolumeResult { key: move key, work: move work, out: move out, code: .None, reason: "" }
+    let output: Option<std.sys.Output> = try child.close()
+    if move output is .Some(o) {
+        if o.status is .Code { code } { result.code = .Some(code) }
+        result.reason = volume_reason(o.stderr)
+    }
+    result
+}
+
+priv fn volume_end(mut jobs: VolumeJobs, move job: Option<VolumeJob>) needs { std.sys.Process } {
+    let .Some(j) = move job else { return }
+    let VolumeJob { child, .. } = move j
+    child.close_stdin()
+    jobs.ending.push_linear(move child)
+}
+
+priv fn volume_reap(mut jobs: VolumeJobs) needs { std.sys.Process } {
+    let ending = std.mem.replace(mut jobs.ending, Vec.new_linear<std.sys.IoChild>())
+    for child in move ending {
+        if (child.try_wait() ?? .None).is_some() { child.abort() } else { jobs.ending.push_linear(move child) }
+    }
+}
+
+priv fn VolumeBrowser.holds(b: VolumeBrowser, key: VolumeKey) -> bool { b.name == key.name && b.made == key.made }
+
+fn volume_answered(mut s: State, r: VolumeResult) {
+    if !(s.browser is .Some(b) && b.holds(r.key)) {
+        if r.work is .Save { save } && r.code != .Some(0) { s.problem = file_sentence("Could not download ${file_name(save.path)} from ${r.key.name}", volume_cause(r.code, r.reason)) }
+        return
+    }
+    let .Some(b) = std.mem.replace(mut s.browser, .None) else { return }
+    if r.code == .Some(5) {
+        s.problem = "This volume was removed or replaced."
+        return
+    }
+    b.answer(r)
+    s.browser = .Some(move b)
+}
+
+priv fn VolumeBrowser.answer(mut b: VolumeBrowser, r: VolumeResult) {
+    let ok = r.code == .Some(0)
+    let why = volume_cause(r.code, r.reason)
+    match r.work {
+        .Read { read: .Folder { path } } => {
+            if !ok {
+                b.notice = .Failed { text: file_sentence("Could not open $path", why) }
+                return
+            }
+            if b.path != path { b.rows = FILE_ROWS }
+            b.entries = file_sorted(file_entries(r.out))
+            b.path = path.clone()
+            b.listed = true
+            b.rev += 1
+        }
+        .Read { read: .File { path } } => {
+            if !ok && r.code != .Some(3) {
+                b.notice = .Failed { text: file_sentence("Could not open ${file_name(path)}", why) }
+                return
+            }
+            let large = r.out.len() > FILE_LIMIT
+            let doc: Option<FileDoc> = if ok && !large { file_decode(path, false, r.out) } else { .None }
+            if move doc is .Some(d) {
+                b.doc = move d
+                b.pane = .Text
+            } else {
+                b.doc = FileDoc { path: path.clone() }
+                b.pane = .Blocked { why: if !ok { .Special } else if large { .Large } else { .Binary } }
+            }
+        }
+        .Save { save } => b.notice = if ok { .Saved { to: save.to.clone() } } else { .Failed { text: file_sentence("Could not download ${file_name(save.path)}", why) } }
+    }
+}
+
+priv fn volume_launch(home: str, mut b: VolumeBrowser, mut jobs: VolumeJobs, move work: VolumeWork) needs { std.sys.Process, std.sys.Clock } {
+    if !valid_name(b.name) {
+        b.notice = .Failed { text: "Supalight cannot browse a volume with this name." }
+        return
+    }
+    let saves = work is .Save { .. }
+    try {
+        let job = volume_start(resource("bin/docker")?, home, VolumeKey { name: b.name.clone(), made: b.made.clone() }, move work)?
+        let old = if saves { std.mem.replace(mut jobs.save, .Some(move job)) } else { std.mem.replace(mut jobs.read, .Some(move job)) }
+        volume_end(mut jobs, move old)
+    } catch {
+        std.sys.IoError { kind, .. } => b.notice = .Failed { text: file_sentence("Could not read this volume", kind.message()) }
+        std.NotFound {} => b.notice = .Failed { text: "The app is incomplete. Install it again." }
+    }
+}
+
+fn drive_volume(mut s: State, mut jobs: VolumeJobs) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let changed = false
+    let expired = false
+    volume_reap(mut jobs)
+    if std.mem.replace(mut jobs.save, .None) is .Some(job) {
+        if s.browser is .Some(b) && b.stopping {
+            volume_end(mut jobs, .Some(move job))
+        } else if job.pump(now + FILE_BUDGET) {
+            volume_answered(mut s, job.finish())
+            changed = true
+        } else {
+            volume_end(mut jobs, std.mem.replace(mut jobs.save, .Some(move job)))
+        }
+    }
+    if std.mem.replace(mut jobs.read, .None) is .Some(job) {
+        let late = now > job.began + VOLUME_PATIENCE
+        let wanted = s.browser is .Some(b) && b.holds(job.key) && b.next.is_none()
+        if !wanted || late {
+            volume_end(mut jobs, .Some(move job))
+            expired = wanted
+        } else if job.pump(now + FILE_BUDGET) {
+            volume_answered(mut s, job.finish())
+            changed = true
+        } else {
+            volume_end(mut jobs, std.mem.replace(mut jobs.read, .Some(move job)))
+        }
+    }
+    let .Some(b) = std.mem.replace(mut s.browser, .None) else { return changed }
+    if expired {
+        b.notice = .Failed { text: "The volume took too long to answer. Try again." }
+        changed = true
+    }
+    let slow = b.slow
+    let transfer = b.transfer.clone()
+    if b.gate == .Checking {
+        b.gate = if jobs.agreed { .Open } else { .Asking }
+        if jobs.agreed { b.next = .Some(.Folder { path: b.path.clone() }) }
+        changed = true
+    }
+    if b.gate == .Open { jobs.agreed = true }
+    b.stopping = false
+    if std.mem.replace(mut b.save, .None) is .Some(save) && jobs.save.is_none() { volume_launch(s.home, mut b, mut jobs, .Save { save: move save }) }
+    if std.mem.replace(mut b.next, .None) is .Some(read) {
+        volume_launch(s.home, mut b, mut jobs, .Read { read: move read })
+        changed = true
+    }
+    b.slow = jobs.read is .Some(job) && now > job.began + FILE_SLOW
+    b.transfer = if jobs.save is .Some(job) { volume_label(job.work) } else { "" }
+    if b.slow != slow || b.transfer != transfer { changed = true }
+    s.browser = .Some(move b)
+    changed
+}
+
+priv fn volume_label(work: VolumeWork) -> str { if work is .Save { save } { "Downloading ${file_name(save.path)}…" } else { "" } }
+
+fn watch_volume(s: State, jobs: VolumeJobs, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
+    if jobs.read.is_some() || jobs.save.is_some() || !jobs.ending.is_empty() { shell.every("volume", std.time.millis(16), .VolumeAction { action: .Tick }) }
+    if jobs.save is .Some(job) && !s.files.leaving {
+        shell.on_close(.VolumeAction { action: .Quit { text: volume_label(job.work) } })
+        shell.on_quit(.VolumeAction { action: .Quit { text: volume_label(job.work) } })
+    }
+}
+
+priv fn volume_release(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let released = child.detach()
+    if move released is .Err(e) {
+        let std.sys.IoDetachError { child: held, .. } = move e
+        held.abort()
+    }
+}
+
+fn close_volume(move jobs: VolumeJobs) needs { std.sys.Process } {
+    let VolumeJobs { read, save, ending, .. } = move jobs
+    if move read is .Some(job) {
+        let VolumeJob { child, .. } = move job
+        volume_release(move child)
+    }
+    if move save is .Some(job) {
+        let VolumeJob { child, .. } = move job
+        volume_release(move child)
+    }
+    for child in move ending { volume_release(move child) }
+}
