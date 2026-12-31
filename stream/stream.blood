@@ -17,10 +17,11 @@ priv const EVENTS: u32 = 4
 priv const LOCAL_END: u32 = 4
 priv const ROUNDS: u32 = 32
 
-priv const AGAIN: i64 = -1
-priv const INTERRUPTED: i64 = -2
-priv const RESET: i64 = -3
-priv const PIPE: i64 = -4
+pub const AGAIN: i64 = -1
+pub const INTERRUPTED: i64 = -2
+pub const RESET: i64 = -3
+pub const PIPE: i64 = -4
+pub const FAILED: i64 = -5
 
 priv const SHUT_READ: u32 = 0
 priv const SHUT_WRITE: u32 = 1

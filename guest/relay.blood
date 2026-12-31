@@ -4,8 +4,6 @@ priv const ENGINE: u64 = 1
 priv const DAEMON: u64 = 2
 priv const OWNER: u64 = 0
 priv const ENGINES: u64 = 2
-priv const AGAIN: i64 = -1
-priv const INTERRUPTED: i64 = -2
 
 @derive(Copy)
 priv struct Engine { serial: u64 = 0, wire_fd: i32 = -1, local_fd: i32 = -1, wire: u8 = 0, local: u8 = 0, connected: bool = false }
@@ -20,7 +18,7 @@ priv struct Relay {
 priv fn outcome(move result: Result<i64, std.os.Errno>) -> i64 {
     match result {
         .Ok(count) => count,
-        .Err(error) => if error.code == std.os.EAGAIN { AGAIN } else if error.code == std.os.EINTR { INTERRUPTED } else if error.code == std.os.ECONNRESET { -3 } else if error.code == std.os.EPIPE { -4 } else { -5 },
+        .Err(error) => if error.code == std.os.EAGAIN { sl.AGAIN } else if error.code == std.os.EINTR { sl.INTERRUPTED } else if error.code == std.os.ECONNRESET { sl.RESET } else if error.code == std.os.EPIPE { sl.PIPE } else { sl.FAILED },
     }
 }
 
@@ -44,7 +42,7 @@ priv fn Relay.drop(mut s: Relay, slot: u64) needs { Linux, std.sys.Poll } {
 priv fn advance(mut stream: sl.Stream, mut connected: bool) -> u32 needs { Linux, sl.Io } {
     if !connected {
         let count = stream.accept()
-        if count == AGAIN || count == INTERRUPTED { return 1 }
+        if count == sl.AGAIN || count == sl.INTERRUPTED { return 1 }
         if count <= 0 || stream.wire_eof || stream.got_fin { return 0 }
         if stream.buffered == 0 { return 1 }
         if (try Linux.connect(stream.local, unix("/run/docker.sock"), 110)) is .Err(_) { return 0 }
