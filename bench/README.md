@@ -170,6 +170,25 @@ Four choices in the guest never show through Docker's interface. Each one was re
 
 Comparing the unchanged build with itself gave a paired difference of -0.27 ms, 0.8% of the cycle. Supalight keeps all four choices. The phase trace follows crun, so the comparison without crun reports request times only. Other work ran on the Mac during these runs.
 
+### Boot by stage
+
+Marks in the worker, the kernel log and the boot script split one `supalight start` on an existing disk into stages. Each column is the median of 12 boots in milliseconds, with Rosetta installed. The first is [build dcbabb3](https://github.com/supabitapp/supalight/commit/dcbabb3). The second is [build 788ff6b](https://github.com/supabitapp/supalight/commit/788ff6b), which boots without an initrd and polls for the Rosetta cache socket every millisecond.
+
+| Stage | Before | After |
+| --- | ---: | ---: |
+| `supalight start` to the VM start call | 29.9 | 30.0 |
+| VM start call to its completion | 79.1 | 78.6 |
+| Completion to the kernel's first timestamp | 61.7 | 60.3 |
+| Kernel to its first program | 46.9 | 54.9 |
+| initrd script, then init to the boot script | 14.0 | 1.5 |
+| Mounts, network device and data disk | 9.2 | 10.0 |
+| Rosetta mounts and cache daemon | 13.6 | 4.6 |
+| Firewall rules, DNS and the host gateway | 4.2 | 4.4 |
+| dockerd start to its first answer | 203.5 | 215.5 |
+| Answer to `supalight start` returning | 0.8 | 0.8 |
+
+The kernel takes 8 ms longer to reach its first program because it now mounts the system disk itself. Docker's own start varied from 160 to 265 ms between boots, so the two columns' totals do not compare. The [alternating comparison](results/boots-initrd-rosetta.csv) of 48 rounds with the [startup benchmark](#startup) gave a median 459 ms before, 448 ms without the initrd and 440 ms with both changes. The paired difference of both changes was -19.4 ms.
+
 ### HTTP over Mac loopback
 
 The HTTP and memory results use the [split CLI and worker](https://github.com/supabitapp/supalight/commit/faffd857d63f0acf9725180a129d0f5b9c077324) with two virtual CPUs and 8 GiB. The HTTP test rotated with another engine on this Mac. Its CSV contains only this instance's rows. The table shows warm times in milliseconds.
