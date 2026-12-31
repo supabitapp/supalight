@@ -24,7 +24,8 @@ COPY --from=musl /out/ /
 
 FROM base AS system
 RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs curl jq dnsmasq git && \
-    ln -s network /sbin/share && mkdir /rosetta /Users /Volumes /private /var/folders
+    ln -s network /sbin/share && mkdir /rosetta /Users /Volumes /private /var/folders && \
+    ln -s /private/var/db /var/db && ln -s /private/etc/localtime /etc/localtime
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
 COPY --from=kernel /lib/modules/ /lib/modules/
 COPY --from=kernel /src/flow.ko /src/refresh.ko /lib/

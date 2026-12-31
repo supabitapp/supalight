@@ -10,7 +10,14 @@ Supalight runs Docker containers on a Mac with Apple silicon. It starts one smal
 You need:
 
 - a Mac with Apple silicon and macOS 15 or later
-- the Docker command line client. `brew install docker docker-buildx docker-compose` installs it with the plugins for `docker build` and `docker compose`. Homebrew then prints one more step that turns the plugins on.
+- the Docker command line client with its build and Compose plugins. If `docker compose version` does not print a version yet, install them:
+
+  ```sh
+  brew install docker docker-buildx docker-compose
+  mkdir -p ~/.docker/cli-plugins
+  ln -sfn "$(brew --prefix)"/opt/docker-buildx/bin/docker-buildx ~/.docker/cli-plugins/docker-buildx
+  ln -sfn "$(brew --prefix)"/opt/docker-compose/bin/docker-compose ~/.docker/cli-plugins/docker-compose
+  ```
 
 ## Install
 
@@ -34,13 +41,13 @@ Run a container. This one prints `aarch64`:
 docker run --rm alpine uname -m
 ```
 
-Publish a port, then open `http://localhost:8080`. `-p 8080:80` also lets other machines on your network connect, and `-p 127.0.0.1:8080:80` keeps the port on your Mac:
+Publish a port, then open `http://localhost:8080`. `docker rm -f web` removes the container again. `-p 8080:80` also lets other machines on your network connect, and `-p 127.0.0.1:8080:80` keeps the port on your Mac:
 
 ```sh
 docker run -d --name web -p 8080:80 nginx:alpine
 ```
 
-Share a folder. A container can mount anything under `/Users`, `/Volumes`, `/private`, `/tmp` and `/var/folders` by its Mac path. When you save a file on the Mac, a program that watches it in a container, such as `node --watch`, sees the change within about two seconds:
+Share a folder. A container can mount anything under `/Users`, `/Volumes`, `/private`, `/tmp` and `/var/folders` by its Mac path. When you save a file on the Mac, a program that watches it in a container, such as `node --watch`, sees the change, usually within two seconds:
 
 ```sh
 docker run --rm -v "$PWD":/work -w /work alpine ls
@@ -66,13 +73,13 @@ services:
     ports: ["8080:80"]
 ```
 
-Reach a server on your Mac from a container at `host.docker.internal`, for example `http://host.docker.internal:3000`.
+Reach a server that listens on your Mac's `127.0.0.1` from a container at `host.docker.internal`, for example `http://host.docker.internal:3000`.
 
 Use the window. It lists your containers, images and volumes, and groups the containers of a Compose project. Click a container to read its logs, or click its port to open it in the browser. The power button stops and starts the engine. Closing the window quits the app and leaves the engine running.
 
 ## Sleep, stop and data
 
-The VM shuts down after 60 seconds without work, and the next `docker` command starts it again. It stays up while a container is running or paused, while any container has a restart policy, and while a Docker client is connected. Stopped containers, images and volumes stay on disk.
+The VM shuts down after 60 seconds without work, and the next `docker` command starts it again. It stays up while a container is running or paused, while any container has a restart policy, while Docker runs a swarm or a plugin, and while a Docker client is connected. Stopped containers, images and volumes stay on disk.
 
 `supalight status` prints `Running`, `Sleeping` or `Stopped or starting`. It does not wake a sleeping VM.
 
@@ -115,7 +122,7 @@ Set the variables in your shell profile so that every start asks for the same va
 
 - Intel images run through Rosetta and do not start without it.
 - The VM takes memory from the Mac as it needs it, up to its limit, and gives it back only when it sleeps or stops. A container that runs for days keeps that memory taken.
-- Images, containers and volumes share one disk that grows with use, up to 256 GiB. It needs free space on the Mac to grow.
+- Images, containers and volumes share one disk that grows with use, up to 256 GiB. If the Mac runs out of free space, containers get `read-only file system` errors and can lose what they had just written. Free some space, then run `supalight stop` and `supalight start`.
 - A container start can hang when many containers start at the same moment. This is rare. The container stays in `Created` and so does every command that waits for it. `supalight stop` followed by `supalight start` clears it. The cause is [a fault in the Go runtime](https://github.com/golang/go/issues/81759) that a part of Docker Engine is built with.
 - macOS cannot eject a disk under `/Volumes` after a container has opened files on it. Run `supalight stop` first, or wait until the VM sleeps.
 - Every time a container opens a file in a shared folder, the request goes to the Mac. Folders with many small files, such as `node_modules`, are faster in a Docker volume.

@@ -1,6 +1,7 @@
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from idle import check
@@ -60,6 +61,11 @@ def temporary(folder, name):
     check((folder / "output").read_text() == "back\n", f"The Mac missed a write under {name}")
 
 
+def clock():
+    zone = run("-v", "/etc/localtime:/etc/localtime:ro", IMAGE, "date", "+%z")
+    check(zone == time.strftime("%z"), f"A container with the Mac's /etc/localtime is in time zone {zone}")
+
+
 def missing(folder):
     source = folder / "absent" / "deeper"
     run("-v", f"{source}:/made", IMAGE, "sh", "-ec", "echo filled >/made/file")
@@ -110,6 +116,7 @@ def main():
         temporary(Path(scratch), "$TMPDIR")
         missing(Path(fixed))
         single_file(Path(fixed))
+        clock()
         beside_volume(Path(fixed))
     instance_directory()
 

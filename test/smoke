@@ -77,3 +77,4 @@ python3 test/settings.py "$cli"
 python3 test/share.py "$cli"
 "$cli" stop
 python3 test/idle.py "$cli"
+python3 test/full.py "$cli"

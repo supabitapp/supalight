@@ -19,7 +19,7 @@
 #include "fuse_i.h"
 #include "share.h"
 
-enum { LOOKUPS_A_SECOND = 4096, CHANGES_A_ROUND = 256, LOCAL_BITS = 12, ECHO_SECONDS = 2 };
+enum { LOOKUPS_A_SECOND = 4096, CHANGES_A_ROUND = 256, LOCAL_BITS = 12, ECHO_SECONDS = 2, NAMES_A_FILE = 8 };
 
 struct local {
     const struct super_block *sb;
@@ -121,16 +121,24 @@ static bool made_here(const struct inode *inode, const struct qstr *name, const 
     return found;
 }
 
-static void note_state(struct inode *inode)
+static const struct path *share_with(const struct inode *inode)
 {
-    struct path path = {.dentry = d_find_any_alias(inode)};
-    struct sl_share_state state = unknown;
-    struct kstat stat;
     unsigned int index;
 
     for (index = 0; index < ARRAY_SIZE(roots); index++)
-        if (shares[index].mnt->mnt_sb == inode->i_sb) path.mnt = shares[index].mnt;
-    if (path.dentry && !vfs_getattr_nosec(&path, &stat, STATX_SIZE | STATX_MTIME | STATX_CTIME, 0))
+        if (shares[index].mnt->mnt_sb == inode->i_sb) return &shares[index];
+    return NULL;
+}
+
+static void note_state(struct inode *inode)
+{
+    const struct path *share = share_with(inode);
+    struct path path = {.dentry = d_find_any_alias(inode)};
+    struct sl_share_state state = unknown;
+    struct kstat stat;
+
+    if (share) path.mnt = share->mnt;
+    if (share && path.dentry && !vfs_getattr_nosec(&path, &stat, STATX_SIZE | STATX_MTIME | STATX_CTIME, 0))
         state = state_of(inode);
     note(inode, NULL, state);
     dput(path.dentry);
@@ -427,13 +435,32 @@ static void named(const struct change *change, u32 mask, struct inode *subject, 
     fsnotify_name(mask, subject, FSNOTIFY_EVENT_INODE, change->directory, &change->name, cookie);
 }
 
+static bool survives(struct inode *inode)
+{
+    const struct path *share = share_with(inode);
+    char *buffer = __getname();
+    struct dentry *alias;
+    bool found = false;
+    unsigned int tries;
+
+    for (tries = 0; share && buffer && !found && tries < NAMES_A_FILE && (alias = reachable(inode)); tries++) {
+        char *name = dentry_path_raw(alias, buffer, PATH_MAX);
+        struct path path;
+
+        dput(alias);
+        if (IS_ERR(name)) break;
+        if (vfs_path_lookup(share->dentry, share->mnt, name + 1, LOOKUP_REVAL | LOOKUP_NO_SYMLINKS | LOOKUP_NO_XDEV, &path)) continue;
+        found = d_inode(path.dentry) == inode;
+        path_put(&path);
+    }
+    if (buffer) __putname(buffer);
+    return found;
+}
+
 static void removed(struct inode *inode)
 {
-    struct dentry *other = reachable(inode);
-
-    if (other || (inode->i_nlink > 1 && !S_ISDIR(inode->i_mode))) fsnotify_inode(inode, FS_ATTRIB);
+    if (survives(inode)) fsnotify_inode(inode, FS_ATTRIB);
     else fsnotify_inoderemove(inode);
-    dput(other);
 }
 
 static void announce(const struct change *change)
@@ -610,7 +637,8 @@ static int __init start(void)
         fsnotify_init_mark(&marks[index], group);
         marks[index].mask = FS_MODIFY | FS_ATTRIB | FS_CLOSE_WRITE | FS_CREATE | FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO;
         ret = fsnotify_add_mark(&marks[index], sb, FSNOTIFY_OBJ_TYPE_SB, 0);
-        if (!ret) marked++;
+        if (ret) fsnotify_put_mark(&marks[index]);
+        else marked++;
     }
     if (!ret) ret = misc_register(&refresher);
     if (!ret) return 0;

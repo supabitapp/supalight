@@ -233,19 +233,31 @@ def check_deletions(watcher):
 
 def check_links(watcher):
     saves = watcher.share / "saves"
-    watcher.seed("linked")
-    os.link(saves / "linked", saves / "twin")
-    watcher.settle()
-    with running("-v", f"{watcher.share}:/share", IMAGE, "inotifyd", "-", "/share/saves/linked:ceDM") as follower:
-        check(watcher.run("cat /share/saves/twin") == (saves / "linked").read_text(), "Missing second name of a shared file")
-        (saves / "twin").unlink()
-        watcher.callbacks("/share/saves/twin")
-        check("d" in watcher.events["/share/saves/twin"], "Deleting one name of a file went unannounced")
+    first, second = saves / "linked", saves / "twin"
+
+    def follow():
+        watcher.seed("linked")
+        os.link(first, second)
         watcher.settle()
-        found = docker("logs", follower)
-        check("D" not in found, f"Deleting one name of a file ended the watch on its other name: {found!r}")
-        (saves / "linked").unlink()
-        check(eventually(lambda: "D" in docker("logs", follower)), "Deleting the last name of a file left its watch open")
+        return running("-v", f"{watcher.share}:/share", IMAGE, "inotifyd", "-", "/share/saves/linked:ceDM")
+
+    def ended(follower):
+        return "D" in docker("logs", follower)
+
+    for order in ((second, first), (first, second)):
+        with follow() as follower:
+            check(watcher.run("cat /share/saves/twin") == first.read_text(), "Missing second name of a shared file")
+            order[0].unlink()
+            watcher.callbacks(f"/share/saves/{order[0].name}")
+            watcher.settle()
+            check(not ended(follower), "Deleting one name of a file ended the watch on its other name")
+            order[1].unlink()
+            check(eventually(lambda: ended(follower)), "Deleting the last name of a file left its watch open")
+    with follow() as follower:
+        watcher.run("cat /share/saves/twin")
+        first.unlink()
+        second.unlink()
+        check(eventually(lambda: ended(follower)), "Deleting both names of a file at once left its watch open")
 
 
 def check_stranded(watcher, above):

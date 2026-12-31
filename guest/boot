@@ -24,7 +24,9 @@ if printf %s "$marker" | cmp -s -n "${#marker}" /dev/vdb -; then
     mkfs.ext4 -q -F -O ^fast_commit,verity -E nodiscard,lazy_journal_init=1 /dev/vdb
     dd if=/dev/zero of=/dev/vdb bs=512 count=1 2>/dev/null
 fi
-mount -o noatime -t ext4 /dev/vdb /var/lib
+state=$(od -An -tu1 -j1082 -N1 /dev/vdb)
+if [ $((state & 2)) != 0 ]; then e2fsck -p /dev/vdb || [ $? -lt 4 ]; fi
+mount -o noatime,errors=remount-ro,data_err=abort -t ext4 /dev/vdb /var/lib
 trap 'echo "Guest boot failed on line $LINENO" >&2; exec /sbin/shutdown' EXIT
 for root in Users Volumes private; do
     mount -t virtiofs -o nosuid,nodev "$root" "/$root"
