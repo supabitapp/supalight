@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 cli=${SUPALIGHT_BIN:-.build/supalight}
 SUPALIGHT_HOME=$(mktemp -d /tmp/supalight.XXXXXX)
 export SUPALIGHT_HOME
-unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER SUPALIGHT_CACHE_IMAGES SUPALIGHT_HOST_PORTS SUPALIGHT_SHARE SUPALIGHT_SHARE_MODE SUPALIGHT_SWAP_MIB
+unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER SUPALIGHT_HOST_PORTS
 DOCKER_HOST=$("$cli" socket)
 export DOCKER_HOST
 cleanup() {
@@ -62,7 +62,6 @@ docker run -d --name slow-stop -v proof:/data alpine:3.23 sh -ec '
 "$cli" stop
 test "$(du -m "$SUPALIGHT_HOME/data.raw" | cut -f1)" -lt "$((used + 128))"
 test ! -S "$SUPALIGHT_HOME/docker.sock"
-test ! -e "$SUPALIGHT_HOME/jobs.sock"
 "$cli" start
 test "$(docker run --rm --pull=never -v proof:/data alpine:3.23 cat /data/result)" = saved
 docker rm slow-stop >/dev/null

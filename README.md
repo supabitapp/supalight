@@ -200,32 +200,6 @@ Docker removes a container's directory without syncing its parent. If the VM sto
 
 A container start can hang under heavy parallel load. In [stress runs](test/stall.py) with 12 clients per VM, this happened about once in 10,000 starts. The process Docker starts beside each container is built with Go 1.27.5, where [garbage collection can wait forever](https://github.com/golang/go/issues/81759). The container stays in `Created`, and so does any request for it. Restart Supalight to clear it. Other containers keep working. The guest takes the fix from Alpine once its `containerd` package is built with Go 1.27.6 or later. Run `docker version --format '{{.Server.GoVersion}}'` to see the version Docker itself was built with.
 
-## Breaking changes
-
-Supalight serves one Docker socket with one container list. The jobs API, the `jobs.sock` socket and its separate container list no longer exist. Neither do `supalight run` and its `run.sock` socket. `supalight jobs`, `supalight start --jobs` and `supalight run` exit with status 2 and name this section. Nothing listens at `jobs.sock` or `run.sock`. Supalight never forwards a jobs request to Docker.
-
-Move each use of the jobs socket or `supalight run` as follows.
-
-| Earlier use | Use now |
-| --- | --- |
-| `supalight start --jobs` | `supalight start`. It waits for Docker. |
-| A foreground command, such as `supalight run IMAGE COMMAND` or `docker --host "$(supalight jobs)" run --rm IMAGE COMMAND` | `docker run --rm IMAGE COMMAND` with `--host "$(supalight socket)"`. Add `--entrypoint` where a script relied on `supalight run` replacing the image entrypoint. |
-| Piped input with `docker run --rm -i` | The same command with `--host "$(supalight socket)"`. |
-| A named or detached job, and `docker start`, `wait`, `logs`, `inspect`, `ps`, `stop`, `kill` or `rm` on it | The same Docker commands with `--host "$(supalight socket)"`. |
-| `--env`, `--workdir`, `--user`, `--add-host`, `--network=none` or `--network=container:ID` | The same flags with `--host "$(supalight socket)"`. |
-
-Review isolation before you move a script to the Docker socket. A job or a `supalight run` task ran without capabilities, behind a seccomp allowlist, with a writable layer in guest memory. A Docker container gets Docker's default capabilities and keeps its writable layer on the data disk until you remove it. Add `--rm`, `--cap-drop=ALL` and `--security-opt=no-new-privileges` where a script relied on those limits.
-
-`SUPALIGHT_CACHE_IMAGES` no longer exists. `supalight start` exits with status 2 while the variable is set. Unset it and add `--device=supalight.dev/rosetta=cached` to each trusted AMD64 container, as shown in [Try it](#try-it). Supalight no longer adds the Rosetta cache socket to a container on its own.
-
-`SUPALIGHT_SWAP_MIB` and the Mac-backed swap pool no longer exist. `supalight start` exits with status 2 while the variable is set. Unset it and give the VM the memory its jobs need with `SUPALIGHT_MEMORY_MIB`. The VM returns its memory to the Mac when it sleeps.
-
-`SUPALIGHT_SHARE` and `SUPALIGHT_SHARE_MODE` no longer exist, and neither does `/mnt/share`. `supalight start` exits with status 2 while either variable is set. Unset them and use the Mac path as the bind source, as shown in [Bind mount Mac folders](#bind-mount-mac-folders). The folders are always writable. Add `:ro` to a bind that must not change Mac files.
-
-A repeated `supalight start` with different [settings](#settings) fails instead of reporting success. Stop the instance first to change them.
-
-Jobs held their files and logs in guest memory. On an instance started by an earlier build, read the logs you need from the jobs socket with that build before you run `supalight stop`. Images stay on the data disk. An instance that used `supalight run` keeps read-only views of those images, so `docker rmi` may not free their space. Delete its home directory to start clean.
-
 ## Settings
 
 Set these before starting a stopped VM. Use the same home for each command that addresses that instance.

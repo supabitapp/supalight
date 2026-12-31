@@ -344,29 +344,6 @@ priv fn grants(record: str) -> str {
     "Host callback ports: $ports\n"
 }
 
-priv fn retired(command: str, option: Option<str>, cache_images: bool, swap: bool, share: str) -> Option<str> {
-    if command == "jobs" {
-        return .Some("The jobs socket was removed. Use docker with the Docker socket from supalight socket. See Breaking changes in README.md.")
-    }
-    if command == "run" {
-        return .Some("supalight run was removed. Use docker run --rm with the Docker socket from supalight socket. See Breaking changes in README.md.")
-    }
-    if command != "start" { return .None }
-    if option == .Some("--jobs") {
-        return .Some("start --jobs was removed. Run supalight start, then use the Docker socket. See Breaking changes in README.md.")
-    }
-    if cache_images {
-        return .Some("SUPALIGHT_CACHE_IMAGES was removed. Unset it and add --device=supalight.dev/rosetta=cached to each trusted AMD64 container. See Breaking changes in README.md.")
-    }
-    if swap {
-        return .Some("SUPALIGHT_SWAP_MIB was removed. Unset it and give the VM the memory its jobs need with SUPALIGHT_MEMORY_MIB. See Breaking changes in README.md.")
-    }
-    if !share.is_empty() {
-        return .Some("$share was removed. Unset it and use the Mac path as the bind source, as in -v /Users/me/app:/app. /Users, /Volumes, /private, /tmp and /var/folders are always shared. See Breaking changes in README.md.")
-    }
-    .None
-}
-
 priv const CONTEXT: str = "ce5a0a07a07d0f066952f5d71025a0e0a359d1946fc591b42402d051efaa5fbf"
 
 priv fn add_context(config: str, host: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -418,13 +395,6 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
         return 1
     }
     let option = std.sys.Env.arg(1)
-    let cache_images = std.sys.Env.var_non_empty("SUPALIGHT_CACHE_IMAGES").is_some()
-    let swap = std.sys.Env.var_non_empty("SUPALIGHT_SWAP_MIB").is_some()
-    let share = if std.sys.Env.var_non_empty("SUPALIGHT_SHARE").is_some() { "SUPALIGHT_SHARE" } else if std.sys.Env.var_non_empty("SUPALIGHT_SHARE_MODE").is_some() { "SUPALIGHT_SHARE_MODE" } else { "" }
-    if retired(command, option, cache_images, swap, share) is .Some(guidance) {
-        std.sys.Stdio.eprintln(guidance)
-        return 2
-    }
     let start = command == "start" && option.is_none()
     let force = option == .Some("--force") && std.sys.Env.arg(2).is_none()
     let stopping = command == "stop" && (option.is_none() || force)
@@ -595,18 +565,6 @@ test "a status reply counts only when its token matches a complete answer" {
     assert verdict("sleeping") is .None
     assert verdict(ok) is .None
     assert verdict("") is .None
-}
-
-test "retired commands explain where their use moved" {
-    assert retired("jobs", .None, false, false, "").unwrap_or("").contains("supalight socket")
-    assert retired("run", .Some("alpine"), false, false, "").unwrap_or("").contains("docker run --rm")
-    assert retired("start", .Some("--jobs"), false, false, "").unwrap_or("").contains("supalight start")
-    assert retired("start", .None, true, false, "").unwrap_or("").contains("--device=supalight.dev/rosetta=cached")
-    assert retired("start", .None, false, true, "").unwrap_or("").contains("SUPALIGHT_MEMORY_MIB")
-    assert retired("start", .None, false, false, "SUPALIGHT_SHARE_MODE").unwrap_or("").starts_with("SUPALIGHT_SHARE_MODE was removed. Unset it and use the Mac path")
-    assert retired("start", .None, false, false, "") is .None
-    assert retired("stop", .Some("--force"), true, true, "SUPALIGHT_SHARE") is .None
-    assert retired("status", .None, true, true, "SUPALIGHT_SHARE") is .None
 }
 
 test "a repeated start names every setting that differs from the active instance" {

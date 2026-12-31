@@ -1,3 +1,0 @@
-engine,workload,duration_s,baseline_mib,peak_mib,cpu_seconds,end_mib,5s_mib,30s_mib,65s_mib,vm_exit_s
-Supalight,cycles,70.293,428.64,611.16,15.86,611.16,611.11,611.1,2.17,60.16
-Supalight,256MiB,7.387,426.0,693.33,2.109,693.32,693.42,693.66,2.17,60.19

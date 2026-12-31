@@ -1,7 +1,9 @@
 import contextlib
+import http.client
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,11 +15,26 @@ from network import IMAGE, docker
 from settings import restart
 from streams import get
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
-from cycles import Engine
-
 
 SERVICE = ["sh", "-ec", "trap 'exit 0' TERM; while :; do sleep .1; done"]
+
+
+class Api(http.client.HTTPConnection):
+    def __init__(self):
+        super().__init__("localhost", timeout=30)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(os.environ["DOCKER_HOST"].removeprefix("unix://"))
+
+    def call(self, method, route, body=None):
+        self.request(method, "/v1.48/containers/" + route, json.dumps(body) if body else None,
+                     {"Content-Type": "application/json"})
+        response = self.getresponse()
+        payload = response.read()
+        check(200 <= response.status < 300, f"{route}: HTTP {response.status} {payload!r}")
+        return json.loads(payload) if payload else None
 
 
 def check_sockets():
@@ -26,16 +43,6 @@ def check_sockets():
     check(found == ["docker.sock", "probe.sock", "stop.sock"], f"unexpected sockets: {found}")
     for name in found:
         check((home / name).stat().st_mode & 0o777 == 0o600, f"{name} must be private")
-
-
-def check_retired(cli):
-    for args in (["jobs"], ["start", "--jobs"], ["run", IMAGE, "true"]):
-        result = subprocess.run([cli, *args], capture_output=True, timeout=10)
-        guidance = result.stderr.decode()
-        check(result.returncode == 2 and not result.stdout and guidance.count("\n") == 1 and
-              "was removed" in guidance and "Breaking changes in README.md" in guidance,
-              f"{args} did not fail with migration guidance: {result!r}")
-    check_sockets()
 
 
 @contextlib.contextmanager
@@ -60,11 +67,11 @@ def in_order(seen, *expected):
 def check_cli_container(api, actions):
     identifier = docker("create", "--name", "contract", "-i", IMAGE, "sh", "-ec", 'read line; echo "got $line"; exit 37')
     try:
-        check(api.api("GET", identifier + "/json")["Name"] == "/contract", "API cannot see the CLI's container")
+        check(api.call("GET", identifier + "/json")["Name"] == "/contract", "API cannot see the CLI's container")
         check(docker("ps", "-aq", "--no-trunc", "--filter", "name=^contract$") == identifier, "CLI list lost the ID")
         result = subprocess.run(["docker", "start", "-ai", "contract"], input=b"hello\n", capture_output=True, timeout=20)
         check((result.returncode, result.stdout) == (37, b"got hello\n"), f"wrong attached run: {result!r}")
-        check(api.api("POST", identifier + "/wait?condition=not-running")["StatusCode"] == 37, "API lost the exit code")
+        check(api.call("POST", identifier + "/wait?condition=not-running")["StatusCode"] == 37, "API lost the exit code")
         check(docker("logs", "contract") == "got hello", "logs lost after exit")
         seen = actions(identifier, "die")
         check(in_order(seen, "create", "start", "die"), f"wrong events for the CLI's container: {seen}")
@@ -74,10 +81,10 @@ def check_cli_container(api, actions):
 
 
 def check_api_container(api, actions):
-    identifier = api.create("arm64", IMAGE, SERVICE, "bridge")
+    identifier = api.call("POST", "create", {"Image": IMAGE, "Cmd": SERVICE})["Id"]
     docker("network", "create", "contract")
     try:
-        api.api("POST", identifier + "/start")
+        api.call("POST", identifier + "/start")
         check(docker("inspect", "-f", "{{.State.Running}}", identifier) == "true", "CLI cannot see the API's container")
         docker("network", "connect", "contract", identifier)
         networks = json.loads(docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", identifier))
@@ -106,7 +113,7 @@ def check_compose(api, actions):
             "image": IMAGE, "command": SERVICE, "pull_policy": "never", "stop_grace_period": "1s"}}}))
         subprocess.run([*compose, "up", "-d"], check=True, capture_output=True, timeout=60, env=env)
         identifier = subprocess.check_output([*compose, "ps", "-q", "--no-trunc", "web"], text=True, timeout=20, env=env).strip()
-        labels = api.api("GET", identifier + "/json")["Config"]["Labels"]
+        labels = api.call("GET", identifier + "/json")["Config"]["Labels"]
         check(labels["com.docker.compose.service"] == "web", "API cannot see the Compose container")
         check(docker("inspect", "-f", "{{.State.Running}}", identifier) == "true", "CLI cannot see the Compose container")
         subprocess.run([*compose, "down", "-t", "1"], check=True, capture_output=True, timeout=60, env=env)
@@ -142,8 +149,7 @@ def check_service():
 
 
 def main(cli):
-    check_retired(cli)
-    with events() as actions, contextlib.closing(Engine("Docker=" + os.environ["DOCKER_HOST"])) as api:
+    with events() as actions, contextlib.closing(Api()) as api:
         check_cli_container(api, actions)
         check_api_container(api, actions)
         check_compose(api, actions)

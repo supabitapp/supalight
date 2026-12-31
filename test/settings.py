@@ -81,25 +81,7 @@ def repeated_start():
         callback(service, allowed=False)
 
 
-def retired():
-    subprocess.run([sys.argv[1], "stop"], check=True, timeout=35)
-    moved = {"SUPALIGHT_CACHE_IMAGES": "--device=supalight.dev/rosetta=cached", "SUPALIGHT_SWAP_MIB": "SUPALIGHT_MEMORY_MIB",
-             "SUPALIGHT_SHARE": "Mac path as the bind source", "SUPALIGHT_SHARE_MODE": "Mac path as the bind source"}
-    for active in (False, True):
-        for name, instead in moved.items():
-            result = start(**{name: "1024"})
-            reason = result.stderr
-            if (result.returncode != 2 or result.stdout or reason.count("\n") != 1 or
-                    f"{name} was removed" not in reason or instead not in reason):
-                raise RuntimeError(f"retired setting accepted or unexplained: {result!r}")
-        if not active:
-            if status() != ["Stopped or starting"]:
-                raise RuntimeError("a retired setting started the VM")
-            subprocess.run([sys.argv[1], "start"], check=True, timeout=35, stdout=subprocess.DEVNULL)
-
-
 if __name__ == "__main__":
     fresh_disk()
-    retired()
     repeated_start()
     host_ports()
