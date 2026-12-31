@@ -186,9 +186,7 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
             s.problem = ""
         }
         .Visit { address } => ui.desktop.open_url("http://$address") catch { e => s.problem = "Cannot open $address: $e" }
-        .Power => {
-            power(mut s, mut child, !(s.engine is .Running))
-        }
+        .Power => power(mut s, mut child, !(s.engine is .Running))
         .Tick => {
             settle(mut s, mut child)
             if s.polls() { refresh(mut s) }

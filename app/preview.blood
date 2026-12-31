@@ -1,36 +1,35 @@
 namespace supalight.app.preview
 
-priv struct Sample { id: str, name: str, image: str, status: str, project: str = "", service: str = "", port: u64 = 0 }
+priv const CONTAINERS: str = r#"[
+{"Id":"api","Names":["/shop-api-1"],"Image":"node:22-slim","ImageID":"sha256:node","State":"running","Status":"Up 3 minutes","Ports":[{"IP":"0.0.0.0","PrivatePort":3000,"PublicPort":3000,"Type":"tcp"},{"IP":"::","PrivatePort":3000,"PublicPort":3000,"Type":"tcp"}],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"api"},"Mounts":[]},
+{"Id":"db","Names":["/shop-db-1"],"Image":"postgres:18","ImageID":"sha256:postgres","State":"running","Status":"Up 3 minutes (healthy)","Ports":[{"IP":"127.0.0.1","PrivatePort":5432,"PublicPort":5432,"Type":"tcp"}],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"db"},"Mounts":[{"Type":"volume","Name":"shop_db"}]},
+{"Id":"web","Names":["/shop-web-1"],"Image":"nginx:alpine","ImageID":"sha256:nginx","State":"running","Status":"Up 3 minutes","Ports":[{"IP":"0.0.0.0","PrivatePort":80,"PublicPort":8080,"Type":"tcp"},{"IP":"::","PrivatePort":80,"PublicPort":8080,"Type":"tcp"}],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"},"Mounts":[]},
+{"Id":"worker","Names":["/shop-worker-1"],"Image":"node:22-slim","ImageID":"sha256:node","State":"running","Status":"Up 3 minutes","Ports":[],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"worker"},"Mounts":[]},
+{"Id":"wiki","Names":["/wiki-server-1"],"Image":"python:3.14-alpine","ImageID":"sha256:python","State":"exited","Status":"Exited (0) 2 days ago","Ports":[],"Labels":{"com.docker.compose.project":"wiki","com.docker.compose.service":"server"},"Mounts":[{"Type":"volume","Name":"wiki_pages"}]},
+{"Id":"redis","Names":["/redis-cache"],"Image":"redis:8","ImageID":"sha256:redis","State":"running","Status":"Up 2 hours","Ports":[{"IP":"0.0.0.0","PrivatePort":6379,"PublicPort":6379,"Type":"tcp"}],"Labels":{},"Mounts":[]},
+{"Id":"one-off","Names":["/one-off"],"Image":"alpine:3.23","ImageID":"sha256:alpine","State":"exited","Status":"Exited (0) 4 days ago","Ports":[],"Labels":{},"Mounts":[]}
+]"#
 
-priv fn container(c: Sample) -> supalight.app.Container {
-    let state = if c.status.starts_with("Up") { "running" } else { "exited" }
-    supalight.app.Container {
-        id: c.id.clone(), names: .Some(["/${c.name}"]), image: c.image.clone(), image_id: "sha256:${c.image}", state, status: c.status.clone()
-        ports: .Some(if c.port == 0 { [] } else { [supalight.app.Port { public: c.port, kind: "tcp" }] })
-        mounts: .Some([supalight.app.Mount { kind: "volume", name: "${c.project}_orders" }])
-        labels: .Some(supalight.app.Labels { project: c.project.clone(), service: c.service.clone() })
-    }
-}
+priv const IMAGES: str = r#"[
+{"Id":"sha256:node","RepoTags":["node:22-slim"],"Created":1797408000,"Size":229000000},
+{"Id":"sha256:postgres","RepoTags":["postgres:18"],"Created":1798790400,"Size":456000000},
+{"Id":"sha256:nginx","RepoTags":["nginx:alpine"],"Created":1799740800,"Size":53100000},
+{"Id":"sha256:python","RepoTags":["python:3.14-alpine"],"Created":1799222400,"Size":49200000},
+{"Id":"sha256:redis","RepoTags":["redis:8"],"Created":1794816000,"Size":138000000},
+{"Id":"sha256:alpine","RepoTags":["alpine:3.23"],"Created":1797408000,"Size":8800000},
+{"Id":"sha256:77aa0123456789ab","RepoTags":null,"Created":1799999990,"Size":1234567890}
+]"#
 
-priv fn sample(dark: bool) -> supalight.app.State {
-    let long = "a-container-with-a-very-long-name-that-someone-really-did-give-it-in-production-last-week"
-    supalight.app.State {
-        home: "", engine: .Running, loaded: true, dark, now: 1000000
-        containers: supalight.app.arranged([
-            container(Sample { id: "1", name: "shop-web-1", image: "nginx:alpine", status: "Up 3 minutes", project: "shop", service: "web", port: 8080 })
-            container(Sample { id: "2", name: "shop-worker-1", image: "node:22-slim", status: "Up 3 minutes", project: "shop", service: "worker" })
-            container(Sample { id: "3", name: "shop-db-1", image: "postgres:18", status: "Up 3 minutes (healthy)", project: "shop", service: "db", port: 5432 })
-            container(Sample { id: "4", name: "redis-cache", image: "redis:8", status: "Up 2 hours", port: 6379 })
-            container(Sample { id: "5", name: "one-off", image: "alpine:3.23", status: "Exited (0) 4 days ago" })
-            container(Sample { id: "6", name: long, image: "registry.example.com/team/platform/service-with-a-long-name:2026.12.30-rc1", status: "Exited (137) 2 weeks ago" })
-        ])
-        images: [
-            supalight.app.Image { id: "sha256:nginx:alpine", tags: .Some(["nginx:alpine"]), created: 900000, size: 53100000 }
-            supalight.app.Image { id: "sha256:postgres:18", tags: .Some(["postgres:18"]), created: 100000, size: 456000000 }
-            supalight.app.Image { id: "sha256:77aa0123456789", tags: .None, created: 999990, size: 1234567890 }
-        ]
-        volumes: [supalight.app.Volume { name: "shop_orders" }, supalight.app.Volume { name: "scratch" }]
-    }
+priv const VOLUMES: str = r#"{"Volumes":[{"Name":"shop_db","CreatedAt":"2026-12-01T09:30:00Z"},{"Name":"wiki_pages","CreatedAt":"2026-11-12T16:05:00Z"},{"Name":"scratch","CreatedAt":"2026-12-30T22:41:00Z"}]}"#
+
+fn answer(body: str) -> Vec<u8> { std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\n$body") }
+
+fn sample(dark: bool) -> supalight.app.State {
+    let s = supalight.app.State { home: "", dark, now: 1800000000 }
+    s.receive(.Containers, answer(CONTAINERS))
+    s.receive(.Images, answer(IMAGES))
+    s.receive(.Volumes, answer(VOLUMES))
+    s
 }
 
 priv fn screen(name: str, dark: bool) -> supalight.app.State {
@@ -41,10 +40,14 @@ priv fn screen(name: str, dark: bool) -> supalight.app.State {
     if name == "stopped" { s.engine = .Stopped }
     if name == "failed" { s.engine = .Failed { reason: "Host callback port 3000 is not valid. Fix SUPALIGHT_HOST_PORTS and start again." } }
     if name == "starting" { s.engine = .Starting; s.loaded = false }
-    if name == "problem" { s.problem = "conflict: unable to delete postgres:18 (must be forced) - container 3 is using its referenced image" }
-    if name == "confirm" { s.asking = .Some(.Containers { ids: ["1", "2", "3"], name: "shop" }) }
+    if name == "confirm" { s.asking = .Some(.Containers { ids: ["api", "db", "web", "worker"], name: "shop" }) }
+    if name == "problem" {
+        s.problem = "conflict: unable to delete postgres:18 (must be forced) - container db is using its referenced image"
+        s.containers[6].names = .Some(["/a-container-with-a-very-long-name-that-someone-really-did-give-it-in-production-last-week"])
+        s.containers[6].image = "registry.example.com/team/platform/service-with-a-long-name:2026.12.30-rc1"
+    }
     if name == "logs" {
-        s.open = .Some("1")
+        s.open = .Some("web")
         s.logs_rev = 1
         for i in 0..200u64 { s.logs.push("172.18.0.1 - - [30/Dec/2026:23:${10 + i % 50}:07 +0000] \"GET /orders/$i HTTP/1.1\" 200 ${i * 37}") }
     }

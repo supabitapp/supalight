@@ -1,10 +1,5 @@
 namespace supalight.app
 
-priv fn listed() -> State {
-    let list = std.json.decode<Vec<Container>>(r#"[{"Id":"web1","Names":["/web"],"Image":"nginx","State":"running","Status":"Up","Ports":[{"PrivatePort":80,"PublicPort":8080,"Type":"tcp"}]},{"Id":"job1","Names":["/job"],"Image":"alpine","State":"exited","Status":"Exited (0)"}]"#) ?? []
-    State { home: "", engine: .Running, loaded: true, containers: arranged(move list) }
-}
-
 priv struct Probe { s: State, sent: Vec<Msg> }
 
 priv fn paint(p: Probe, mut v: ui.View<Msg>) { draw(p.s, mut v) }
@@ -27,28 +22,27 @@ priv fn press(s: State, path: [str]) -> Vec<Msg> {
 }
 
 test "a row opens the container and its buttons act on it" {
-    let s = listed()
-    let list: [str; 4] = ["root", "content", "list", "web1"]
-    let opened = press(s, list)
-    assert opened.len() == 1 && opened[0] is .Open { id } && id == "web1"
-    let stopped = press(s, ["root", "content", "list", "web1", "actions", "switch"])
-    assert stopped.len() == 1 && stopped[0] is .Do { act, ids } && act == .Stop && ids == ["web1"]
-    let started = press(s, ["root", "content", "list", "job1", "actions", "switch"])
-    assert started.len() == 1 && started[0] is .Do { act, ids } && act == .Start && ids == ["job1"]
-    let visited = press(s, ["root", "content", "list", "web1", "actions", "localhost:8080"])
+    let s = preview.sample(true)
+    let opened = press(s, ["root", "content", "list", "web"])
+    assert opened.len() == 1 && opened[0] is .Open { id } && id == "web"
+    let stopped = press(s, ["root", "content", "list", "web", "actions", "switch"])
+    assert stopped.len() == 1 && stopped[0] is .Do { act, ids } && act == .Stop && ids == ["web"]
+    let started = press(s, ["root", "content", "list", "one-off", "actions", "switch"])
+    assert started.len() == 1 && started[0] is .Do { act, ids } && act == .Start && ids == ["one-off"]
+    let visited = press(s, ["root", "content", "list", "web", "actions", "localhost:8080"])
     assert visited.len() == 1 && visited[0] is .Visit { address } && address == "localhost:8080"
-    let asked = press(s, ["root", "content", "list", "web1", "actions", "delete"])
-    assert asked.len() == 1 && asked[0] is .Ask { target } && target is .Containers { ids, name } && ids == ["web1"] && name == "web"
+    let asked = press(s, ["root", "content", "list", "web", "actions", "delete"])
+    assert asked.len() == 1 && asked[0] is .Ask { target } && target is .Containers { ids, name } && ids == ["web"] && name == "web"
 }
 
 test "the power button and the sidebar send their own messages" {
-    let s = listed()
+    let s = preview.sample(true)
     assert press(s, ["root", "sidebar", "engine", "power"])[0] is .Power
     assert press(s, ["root", "sidebar", "Images"])[0] is .Show { section } && section == .Images
 }
 
 test "nothing polls a sleeping engine from the background" {
-    let s = listed()
+    let s = preview.sample(true)
     assert s.polls()
     s.focused = false
     assert s.polls()
@@ -61,43 +55,48 @@ test "nothing polls a sleeping engine from the background" {
 }
 
 test "a failed change is shown and old logs never replace a newer container's" {
-    let s = listed()
+    let s = preview.sample(true)
     assert !s.receive(.Change { id: "scratch", method: "DELETE", path: "/volumes/scratch" }, std.bytes.of_str("HTTP/1.0 409 Conflict\r\n\r\n{\"message\":\"volume is in use\"}"))
     assert s.problem == "volume is in use"
-    s.open = .Some("web1")
-    s.receive(.Logs { id: "job1" }, std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nold\n"))
+    s.open = .Some("web")
+    s.receive(.Logs { id: "one-off" }, preview.answer("old\n"))
     assert s.logs.is_empty()
-    s.receive(.Logs { id: "web1" }, std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nnew\n"))
+    s.receive(.Logs { id: "web" }, preview.answer("new\n"))
     assert s.logs == ["new"] && s.logs_rev == 1
-    s.receive(.Logs { id: "web1" }, std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nnew\n"))
+    s.receive(.Logs { id: "web" }, preview.answer("new\n"))
     assert s.logs_rev == 1
 }
 
-priv fn ok(body: str) -> str { "HTTP/1.0 200 OK\r\n\r\n$body" }
-
 test "a confirmation closes when its target is gone or replaced" {
-    let s = listed()
+    let s = preview.sample(true)
     s.asking = .Some(.Volume { name: "scratch", made: "one" })
-    s.receive(.Volumes, std.bytes.of_str(ok(r#"{"Volumes":[{"Name":"scratch","CreatedAt":"one"}]}"#)))
+    s.receive(.Volumes, preview.answer(r#"{"Volumes":[{"Name":"scratch","CreatedAt":"one"}]}"#))
     assert s.asking.is_some()
-    s.receive(.Volumes, std.bytes.of_str(ok(r#"{"Volumes":[{"Name":"scratch","CreatedAt":"two"}]}"#)))
+    s.receive(.Volumes, preview.answer(r#"{"Volumes":[{"Name":"scratch","CreatedAt":"two"}]}"#))
     assert s.asking.is_none()
-    s.asking = .Some(.Containers { ids: ["web1", "job1"], name: "shop" })
-    s.receive(.Containers, std.bytes.of_str(ok(r#"[{"Id":"web1"}]"#)))
+    s.asking = .Some(.Containers { ids: ["web", "one-off"], name: "shop" })
+    s.receive(.Containers, preview.answer(r#"[{"Id":"web"}]"#))
     assert s.asking.is_none()
+}
+
+test "a volume replaced since the question is not deleted" {
+    let s = preview.sample(true)
+    let check: Purpose = .Check { name: "scratch", made: "one" }
+    assert s.receive(check, preview.answer(r#"{"Name":"scratch","CreatedAt":"one"}"#)) && s.problem == ""
+    assert !s.receive(check, preview.answer(r#"{"Name":"scratch","CreatedAt":"two"}"#)) && s.problem.contains("was replaced")
 }
 
 test "a late answer cannot undo a stop in progress" {
-    let s = listed()
+    let s = preview.sample(true)
     s.engine = .Stopping
-    s.receive(.Containers, std.bytes.of_str(ok("[]")))
-    assert s.engine is .Stopping && s.containers.len() == 2
+    s.receive(.Containers, preview.answer("[]"))
+    assert s.engine is .Stopping && !s.containers.is_empty()
 }
 
 test "a slow change keeps only its own container busy" {
-    let s = listed()
-    let stop: Purpose = .Change { id: "web1", method: "POST", path: "/containers/web1/stop" }
+    let s = preview.sample(true)
+    let stop: Purpose = .Change { id: "web", method: "POST", path: "/containers/web/stop" }
     s.calls.push(Call { fd: -1, purpose: stop.clone(), reply: std.bytes.Bytes.new() })
-    assert s.busy("web1") && !s.busy("job1")
-    assert s.asks(stop) && !s.asks(.Change { id: "web1", method: "DELETE", path: "/containers/web1?force=1" })
+    assert s.busy("web") && !s.busy("one-off")
+    assert s.asks(stop) && !s.asks(.Change { id: "web", method: "DELETE", path: "/containers/web?force=1" })
 }
