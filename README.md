@@ -43,7 +43,7 @@ The first translation can take seconds. Later containers can reuse the compiled 
 
 Opening the app starts the engine. The window lists containers, images and volumes, and groups containers by Compose project. Click a container to follow its logs, or click its port to open it in the browser. The power button stops and starts the engine. Closing the window quits the app and leaves the engine to [sleep when idle](#when-the-vm-sleeps).
 
-The app and the command line share one engine and one home directory. If you started the engine from the terminal, the app uses it as it is. The window refreshes once a second. In the background it stops asking when no container runs, so an open window does not keep an idle VM awake.
+The command line comes with the app, at `Supalight.app/Contents/Resources/engine/supalight`. Link it into a directory on your `PATH` to use it from a terminal. The app and the command line share one engine and one home directory. If you started the engine from the terminal, the app uses it as it is. The window refreshes once a second. In the background it stops asking when no container runs, so an open window does not keep an idle VM awake.
 
 The app is a [Blood package](app) on Blood's native UI toolkit. It talks to `docker.sock` like any other client and never blocks on it. `make app-check` drives its logic against a temporary engine. `make app-preview` renders every screen in both themes to `.build/previews` without a VM.
 
@@ -272,4 +272,4 @@ See the [benchmark instructions and measurements](bench/README.md) for the timed
 
 The tests keep each image they pull as an archive in `.build/images` and load it from there on later runs. When Docker Hub refuses a pull, they fetch the same official image from `mirror.gcr.io`. Delete the directory to pull again.
 
-`make bundle` packs `supalight`, `supalight-vm` and the `guest` directory into `.build/supalight-VERSION-arm64.tar.gz` with a `SHA256SUMS` file. It unpacks the archive again, checks every sum and the worker's signature, then writes the archive's own checksum beside it. Run the smoke test against an unpacked bundle with `SUPALIGHT_BIN=/absolute/path/supalight ./test/smoke`.
+`make bundle` packs `Supalight.app`, with the engine inside, into `.build/supalight-VERSION-arm64.zip`. It unpacks the archive again, checks the signatures of the app and the VM worker, then writes the archive's checksum beside it. Run the smoke test against an unpacked app with `SUPALIGHT_BIN=/absolute/path/Supalight.app/Contents/Resources/engine/supalight ./test/smoke`.

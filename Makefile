@@ -113,19 +113,16 @@ app-check: app
 	blood build supalight.app.check.main -o .build/app-check/MacOS/check
 	./test/app .build/app-check/MacOS/check
 
-BUNDLE := supalight-$(VERSION)-arm64
+ARCHIVE := supalight-$(VERSION)-arm64.zip
 
 .PHONY: bundle
-bundle: .build/$(BUNDLE).tar.gz
-.build/$(BUNDLE).tar.gz: .build/supalight .build/supalight-vm .build/guest/.ready
-	rm -rf .build/$(BUNDLE) .build/$(BUNDLE).check
-	mkdir -p .build/$(BUNDLE)/guest .build/$(BUNDLE).check
-	cp .build/supalight .build/supalight-vm .build/$(BUNDLE)/
-	cp .build/guest/Image .build/guest/system.ext4 .build/$(BUNDLE)/guest/
-	cd .build/$(BUNDLE) && shasum -a 256 supalight supalight-vm guest/Image guest/system.ext4 > SHA256SUMS
-	tar -C .build -czf $@.tmp $(BUNDLE)
-	tar -C .build/$(BUNDLE).check -xzf $@.tmp
-	cd .build/$(BUNDLE).check/$(BUNDLE) && shasum -a 256 -c SHA256SUMS && codesign --verify --strict supalight-vm
-	rm -rf .build/$(BUNDLE) .build/$(BUNDLE).check
+bundle: .build/$(ARCHIVE)
+.build/$(ARCHIVE): $(APP)/Contents/_CodeSignature/CodeResources
+	rm -rf $@.tmp .build/unpacked
+	ditto -c -k --keepParent $(APP) $@.tmp
+	ditto -x -k $@.tmp .build/unpacked
+	codesign --verify --strict --deep .build/unpacked/Supalight.app
+	codesign --verify --strict .build/unpacked/Supalight.app/Contents/Resources/engine/supalight-vm
+	rm -rf .build/unpacked
 	mv $@.tmp $@
-	cd .build && shasum -a 256 $(BUNDLE).tar.gz > $(BUNDLE).tar.gz.sha256
+	cd .build && shasum -a 256 $(ARCHIVE) > $(ARCHIVE).sha256
