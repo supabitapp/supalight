@@ -10,6 +10,7 @@ Package {
             "arm:",
             "askIdle:",
             "availability",
+            "getrlimit",
             "listen",
             "new",
             "objc_autoreleasePoolPop",
@@ -18,6 +19,7 @@ Package {
             "part",
             "setCPUCount:",
             "setMemorySize:",
+            "setrlimit",
             "sl_*",
         ]
         macos: Link {

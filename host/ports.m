@@ -95,8 +95,13 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
         sl_udp(fd, lease);
         return;
     }
+    static dispatch_queue_t arrivals;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        arrivals = dispatch_queue_create("supalight.arrivals", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    });
     __block BOOL large = NO;
-    dispatch_source_t source = sl_listen(fd, ^(int client) {
+    void (^receive)(int) = ^(int client) {
         dispatch_block_t connect = ^{
             if (!sl_pending(client, lease)) { close(client); return; }
             [device connectToPort:ntohl(request.service) completionHandler:^(VZVirtioSocketConnection *guest, NSError *__unused error) {
@@ -109,6 +114,9 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
         };
         if (large) sl_connect(client, mac, ntohl(request.direct), lease, connect);
         else connect();
+    };
+    dispatch_source_t source = sl_listen(fd, arrivals, ^(int client) {
+        dispatch_async(dispatch_get_main_queue(), ^{ receive(client); });
     });
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
     sl_ready(lease.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{

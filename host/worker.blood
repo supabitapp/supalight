@@ -15,6 +15,20 @@ priv struct Configuration { priv raw: u64 }
 priv const ROSETTA_INSTALLED: i64 = 2
 priv const BOOT: str = "console=hvc0 root=/dev/vda ro rootfstype=ext4 rootwait loglevel=4 panic=-1 swiotlb=512 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1"
 
+priv const OPEN_FILES: i32 = 8
+priv const MOST_OPEN_FILES: u64 = 131072
+
+@derive(Copy)
+@repr(C)
+priv struct Limit { current: u64 = 0, most: u64 = 0 }
+
+priv extern service Process {
+    fn limit(kind: i32, mut limit: Limit) -> i32 = "getrlimit"
+    fn set_limit(kind: i32, limit: Limit) -> i32 = "setrlimit"
+}
+
+priv fn raised(limit: Limit) -> Limit { Limit { current: std.num.max(limit.current, std.num.min(limit.most, MOST_OPEN_FILES)), ..limit } }
+
 priv extern service Virtualization {
     fn pool() -> Pool = "objc_autoreleasePoolPush"
     fn drain(pool: Pool) = "objc_autoreleasePoolPop"
@@ -135,11 +149,19 @@ priv fn work(args: [str]) -> u8 needs { Virtualization, Adapter, std.sys.Fs, std
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Virtualization, Adapter } {
+    provide { std.sys.Host, Process, Virtualization, Adapter } {
+        let limit = Limit {}
+        if Process.limit(OPEN_FILES, mut limit) == 0 { let _ = Process.set_limit(OPEN_FILES, raised(limit)) }
         let pool = Virtualization.pool()
         defer Virtualization.drain(pool)
         work(std.os.args())
     }
+}
+
+test "the worker raises a low file limit and keeps a higher one" {
+    assert raised(Limit { current: 256, most: std.i64.MAX.to_u64() }).current == 131072
+    assert raised(Limit { current: 256, most: 4096 }).current == 4096
+    assert raised(Limit { current: 1048576, most: 1048576 }).current == 1048576
 }
 
 test "the worker takes six settings and two sockets" {

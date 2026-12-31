@@ -10,7 +10,7 @@ void sl_ready(int fd, dispatch_source_type_t type, dispatch_block_t action);
 void sl_udp(int fd, VZVirtioSocketConnection *lease);
 void sl_engine(int client, VZVirtioSocketConnection *socket, dispatch_block_t finished);
 void sl_forward(int client, VZVirtioSocketConnection *connection, dispatch_block_t finished);
-dispatch_source_t sl_listen(int listener, void (^receive)(int));
+dispatch_source_t sl_listen(int listener, dispatch_queue_t queue, void (^receive)(int));
 void sl_watch(VZVirtioSocketDevice *device);
 
 @interface SLNetwork : NSObject <VZVirtioSocketListenerDelegate>

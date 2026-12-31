@@ -51,7 +51,7 @@ priv fn offer(target: Address, mut request: [u8]) -> i32 needs { Linux, std.os.L
     let local = Address {}
     let _ = Linux.name(fd, mut local.bytes, mut local.size)?
     std.os.fcntl_nonblocking(LISTENER, true)?
-    let _ = Linux.listen(LISTENER, 256)?
+    let _ = Linux.listen(LISTENER, 4096)?
     std.bytes.store_u32_be_slice(mut request, 4, std.bytes.load_u32_le(local.bytes, 4))
     if target.family() == INET { std.bytes.store_u32_be_slice(mut request, 8, route(target)) }
     fd
@@ -129,7 +129,7 @@ priv fn entrance() -> i32 needs { Linux } fails { std.os.Errno } {
     let _ = Linux.set(fd, SOCKET, REUSE, [1, 0, 0, 0], 4)?
     let local = internet(.V4(std.sys.Ipv4Addr { addr: GATEWAY }), NETWORK.to_u16())
     let _ = Linux.bind(fd, local.bytes, local.size)?
-    let _ = Linux.listen(fd, 256)?
+    let _ = Linux.listen(fd, 4096)?
     fd
 }
 

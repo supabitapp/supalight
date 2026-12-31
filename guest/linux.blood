@@ -103,7 +103,7 @@ fn service(port: u32, flags: i32) -> i32 needs { Linux } fails { std.os.Errno } 
     let fd = Linux.socket(VSOCK.to_i32(), STREAM | flags, 0)?
     let local = vsock(ANY, port)
     let _ = Linux.bind(fd, local.bytes, local.size)?
-    let _ = Linux.listen(fd, 256)?
+    let _ = Linux.listen(fd, 4096)?
     fd
 }
 

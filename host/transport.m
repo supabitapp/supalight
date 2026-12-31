@@ -66,12 +66,14 @@ void sl_relay(int client, int guest, dispatch_block_t finished) {
     });
 }
 
-dispatch_source_t sl_listen(int listener, void (^receive)(int)) {
+dispatch_source_t sl_listen(int listener, dispatch_queue_t queue, void (^receive)(int)) {
     fcntl(listener, F_SETFL, fcntl(listener, F_GETFL) | O_NONBLOCK);
-    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, listener, 0, dispatch_get_main_queue());
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, listener, 0, queue);
     dispatch_source_set_event_handler(source, ^{
-        int client = accept(listener, NULL, NULL);
-        if (client >= 0) receive(client);
+        for (int client; (client = accept(listener, NULL, NULL)) >= 0;) {
+            if (client < getdtablesize() / 2) receive(client);
+            else close(client);
+        }
     });
     dispatch_resume(source);
     return source;

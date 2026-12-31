@@ -15,6 +15,7 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+ulimit -Sn 256
 "$cli" start &
 first=$!
 "$cli" start
@@ -26,6 +27,7 @@ python3 test/streams.py
 python3 test/network.py
 ./test/pull linux/arm64 node:22.23.3-bookworm-slim
 python3 test/datagrams.py node:22.23.3-bookworm-slim linux/arm64
+python3 test/crowd.py node:22.23.3-bookworm-slim
 python3 test/routes.py
 python3 test/binds.py
 test "$(docker run --rm alpine:3.23 uname -m)" = aarch64

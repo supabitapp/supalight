@@ -259,6 +259,7 @@ Every build boots the same kernel. The [guest build](guest/Dockerfile) compiles 
 | Source SHA-256 | `8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e` |
 | Release | `7.3.11-supalight` |
 | CPU limit | 64, from `CONFIG_NR_CPUS=64` |
+| Relayed connections | About 32,000 at once. The VM worker closes new ones beyond that |
 | BTF | Missing. The kernel has no debug information, so `/sys/kernel/btf` does not exist. |
 | Module signing | The build signs nothing and the kernel has no signing key. It loads unsigned modules and marks itself tainted. |
 

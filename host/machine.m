@@ -200,7 +200,7 @@ static NSUInteger answerEnd(NSData *reply) {
 
 - (void)listen {
     __weak Machine *weak = self;
-    self.listener = sl_listen(self.api, ^(int client) { [weak accept:client]; });
+    self.listener = sl_listen(self.api, dispatch_get_main_queue(), ^(int client) { [weak accept:client]; });
 }
 
 - (void)part {
@@ -250,7 +250,7 @@ static NSUInteger answerEnd(NSData *reply) {
         }
         [socket close];
         __weak Machine *weak = self;
-        self.control = sl_listen(stop, ^(int client) {
+        self.control = sl_listen(stop, dispatch_get_main_queue(), ^(int client) {
             VZVirtioSocketConnection *channel = weak.shutdownChannel;
             [weak stopRequested];
             sl_ready(client, DISPATCH_SOURCE_TYPE_READ, ^{
@@ -265,7 +265,7 @@ static NSUInteger answerEnd(NSData *reply) {
         dispatch_resume(self.timer);
         self.node = [self served];
         self.probing = [NSMutableSet set];
-        self.prober = sl_listen(self.status, ^(int client) { [weak probe:client]; });
+        self.prober = sl_listen(self.status, dispatch_get_main_queue(), ^(int client) { [weak probe:client]; });
         sl_relay_ready(self.life, self);
     }];
 }
