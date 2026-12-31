@@ -53,6 +53,18 @@ Supalight saves any previous socket link and leaves actual sockets and regular f
 
 Only your account can access the socket. Anyone with socket access can read and change shared files with your Mac account's permissions.
 
+## Testcontainers
+
+For a Node.js project that uses Testcontainers, start Supalight and run the tests with both socket paths set for that command.
+
+```sh
+DOCKER_HOST="$(supalight socket)" \
+TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock \
+npm test
+```
+
+`DOCKER_HOST` connects the test process on your Mac to Supalight. The override tells Ryuk, the cleanup container, to mount the Docker socket inside the Linux VM. Without it, Ryuk can fail to start with a read-only filesystem error because the VM hides Supalight’s private directory.
+
 ## Ports and Compose
 
 Start a web server on [localhost:8080](http://localhost:8080).
