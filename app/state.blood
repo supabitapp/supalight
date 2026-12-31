@@ -175,19 +175,22 @@ priv fn State.has(s: State, target: Target) -> bool {
     }
 }
 
-pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
-    if s.waiting() { return false }
-    let .Some(reply) = parse(raw) else { return false }
-    let detail = purpose is .Logs { .. } | .Inspect { .. } | .Stats { .. }
-    if detail && s.detail_request() != .Some(purpose.clone()) { return false }
-    s.engine = .Running
-    if purpose is .ProjectLogs { project, id } {
-        if !s.combined() || !(s.project is .Some(p) && p.name == project) { return false }
-        receive_project(mut s, project, id, reply)
-        return reply.status < 400
+priv fn State.accepts(s: State, purpose: Purpose) -> bool {
+    match purpose {
+        .Logs { .. } | .Inspect { .. } | .Stats { .. } => s.detail_request() == .Some(purpose.clone())
+        .ProjectLogs { project, id } => s.project is .Some(p) && p.logs && p.name == project
+            && std.slice.any(s.containers, { c => c.id == id && c.project() == project })
+        .ImageInfo { id } | .ImageHistory { id } => s.image is .Some(i) && i.id == id
+        .NetworkInfo { id } => s.section == .Networks && s.network_id == id
+        _ => true
     }
-    if purpose is .ImageInfo { id } && !(s.image is .Some(i) && i.id == id) { return false }
-    if purpose is .ImageHistory { id } && !(s.image is .Some(i) && i.id == id) { return false }
+}
+
+pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
+    if s.waiting() || !s.accepts(purpose) { return false }
+    let .Some(reply) = parse(raw) else { return false }
+    let detail = purpose is .Logs { .. } | .Inspect { .. } | .Stats { .. } | .ProjectLogs { .. }
+    s.engine = .Running
     if !detail && reply.status >= 400 {
         s.problem = problem(reply)
         return false
@@ -205,11 +208,23 @@ pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
         }
         .Images => {
             let list: Option<Vec<Image>> = try std.json.decode_bytes<Vec<Image>>(reply.body)
-            if move list is .Some(found) { s.images = move found }
+            if move list is .Some(found) {
+                s.images = move found
+                if s.image is .Some(i) && !std.slice.any(s.images, { image => image.id == i.id }) {
+                    s.image = .None
+                    s.problem = "This image is no longer available."
+                }
+            }
         }
         .Volumes => {
             let list: Option<Vec<Volume>> = try volumes(reply.body)
-            if move list is .Some(found) { s.volumes = move found }
+            if move list is .Some(found) {
+                s.volumes = move found
+                if s.browser is .Some(b) && !std.slice.any(s.volumes, { volume => volume.name == b.name && volume.created == b.made }) {
+                    s.browser = .None
+                    s.problem = "This volume was removed or replaced."
+                }
+            }
         }
         .Networks | .NetworkInfo { .. } | .AddNetwork { .. } | .Disk | .Prune { .. } => receive_resources(mut s, purpose, reply)
         .ImageInfo { .. } => {
@@ -229,7 +244,7 @@ pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
             }
         }
         .CreateContainer { .. } => {}
-        .ProjectLogs { .. } => {}
+        .ProjectLogs { project, id } => receive_project(mut s, project, id, reply)
         .Logs { id } => receive_logs(mut s, id, reply)
         .Inspect { id } => receive_info(mut s, id, reply)
         .Stats { id } => receive_stats(mut s, id, reply)

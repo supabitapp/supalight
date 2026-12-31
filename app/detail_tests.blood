@@ -38,3 +38,31 @@ test "a removed container cannot keep polling or show logs for its replacement" 
     assert s.detail_request().is_none()
     assert !s.receive(.Logs { id: "web" }, preview.answer("late\n"))
 }
+
+test "replacing a tag or volume name closes the old selection" {
+    let s = preview.sample(false)
+    s.section = .Images
+    s.image = .Some(ImagePanel { id: "sha256:node", title: "node:22-slim", size: 229000000 })
+    assert s.receive(.Images, preview.answer(r#"[{"Id":"other","RepoTags":["node:22-slim"]}]"#))
+    assert s.image.is_none() && s.problem.contains("image")
+    s.problem = ""
+    s.section = .Volumes
+    s.browser = .Some(VolumeBrowser { name: "scratch", made: "one" })
+    assert s.receive(.Volumes, preview.answer(r#"{"Volumes":[{"Name":"scratch","CreatedAt":"two"}]}"#))
+    assert s.browser.is_none() && s.problem.contains("replaced")
+}
+
+test "a late resource failure cannot replace the current screen or its error" {
+    let s = preview.sample(false)
+    let refused = std.bytes.of_str("HTTP/1.0 404 Not Found\r\n\r\n{}")
+    s.section = .Networks
+    s.network_id = "current"
+    s.problem = "existing"
+    assert !s.receive(.NetworkInfo { id: "old" }, refused)
+    assert !s.receive(.ImageInfo { id: "old" }, refused)
+    assert !s.receive(.ImageHistory { id: "old" }, refused)
+    s.section = .Containers
+    s.project = .Some(Project { name: "shop", logs: true })
+    assert !s.receive(.ProjectLogs { project: "shop", id: "removed" }, refused)
+    assert s.logs.is_empty() && s.problem == "existing"
+}

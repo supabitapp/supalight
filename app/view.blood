@@ -65,14 +65,17 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         list_overlay(s, l, mut v)
         confirm(s, l, mut v)
     }
-    if s.open.is_some() && s.asking.is_none() && s.tab != .Terminal && s.tab != .Files && s.tab != .Logs { v.key(ui.KeyIn.Escape, ui.Mods {}, .Back) }
-    if s.asking.is_none() && s.listing.menu.is_none() {
-        if s.combined() || (s.open.is_some() && s.tab == .Logs) { log_keys(s, mut v) }
-        else if s.project.is_some() || s.image.is_some() { v.key(ui.KeyIn.Escape, ui.Mods {}, .Back) }
+    if s.asking.is_some() || s.listing.menu.is_some() { return }
+    if s.combined() || (s.open.is_some() && s.tab == .Logs) { log_keys(s, mut v) }
+    else if s.project.is_some() || s.image.is_some() || (s.open.is_some() && (s.tab == .Info || s.tab == .Stats)) {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
     }
     v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, .Show { section: .Containers })
     v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, .Show { section: .Images })
     v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { cmd: true }, .Show { section: .Volumes })
+    v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods { cmd: true }, .Show { section: .Networks })
+    v.key(ui.KeyIn.Char { ch: '5' }, ui.Mods { cmd: true }, .Show { section: .Storage })
+    if SETTINGS_AVAILABLE { v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, .Show { section: .Settings }) }
 }
 
 fn sidebar(s: State, l: Look, mut v: ui.View<Msg>) {

@@ -161,11 +161,13 @@ fn container_row(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
 }
 
 priv fn project_row(s: State, l: Look, mut v: ui.View<Msg>, project: str, members: [Container], matching: u64) {
-    let room = v.width() - SIDEBAR - 150.0
+    let room = v.width() - SIDEBAR - 168.0
     let name = clipped(mut v, project, ui.Font.sized(12.0, ui.FACE_MEDIUM), room)
-    v.row("group-$project", ui.Box { h: .Fixed { pt: 36.0 }, gap: 4.0, align: .Center, pad: ROW_PAD }) { mut v =>
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.t.text.with_alpha(0.05)) })
+    v.row("group-$project", ui.Box { style: st, h: .Fixed { pt: 36.0 }, gap: 4.0, align: .Center, pad: ROW_PAD }) { mut v =>
         v.on_click(.Project { name: project.clone(), logs: false })
         v.describe_click_label("Open $project")
+        v.system_symbol("project", "chevron.right", 12.0, 9.0, 2, ui.IconTint.Color { color: l.t.muted })
         words(mut v, "name", name, 12.0, ui.FACE_MEDIUM, l.t.text, .Fill)
         if matching < members.len() {
             words(mut v, "partial", "$matching of ${members.len()}", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
