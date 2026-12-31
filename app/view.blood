@@ -2,6 +2,7 @@ namespace supalight.app
 
 priv const PAD: f32 = 20.0
 priv const SIDEBAR: f32 = 188.0
+priv const SIDEBAR_TOP: f32 = 40.0
 priv const ACTION: f32 = 28.0
 priv const ROW_PAD: ui.Insets = ui.Insets { left: 12.0, right: 8.0 }
 priv const NAME: f32 = 120.0
@@ -69,7 +70,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 priv fn sidebar(s: State, l: Look, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style { bg: .Some(l.t.surface), pad: ui.Insets.xy(10.0, 12.0) })
+    let st = v.style(ui.Style { bg: .Some(l.t.surface), pad: ui.Insets { top: SIDEBAR_TOP, ..ui.Insets.xy(10.0, 12.0) } })
     v.col("sidebar", ui.Box { style: st, w: .Fixed { pt: SIDEBAR }, h: .Fill, gap: 2.0 }) { mut v =>
         nav(s, l, mut v, .Containers, "Containers", "shippingbox")
         nav(s, l, mut v, .Images, "Images", "square.stack.3d.up")

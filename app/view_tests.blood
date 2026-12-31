@@ -35,6 +35,15 @@ test "a row opens the container and its buttons act on it" {
     assert asked.len() == 1 && asked[0] is .Ask { target } && target is .Containers { ids, name } && ids == ["web"] && name == "web"
 }
 
+test "sidebar navigation starts below the window controls" {
+    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
+    let shell = ui.FakeShell {}
+    let probe = Probe { s: preview.sample(false), sent: [] }
+    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
+    let first = ui.key("window").child("root").child("sidebar").child("Containers")
+    assert scene.rect_of(first) is .Some(row) && row.y >= 38.0
+}
+
 test "the power button and the sidebar send their own messages" {
     let s = preview.sample(true)
     assert press(s, ["root", "sidebar", "engine", "power"])[0] is .Power
