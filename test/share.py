@@ -1,3 +1,4 @@
+import collections
 import contextlib
 import http.client
 import json
@@ -19,7 +20,7 @@ from network import IMAGE, docker
 NODE = "node:22.23.3-bookworm-slim"
 WATCH = """
 mkdir -p /volume/saves
-inotifyd - /share/saves:cynd /share/tree:cynd /volume/saves:cynd | while IFS="$(printf '\\t')" read -r event directory name; do
+inotifyd - /share/saves:cynd /share/tree:cynd /share/busy:cynd /volume/saves:cynd | while IFS="$(printf '\\t')" read -r event directory name; do
     target="$directory/$name"
     if [ -d "$target" ]; then target="$target/file"; fi
     printf '%s %s/%s %s\\n' "$event" "$directory" "$name" "$(cat "$target" 2>/dev/null)"
@@ -38,8 +39,15 @@ http.createServer((request, response) => {
     response.end(JSON.stringify({boots, modules}));
 }).listen(3000);
 """
+LOOP = """
+const fs = require("fs");
+fs.writeFileSync("/share/busy/generated.cjs", `module.exports = ${process.pid};\\n`);
+require("/share/busy/generated.cjs");
+require("/share/busy/edited.cjs");
+fs.appendFileSync("/share/busy/boots", "boot\\n");
+setInterval(() => {}, 1000);
+"""
 MODULE = 'module.exports = "%s";\n'
-SHARED = "type=bind,source=/mnt/share,target=/share,readonly"
 PATIENCE = 12
 BOUND = 2
 
@@ -67,14 +75,17 @@ class Watcher:
     def __init__(self, share):
         self.share = share
         self.lines = queue.Queue()
-        mounts = ["--mount", SHARED, "--mount", "type=volume,source=saves,target=/volume"]
+        self.seen = collections.Counter()
+        mounts = ["-v", f"{share}:/share", "--mount", "type=volume,source=saves,target=/volume"]
         self.container = docker("run", "-d", "--network=none", *mounts, IMAGE, "sh", "-c", WATCH)
         self.logs = subprocess.Popen(["docker", "logs", "-f", self.container], stdout=subprocess.PIPE, text=True)
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
         for line in self.logs.stdout:
-            self.lines.put((time.monotonic(), line.split()))
+            fields = line.split()
+            self.seen[fields[1] if len(fields) > 1 else ""] += 1
+            self.lines.put((time.monotonic(), fields))
 
     def close(self):
         self.logs.kill()
@@ -204,11 +215,11 @@ def check_reconnect(watcher):
 
 def check_overflow(watcher):
     flood = watcher.share / "flood"
-    flood.mkdir()
+    flooded = docker("run", "-d", "--network=none", "-v", f"{flood}:/flood", IMAGE, "inotifyd", "-", "/flood:n")
     watcher.write("share", "drowned", token(0), True)
     watcher.settle()
     log = Path(os.environ["SUPALIGHT_HOME"]) / "machine.log"
-    before = log.read_text(errors="replace").count("Rescanning the shared directory")
+    before = log.read_text(errors="replace").count("Reporting every watched path")
     guest("kill -STOP $(pidof share)")
     try:
         content = token(1)
@@ -216,10 +227,11 @@ def check_overflow(watcher):
         for index in range(60000):
             (flood / f"{index:05d}").touch()
     finally:
+        docker("rm", "-f", flooded)
         guest("kill -CONT $(pidof share)")
     found = watcher.callbacks("/share/saves/drowned", quiet=3)
     check(found and found[-1][1] == [content], f"A save during an overflow left {found}")
-    check(log.read_text(errors="replace").count("Rescanning the shared directory") > before,
+    check(log.read_text(errors="replace").count("Reporting every watched path") > before,
           "The Mac kept every change, so the overflow path did not run")
 
 
@@ -239,7 +251,7 @@ class Service:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
         self.container = docker("run", "-d", "--platform=linux/arm64", "-p", f"127.0.0.1:{self.port}:3000",
-                                "--mount", SHARED, "--mount", volume, NODE, "node", "--watch", "/share/reload/app.cjs")
+                                "-v", f"{share}:/share", "--mount", volume, NODE, "node", "--watch", "/share/reload/app.cjs")
 
     def close(self):
         self.held.close()
@@ -334,21 +346,62 @@ def reload_names(singles, bursts):
     return names + ["again-0", "again-1", "held"]
 
 
-def check_moved(share):
-    log = Path(os.environ["SUPALIGHT_HOME"]) / "machine.log"
-    moved = share.with_name(share.name + ".moved")
-    os.rename(share, moved)
+def check_writer(watcher):
+    busy = watcher.share / "busy"
+    (busy / "log").unlink(missing_ok=True)
+    replace(busy / "edited", token(0))
+    watcher.settle()
+    watcher.seen.clear()
+    writer = docker("run", "-d", "--network=none", "-v", f"{busy}:/busy", IMAGE, "sh", "-c",
+                    "i=0; while :; do echo $i >>/busy/log; i=$((i + 1)); sleep 0.005; done")
     try:
-        deadline = time.monotonic() + PATIENCE
-        while "The shared directory moved" not in log.read_text(errors="replace"):
-            check(time.monotonic() < deadline, "Moving the shared directory went unreported")
-            time.sleep(0.1)
-        check(docker("version", "--format", "{{.Server.Os}}") == "linux", "Docker stopped answering after the share moved")
+        for index in range(12):
+            content = token(index)
+            saved = time.monotonic()
+            (replace if index % 2 else overwrite)(busy / "edited", content)
+            found = watcher.callbacks("/share/busy/edited", quiet=0.05)
+            check(found and found[-1][1] == [content], f"Save {index} beside a writing container left {found}")
+            check(found[0][0] - saved <= BOUND, f"Save {index} beside a writing container took {found[0][0] - saved:.1f} s")
     finally:
-        os.rename(moved, share)
+        docker("rm", "-f", writer)
+    watcher.settle()
+    written = (busy / "log").read_text().split()
+    check(written == [str(index) for index in range(len(written))] and len(written) > 100,
+          f"The Mac holds {len(written)} container writes with a gap or a repeat")
+    check(watcher.run("cat /share/busy/log").split() == written, "A container reads its own writes differently from the Mac")
+    events = watcher.seen["/share/busy/log"]
+    check(0 < events <= len(written) * 1.1, f"{len(written)} container writes caused {events} events")
+    return len(written), events
+
+
+def check_loop(share):
+    busy = share / "busy"
+    replace(busy / "edited.cjs", MODULE % token(0))
+    (busy / "loop.cjs").write_text(LOOP)
+    (busy / "boots").unlink(missing_ok=True)
+    service = docker("run", "-d", "--platform=linux/arm64", "--network=none", "-v", f"{share}:/share", NODE,
+                     "node", "--watch", "/share/busy/loop.cjs")
+
+    def boots(expected):
+        deadline = time.monotonic() + PATIENCE
+        while time.monotonic() < deadline and (not (busy / "boots").exists() or
+                                                (busy / "boots").read_text().count("boot") < expected):
+            time.sleep(0.05)
+        time.sleep(BOUND + 1)
+        return (busy / "boots").read_text().count("boot")
+
+    try:
+        check(boots(1) == 1, "A service that writes a module it loads restarted itself")
+        for edit in range(2, 5):
+            overwrite(busy / "edited.cjs", MODULE % token(edit))
+            found = boots(edit)
+            check(found == edit, f"{edit - 1} Mac saves beside a service that writes its own module left {found} starts")
+    finally:
+        docker("rm", "-f", service)
 
 
 def check_shutdown(cli, share):
+    docker("run", "-d", "--rm", "--network=none", "-v", f"{share}:/share", IMAGE, "inotifyd", "-", "/share/saves:c")
     stopped = threading.Event()
 
     def save():
@@ -364,14 +417,13 @@ def check_shutdown(cli, share):
         writer.join()
 
 
-def main(cli, saves, singles):
+def main(cli, saves, singles, rounds):
     bursts, repeats = (3, 5) if singles >= 10 else (1, 2)
     with tempfile.TemporaryDirectory(dir="/tmp") as share:
-        share = Path(share).resolve()
-        (share / "saves").mkdir()
-        (share / "tree").mkdir()
-        subprocess.run([cli, "stop"], check=True, timeout=35)
-        subprocess.run([cli, "start"], check=True, timeout=35, env={**os.environ, "SUPALIGHT_SHARE": str(share)})
+        share = Path(share)
+        for name in ("saves", "tree", "busy", "flood"):
+            (share / name).mkdir()
+        subprocess.run([cli, "start"], check=True, timeout=35)
         subprocess.run([Path(__file__).with_name("pull"), "linux/arm64", NODE], check=True)
         with contextlib.ExitStack() as cleanup:
             watcher = Watcher(share)
@@ -381,15 +433,17 @@ def main(cli, saves, singles):
             check_ancestor(watcher)
             check_bursts(watcher)
             check_reconnect(watcher)
+            for _ in range(rounds):
+                writes, events = check_writer(watcher)
+                check_loop(share)
+                print(f"writing container: {writes} writes, {events} events, no restart loop")
             check_overflow(watcher)
             service = Service(share, reload_names(singles, bursts))
             cleanup.callback(service.close)
             check_reloads(service, singles, bursts, repeats)
         check_shutdown(cli, share)
-        subprocess.run([cli, "start"], check=True, timeout=35, env={**os.environ, "SUPALIGHT_SHARE": str(share)})
-        check_moved(share)
-        subprocess.run([cli, "stop"], check=True, timeout=35)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 10, int(sys.argv[3]) if len(sys.argv) > 3 else 2)
+    numbers = [int(value) for value in sys.argv[2:]]
+    main(sys.argv[1], *(numbers + [10, 2, 1][len(numbers):]))

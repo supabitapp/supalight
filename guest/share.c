@@ -30,7 +30,7 @@ static int ask(int host, int device) {
         uint32_t header = htonl(size);
         if (!whole(host, &header, sizeof(header), 1) || !whole(host, watched, size, 1)) return 0;
     }
-    return 1;
+    return whole(host, &(uint32_t){0}, sizeof(uint32_t), 1);
 }
 
 static int64_t now(void) {

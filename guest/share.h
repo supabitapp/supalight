@@ -8,7 +8,10 @@ enum {
     SL_SHARE_CONTENT = 0x01,
     SL_SHARE_ATTRIBUTES = 0x02,
     SL_SHARE_CREATED = 0x04,
-    SL_SHARE_DIRECTORY = 0x08,
-    SL_SHARE_BITS = 0x0f,
+    SL_SHARE_BITS = 0x07,
     SL_SHARE_INTENT = 0x40,
+};
+
+struct sl_share_state {
+    unsigned long long size, modified;
 };

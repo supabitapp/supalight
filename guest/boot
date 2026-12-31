@@ -27,7 +27,6 @@ udhcpc -i eth0 -s /sbin/lease -t 4 -T 1 -b -R -p /run/udhcpc.pid &
 lease=$!
 modprobe -a vmw_vsock_virtio_transport overlay bridge br_netfilter veth virtiofs &
 modules=$!
-events=false
 marker=supalight-empty-v1
 if printf %s "$marker" | cmp -s -n "${#marker}" /dev/vdb -; then
     mkfs.ext4 -q -F -O ^fast_commit,verity -E nodiscard,lazy_journal_init=1 /dev/vdb
@@ -87,7 +86,7 @@ for iface in docker+ br-+; do
     iptables -t nat -A PREROUTING -i "$iface" -p tcp -d 192.0.2.254 -j DNAT --to-destination 192.0.2.254:2378
 done
 iptables -t nat -A OUTPUT -p tcp -d 192.0.2.254 -j DNAT --to-destination 192.0.2.254:2378
-if "$events" && insmod /lib/refresh.ko; then
+if insmod /lib/refresh.ko; then
     while :; do /sbin/share || :; sleep 1; done &
 fi
 /sbin/network &

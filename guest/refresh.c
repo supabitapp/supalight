@@ -2,6 +2,8 @@
 #include <linux/dcache.h>
 #include <linux/fs.h>
 #include <linux/fsnotify.h>
+#include <linux/fsnotify_backend.h>
+#include <linux/hash.h>
 #include <linux/jiffies.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
@@ -16,28 +18,76 @@
 #include <linux/uaccess.h>
 #include "share.h"
 
-#define SL_SHARE_ROOT "/mnt/share"
-
-enum { SL_SHARE_LOOKUPS = 4096, SL_SHARE_CHANGES = 256 };
+enum { SL_SHARE_LOOKUPS = 4096, SL_SHARE_CHANGES = 256, SL_SHARE_LOCAL_BITS = 10 };
 
 struct change {
     struct path parent;
     struct dentry *entry;
     struct inode *directory, *before, *after;
     struct qstr name;
+    struct sl_share_state mac;
     unsigned char intent;
 };
 
+struct local {
+    const struct super_block *sb;
+    unsigned long inode, when;
+};
+
+static const char *const roots[] = {SL_SHARE_ROOTS};
 static DEFINE_MUTEX(batch);
 static struct change changes[SL_SHARE_CHANGES];
+static DEFINE_SPINLOCK(recent);
+static struct local locals[1 << SL_SHARE_LOCAL_BITS];
+static struct fsnotify_mark marks[ARRAY_SIZE(roots)];
+static struct task_struct *applier;
 static unsigned long window;
 static unsigned int spent;
-static unsigned long lookups, events, skipped, failed, refused;
+static unsigned long lookups, events, echoes, skipped, failed, refused;
 module_param(lookups, ulong, 0444);
 module_param(events, ulong, 0444);
+module_param(echoes, ulong, 0444);
 module_param(skipped, ulong, 0444);
 module_param(failed, ulong, 0444);
 module_param(refused, ulong, 0444);
+
+static int changed_here(struct fsnotify_group *group, u32 mask, const void *data, int data_type, struct inode *dir,
+                        const struct qstr *name, u32 cookie, struct fsnotify_iter_info *info)
+{
+    struct inode *inode = fsnotify_data_inode(data, data_type);
+
+    if (current == READ_ONCE(applier) || !inode || !S_ISREG(inode->i_mode)) return 0;
+    if (!(mask & FS_EVENT_ON_CHILD) && !READ_ONCE(inode->i_fsnotify_mask) && !(dir && READ_ONCE(dir->i_fsnotify_mask)))
+        return 0;
+    spin_lock(&recent);
+    locals[hash_long(inode->i_ino, SL_SHARE_LOCAL_BITS)] = (struct local){inode->i_sb, inode->i_ino, jiffies};
+    spin_unlock(&recent);
+    return 0;
+}
+
+static bool changed_locally(const struct inode *inode)
+{
+    struct local *slot = &locals[hash_long(inode->i_ino, SL_SHARE_LOCAL_BITS)];
+    bool found;
+
+    spin_lock(&recent);
+    found = slot->sb == inode->i_sb && slot->inode == inode->i_ino && time_before(jiffies, slot->when + 2 * HZ);
+    if (found) slot->sb = NULL;
+    spin_unlock(&recent);
+    return found;
+}
+
+static bool settled(const struct change *change)
+{
+    struct inode *inode = change->after;
+    struct timespec64 modified;
+
+    if (!inode) return !change->before;
+    if (change->before != inode || !S_ISREG(inode->i_mode)) return false;
+    modified = inode_get_mtime(inode);
+    return inode_is_open_for_write(inode) || i_size_read(inode) != change->mac.size ||
+        timespec64_to_ns(&modified) != change->mac.modified || changed_locally(inode);
+}
 
 static void pace(unsigned int cost)
 {
@@ -144,14 +194,13 @@ static void release(struct change *change)
     memset(change, 0, sizeof(*change));
 }
 
-static int refresh(const struct path *root, char *record, struct change *change)
+static int refresh(const struct path *root, char *path, struct change *change)
 {
-    char *path = record + 1, *name = strrchr(path, '/');
+    char *name = strrchr(path, '/');
     struct dentry *known;
     struct path after;
     int ret;
 
-    change->intent = record[0];
     if (name) *name++ = '\0';
     else name = path;
     ret = parent_of(root, name == path ? "" : path, &change->parent);
@@ -167,15 +216,45 @@ static int refresh(const struct path *root, char *record, struct change *change)
     }
     pace(2);
     ret = vfs_path_lookup(change->parent.dentry, change->parent.mnt, name, LOOKUP_REVAL | LOOKUP_NO_XDEV, &after);
-    if (ret == -ENOENT) return 0;
-    if (ret) return ret;
-    change->after = held(after.dentry);
-    change->entry = dget(after.dentry);
-    path_put(&after);
+    if (ret && ret != -ENOENT) return ret;
+    if (!ret) {
+        change->after = held(after.dentry);
+        change->entry = dget(after.dentry);
+        path_put(&after);
+    }
+    if (settled(change)) return -EALREADY;
     if (change->after && S_ISREG(change->after->i_mode) &&
         (change->intent & SL_SHARE_CONTENT || change->before != change->after))
         invalidate_inode_pages2(change->after->i_mapping);
     return 0;
+}
+
+static const struct path *rooted(const struct path *bases, char **path)
+{
+    unsigned int index;
+
+    for (index = 0; index < ARRAY_SIZE(roots); index++) {
+        size_t length = strlen(roots[index] + 1);
+
+        if (strncmp(*path, roots[index] + 1, length) || (*path)[length] != '/') continue;
+        *path += length + 1;
+        return &bases[index];
+    }
+    return NULL;
+}
+
+static int based(struct path *bases)
+{
+    unsigned int index;
+    int ret = 0;
+
+    for (index = 0; index < ARRAY_SIZE(roots) && !ret; index++) {
+        ret = kern_path(roots[index], LOOKUP_DIRECTORY, &bases[index]);
+        if (ret) break;
+        if (strcmp(bases[index].dentry->d_sb->s_type->name, "virtiofs")) ret = -EINVAL;
+    }
+    if (ret) while (index--) path_put(&bases[index]);
+    return ret;
 }
 
 static void named(const struct change *change, u32 mask, struct inode *subject, u32 cookie)
@@ -192,15 +271,14 @@ static void child(const struct change *change, u32 mask)
 
 static void announce(const struct change *change)
 {
-    struct inode *subject = change->after ?: change->before;
-    bool folder = subject ? S_ISDIR(subject->i_mode) : change->intent & SL_SHARE_DIRECTORY;
+    bool folder = S_ISDIR((change->after ?: change->before)->i_mode);
     bool regular = change->after && S_ISREG(change->after->i_mode);
     bool content = regular && change->intent & SL_SHARE_CONTENT;
     u32 kind = folder ? FS_ISDIR : 0;
 
     if (!change->after) {
-        if (change->before) fsnotify_inode(change->before, FS_DELETE_SELF);
-        named(change, FS_DELETE | kind, change->before ?: change->directory, 0);
+        fsnotify_inode(change->before, FS_DELETE_SELF);
+        named(change, FS_DELETE | kind, change->before, 0);
     } else if (change->before && change->before != change->after) {
         fsnotify_inode(change->before, FS_MOVE_SELF);
         named(change, FS_MOVED_TO | kind, change->after, fsnotify_get_cookie());
@@ -217,52 +295,58 @@ static void announce(const struct change *change)
 
 static ssize_t apply(struct file *file, const char __user *input, size_t size, loff_t *offset)
 {
-    struct path root;
-    char *records, *record, *next;
+    struct path bases[ARRAY_SIZE(roots)];
+    char *records, *record, *next, *end;
     unsigned int count, index;
     ssize_t ret;
 
     if (!size || size > SL_SHARE_BATCH) return -EINVAL;
     records = memdup_user_nul(input, size);
     if (IS_ERR(records)) return PTR_ERR(records);
-    ret = records[size - 1] ? -EINVAL : mutex_lock_killable(&batch);
+    end = records + size;
+    ret = mutex_lock_killable(&batch);
     if (ret) goto free;
-    ret = kern_path(SL_SHARE_ROOT, LOOKUP_DIRECTORY, &root);
+    ret = based(bases);
     if (ret) goto unlock;
-    ret = -EINVAL;
-    if (strcmp(root.dentry->d_sb->s_type->name, "virtiofs") || !sb_rdonly(root.dentry->d_sb)) goto put;
-    for (record = records; record < records + size;) {
-        bool watched = fsnotify_sb_has_watchers(root.dentry->d_sb);
-
-        for (count = 0; record < records + size && count < SL_SHARE_CHANGES; record = next) {
+    WRITE_ONCE(applier, current);
+    for (record = records; record < end;) {
+        for (count = 0; record < end && count < SL_SHARE_CHANGES; record = next) {
+            struct change *change = &changes[count];
+            char *path = record + 1;
+            const struct path *root;
             int found;
 
-            next = record + strlen(record) + 1;
-            if ((record[0] & ~SL_SHARE_BITS) != SL_SHARE_INTENT || !record[1] || !clean(record + 1)) {
+            next = path + strlen(path) + 1 + sizeof(change->mac);
+            if (next > end) {
+                refused++;
+                break;
+            }
+            root = clean(path) ? rooted(bases, &path) : NULL;
+            if ((record[0] & ~SL_SHARE_BITS) != SL_SHARE_INTENT || !root) {
                 refused++;
                 continue;
             }
-            if (!watched) {
-                skipped++;
-                continue;
-            }
-            found = refresh(&root, record, &changes[count]);
+            change->intent = record[0];
+            memcpy(&change->mac, next - sizeof(change->mac), sizeof(change->mac));
+            found = refresh(root, path, change);
             if (!found) {
                 count++;
                 continue;
             }
-            release(&changes[count]);
-            if (found == -ENOENT || found == -ELOOP || found == -EXDEV || found == -ENOTDIR) skipped++;
+            release(change);
+            if (found == -EALREADY) echoes++;
+            else if (found == -ENOENT || found == -ELOOP || found == -EXDEV || found == -ENOTDIR) skipped++;
             else failed++;
         }
         for (index = 0; index < count; index++) {
             announce(&changes[index]);
             release(&changes[index]);
         }
+        if (next > end) break;
     }
+    WRITE_ONCE(applier, NULL);
+    for (index = 0; index < ARRAY_SIZE(roots); index++) path_put(&bases[index]);
     ret = size;
-put:
-    path_put(&root);
 unlock:
     mutex_unlock(&batch);
 free:
@@ -270,29 +354,26 @@ free:
     return ret;
 }
 
-static size_t located(struct inode *inode, char *scratch, char *names, size_t space)
+static size_t located(struct inode *inode, const char *root, char *scratch, char *names, size_t space)
 {
     struct dentry *alias = d_find_any_alias(inode);
     char *name = alias ? dentry_path_raw(alias, scratch, PATH_MAX) : NULL;
-    size_t length = IS_ERR_OR_NULL(name) ? 0 : strlen(name);
+    size_t length = IS_ERR_OR_NULL(name) ? 0 : strlen(name), prefix = strlen(root);
 
     dput(alias);
     if (!length) return 0;
-    if (length == 1) {
-        name = "/.";
-        length = 2;
-    }
-    if (length > space) return SIZE_MAX;
-    memcpy(names, name + 1, length);
-    return length;
+    if (length == 1) length = 0;
+    if (prefix + length + 1 > space) return SIZE_MAX;
+    memcpy(names, root, prefix);
+    memcpy(names + prefix, name, length);
+    names[prefix + length] = '\0';
+    return prefix + length + 1;
 }
 
 static ssize_t watched(struct file *file, char __user *output, size_t size, loff_t *offset)
 {
-    struct path root;
-    struct super_block *sb;
-    struct inode *inode, *kept = NULL;
     char *names, *scratch;
+    unsigned int index;
     size_t used = 0;
     loff_t seen = 0;
     bool full = false;
@@ -302,42 +383,48 @@ static ssize_t watched(struct file *file, char __user *output, size_t size, loff
     names = kvmalloc(size + PATH_MAX, GFP_KERNEL);
     if (!names) return -ENOMEM;
     scratch = names + size;
-    ret = kern_path(SL_SHARE_ROOT, LOOKUP_DIRECTORY, &root);
-    if (ret) goto free;
-    sb = root.dentry->d_sb;
-    if (strcmp(sb->s_type->name, "virtiofs") || !sb_rdonly(sb) || !fsnotify_sb_has_watchers(sb)) goto put;
-    spin_lock(&sb->s_inode_list_lock);
-    list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
-        size_t length;
+    for (index = 0; index < ARRAY_SIZE(roots) && !full; index++) {
+        struct inode *inode, *kept = NULL;
+        struct super_block *sb;
+        struct path root;
 
-        if (!READ_ONCE(inode->i_fsnotify_mask) || seen++ < *offset) continue;
-        spin_lock(&inode->i_lock);
-        if (inode_state_read(inode) & (I_FREEING | I_WILL_FREE | I_NEW)) {
-            spin_unlock(&inode->i_lock);
+        if (kern_path(roots[index], LOOKUP_DIRECTORY, &root)) continue;
+        sb = root.dentry->d_sb;
+        if (strcmp(sb->s_type->name, "virtiofs")) {
+            path_put(&root);
             continue;
         }
-        __iget(inode);
-        spin_unlock(&inode->i_lock);
+        spin_lock(&sb->s_inode_list_lock);
+        list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
+            size_t length;
+
+            if (!READ_ONCE(inode->i_fsnotify_mask) || seen++ < *offset) continue;
+            spin_lock(&inode->i_lock);
+            if (inode_state_read(inode) & (I_FREEING | I_WILL_FREE | I_NEW)) {
+                spin_unlock(&inode->i_lock);
+                continue;
+            }
+            __iget(inode);
+            spin_unlock(&inode->i_lock);
+            spin_unlock(&sb->s_inode_list_lock);
+            iput(kept);
+            kept = inode;
+            length = located(inode, roots[index] + 1, scratch, names + used, size - used);
+            full = length == SIZE_MAX;
+            if (!full) used += length;
+            cond_resched();
+            spin_lock(&sb->s_inode_list_lock);
+            if (full) {
+                seen--;
+                break;
+            }
+        }
         spin_unlock(&sb->s_inode_list_lock);
         iput(kept);
-        kept = inode;
-        length = located(inode, scratch, names + used, size - used);
-        full = length == SIZE_MAX;
-        if (!full) used += length;
-        cond_resched();
-        spin_lock(&sb->s_inode_list_lock);
-        if (full) {
-            seen--;
-            break;
-        }
+        path_put(&root);
     }
-    spin_unlock(&sb->s_inode_list_lock);
-    iput(kept);
     *offset = used ? seen : 0;
     ret = copy_to_user(output, names, used) ? -EFAULT : used;
-put:
-    path_put(&root);
-free:
     kvfree(names);
     return ret;
 }
@@ -360,6 +447,44 @@ static struct miscdevice refresher = {
     .fops = &operations,
     .mode = 0600,
 };
-module_misc_device(refresher);
+
+static void unmarked(struct fsnotify_mark *mark)
+{
+}
+
+static const struct fsnotify_ops local_changes = {
+    .handle_event = changed_here,
+    .free_mark = unmarked,
+};
+
+static int __init start(void)
+{
+    struct path bases[ARRAY_SIZE(roots)];
+    struct fsnotify_group *group;
+    unsigned int index, marked = 0;
+    int ret = based(bases);
+
+    if (ret) return ret;
+    group = fsnotify_alloc_group(&local_changes, 0);
+    ret = PTR_ERR_OR_ZERO(group);
+    for (index = 0; index < ARRAY_SIZE(roots) && !ret; index++) {
+        fsnotify_init_mark(&marks[index], group);
+        marks[index].mask = FS_MODIFY | FS_ATTRIB | FS_CLOSE_WRITE | FS_CREATE | FS_MOVED_TO;
+        ret = fsnotify_add_mark(&marks[index], bases[index].dentry->d_sb, FSNOTIFY_OBJ_TYPE_SB, 0);
+        if (!ret) marked++;
+    }
+    if (!ret) ret = misc_register(&refresher);
+    for (index = 0; index < ARRAY_SIZE(roots); index++) path_put(&bases[index]);
+    if (ret && !IS_ERR(group)) {
+        while (marked--) {
+            fsnotify_destroy_mark(&marks[marked], group);
+            fsnotify_put_mark(&marks[marked]);
+        }
+        fsnotify_put_group(group);
+        fsnotify_wait_marks_destroyed();
+    }
+    return ret;
+}
+module_init(start);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Refresh shared paths after host changes and notify their watchers");

@@ -90,6 +90,7 @@ Existing disks keep their format. Disks with fast commits enabled remain at risk
 
 The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
+The Mac worker [follows the directories](host/share.m) that containers watch and sends changed paths to the guest over vsock. A small [Linux module](guest/refresh.c) looks each path up again, drops its cached pages and notifies its watchers. It leaves a file alone while a container has it open for writing. The module also lists the watched paths, which the guest sends to the Mac every second, and it notes the files containers change so that their own writes are not announced twice.
 
 ## Networking
 
@@ -134,7 +135,15 @@ The instance directory holds the data disk and the sockets. The VM mounts an emp
 
 macOS cannot eject a disk under `/Volumes` after a container has opened files on it. Run `supalight stop` first, or wait for the VM to sleep.
 
-Mac edits do not reach file watchers in containers yet, so prefer polling. The VM can reuse what it knows about a shared file for about a second. A container that just used a file may then read stale or partial data, or fail to open it, right after an edit on the Mac. Retry after a moment.
+Supalight forwards Mac edits to file watchers in containers. A watcher of the file or its directory gets an `inotify` event, and its next read returns the new content. This covers saves in place, saves that replace the file and replaced directories. In the [share test](test/share.py), `node --watch` restarted once for each save.
+
+A save reaches a watcher within two seconds. The Mac's file event service usually reports it in milliseconds, but that service can run seconds late, drop an edit, or stay silent while a program keeps the file open. In our tests it ran late for a few minutes after 60,000 files were created and deleted. So once a second the guest also sends the Mac the files and directories that containers watch, and the Mac compares each one, and each entry of a watched directory, with what it last reported. The check costs one `lstat` per watched path each second. The Mac follows only the directories that containers watch, never the whole shared tree.
+
+A container's own change is announced once, by Linux, and the Mac's report of it is dropped. In the share test a container appended to a file about 130 times beside a watcher while the Mac saved other files in the same directory. The watcher got one event per append, and a service that rewrites a module it loads never restarted itself. Two limits follow. While a container holds a file open for writing, Mac edits to that file are not announced and its cached pages stay. A Mac save can also go unannounced when it lands on a file a container changed moments before, in the gap before the Mac reports the container's change. That gap is usually milliseconds and at most about a second.
+
+A watcher that starts less than a second before a save can miss it when the event service also stays silent. Supalight reports every watched path again when the Mac drops edits or the connection to the guest restarts. Watchers can then get events for files that did not change.
+
+While no container watches a file or its directory, the VM can reuse what it knows about that file for about a second. A container that just used it may then read stale or partial data, or fail to open it, right after an edit on the Mac. Retry after a moment.
 
 Every open of a shared file crosses to the Mac. Keep `node_modules` and build caches on a named volume to avoid those crossings.
 
@@ -253,7 +262,7 @@ Alpine updates do not update this kernel. For a security fix, change the Linux v
 
 ## Verify
 
-`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, both OCI runtimes, a local image build, disk persistence, disk space returning to the Mac, bind mounts of Mac folders, sleep and concurrent wake. The datagram check loads the Linux ARM64 `node:22.23.3-bookworm-slim` image. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
+`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, both OCI runtimes, a local image build, disk persistence, disk space returning to the Mac, bind mounts of Mac folders, Mac edits reaching watchers, sleep and concurrent wake. The datagram and share checks load the Linux ARM64 `node:22.23.3-bookworm-slim` image. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
 
 `make test` also runs `make stream`. It builds the [stream package](stream) as a static library, runs its frame fixtures, and replays 4,152 generated event traces against a scripted peer. The harness checks every payload byte and every buffer address, then compares one digest of all I/O calls, results and state with the value pinned in [the harness](stream/test/check.c). A deliberate protocol change updates the pin for both targets in the same commit. `make stream-linux` builds the package for `aarch64-linux-musl`, then links and runs the harness in an Alpine build stage. `make stream-guest` runs that Linux harness inside a temporary VM. The build fails if the generated [C header](stream/stream_abi.h) differs from the committed copy.
 

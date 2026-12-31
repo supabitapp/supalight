@@ -328,6 +328,7 @@ bool sl_run(VZVirtualMachineConfiguration *config, struct sl_life *life, int api
         }
         delegate.device = (VZVirtioSocketDevice *)vm.socketDevices.firstObject;
         delegate.network = [[SLNetwork alloc] initWithDevice:delegate.device hostPorts:policy mac:config.networkDevices.firstObject.MACAddress];
+        sl_watch(delegate.device);
         [delegate waitForRelay:stop];
     }];
     CFRunLoopRun();

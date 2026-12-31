@@ -3,7 +3,6 @@
 #include <CoreServices/CoreServices.h>
 #include <dirent.h>
 #include <fcntl.h>
-#include <fts.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18,6 +17,20 @@ struct sl_entry {
     uint16_t present, told;
 };
 
+static BOOL shared(const char *name) {
+    static const char *const roots[] = {SL_SHARE_ROOTS};
+    BOOL rooted = NO;
+    for (size_t i = 0; i < sizeof(roots) / sizeof(*roots); i++) {
+        size_t length = strlen(roots[i] + 1);
+        rooted |= !strncmp(name, roots[i] + 1, length) && (!name[length] || name[length] == '/');
+    }
+    for (const char *part = name; rooted && part; part = strchr(part, '/') ? strchr(part, '/') + 1 : NULL) {
+        size_t length = strcspn(part, "/");
+        rooted = length && !(part[0] == '.' && (length == 1 || (length == 2 && part[1] == '.')));
+    }
+    return rooted;
+}
+
 @interface SLShare : NSObject
 - (void)changed:(size_t)count paths:(char **)paths flags:(const FSEventStreamEventFlags *)flags;
 @end
@@ -31,33 +44,30 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     dispatch_queue_t _queue, _reader;
     VZVirtioSocketDevice *_device;
     VZVirtioSocketConnection *_guest;
-    dispatch_source_t _incoming, _moved;
+    dispatch_source_t _incoming;
     FSEventStreamRef _stream;
+    NSArray<NSString *> *_streamed;
+    NSSet<NSString *> *_watched;
+    NSMutableSet<NSString *> *_asking, *_covering;
     NSMutableDictionary<NSString *, NSData *> *_known;
     NSMutableDictionary<NSString *, NSSet<NSString *> *> *_listed;
     NSMutableData *_batch, *_asked;
-    char _root[PATH_MAX];
-    size_t _prefix;
-    int _anchor;
-    BOOL _behind, _abandoned;
+    unsigned _behind;
 }
 
-- (instancetype)initWithDevice:(VZVirtioSocketDevice *)device path:(NSString *)path {
-    if (!(self = [super init]) || !realpath(path.fileSystemRepresentation, _root)) return nil;
-    _anchor = open(_root, O_EVTONLY | O_DIRECTORY | O_CLOEXEC);
-    if (_anchor < 0) return nil;
-    _prefix = strlen(_root);
+- (instancetype)initWithDevice:(VZVirtioSocketDevice *)device {
+    if (!(self = [super init])) return nil;
     _device = device;
     _known = [NSMutableDictionary dictionary];
     _listed = [NSMutableDictionary dictionary];
+    _asking = [NSMutableSet set];
+    _covering = [NSMutableSet set];
+    _streamed = @[];
     _batch = [NSMutableData dataWithLength:sizeof(uint32_t)];
     _asked = [NSMutableData data];
     dispatch_queue_attr_t background = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
     _queue = dispatch_queue_create("supalight.share", background);
     _reader = dispatch_queue_create("supalight.share.reader", background);
-    _moved = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, _anchor, DISPATCH_VNODE_RENAME | DISPATCH_VNODE_DELETE, _queue);
-    dispatch_source_set_event_handler(_moved, ^{ [self abandon]; });
-    dispatch_resume(_moved);
     return self;
 }
 
@@ -91,27 +101,6 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     });
     _incoming = incoming;
     dispatch_resume(incoming);
-    if (!_stream && !_abandoned) {
-        FSEventStreamContext context = {0, (__bridge void *)self, NULL, NULL, NULL};
-        _stream = FSEventStreamCreate(NULL, changed, &context, (__bridge CFArrayRef)@[@(_root)],
-            kFSEventStreamEventIdSinceNow, 0.02,
-            kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
-        FSEventStreamSetDispatchQueue(_stream, _queue);
-        FSEventStreamStart(_stream);
-    }
-    if (_behind) {
-        [self forget];
-        [self scan];
-    }
-    _behind = NO;
-    [self send];
-}
-
-- (void)abandon {
-    fprintf(stderr, "The shared directory moved, so its changes are no longer forwarded\n");
-    dispatch_source_cancel(_moved);
-    _abandoned = YES;
-    if (_stream) FSEventStreamStop(_stream);
 }
 
 - (void)forget {
@@ -119,11 +108,16 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     [_listed removeAllObjects];
 }
 
+- (void)fallBehind {
+    [self forget];
+    _behind = 2;
+}
+
 - (void)leave {
     dispatch_source_cancel(_incoming);
     [_guest close];
     _guest = nil;
-    _behind = YES;
+    [self fallBehind];
     _batch.length = sizeof(uint32_t);
     _asked.length = 0;
     dispatch_async(dispatch_get_main_queue(), ^{ [self connect:50]; });
@@ -144,66 +138,96 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     _batch.length = sizeof(uint32_t);
 }
 
-- (BOOL)note:(const char *)path created:(BOOL)created folder:(BOOL)folder reported:(BOOL)reported {
-    if (!_guest || _abandoned || strncmp(path, _root, _prefix) || path[_prefix] != '/' || !path[_prefix + 1]) return NO;
-    const char *name = path + _prefix + 1;
+- (BOOL)note:(const char *)name in:(int)directory leaf:(const char *)leaf created:(BOOL)created reported:(BOOL)reported {
     NSString *key = @(name);
-    if (!key) return NO;
+    if (!_guest || !key) return NO;
     struct stat now;
     struct sl_entry entry = {0}, before = {0};
-    if (!lstat(path, &now)) entry = (struct sl_entry){now.st_ino, now.st_size, now.st_mtimespec, now.st_ctimespec,
-                                                     now.st_mode, now.st_uid, now.st_gid, 1, 0};
-    BOOL directory = entry.present && S_ISDIR(entry.mode);
+    if (!fstatat(directory, leaf, &now, AT_SYMLINK_NOFOLLOW))
+        entry = (struct sl_entry){now.st_ino, now.st_size, now.st_mtimespec, now.st_ctimespec,
+                                  now.st_mode, now.st_uid, now.st_gid, 1, 0};
+    BOOL folder = entry.present && S_ISDIR(entry.mode);
     NSData *earlier = _known[key];
     [earlier getBytes:&before length:sizeof(before)];
     entry.told = before.told;
     BOOL unchanged = earlier && !memcmp(&entry, &before, sizeof(entry));
-    if (unchanged && (before.told || !reported)) return directory;
+    if (unchanged && (before.told || !reported)) return folder;
     BOOL same = before.present && entry.present && before.inode == entry.inode;
     BOOL attributes = same && (before.mode != entry.mode || before.owner != entry.owner || before.group != entry.group);
     entry.told = reported || earlier || !entry.present;
-    NSData *state = [NSData dataWithBytes:&entry length:sizeof(entry)];
     if (_known.count >= SL_SHARE_KNOWN) [self forget];
-    _known[key] = state;
-    if (!entry.told || (same && directory && !attributes)) return directory;
-    unsigned char intent = SL_SHARE_INTENT;
-    if (entry.present ? directory : before.present ? S_ISDIR(before.mode) : folder) intent |= SL_SHARE_DIRECTORY;
+    _known[key] = [NSData dataWithBytes:&entry length:sizeof(entry)];
+    if (!entry.told || (same && folder && !attributes)) return folder;
     BOOL content = !same || !before.told || before.size != entry.size || before.modified.tv_sec != entry.modified.tv_sec ||
         before.modified.tv_nsec != entry.modified.tv_nsec;
-    intent |= content ? SL_SHARE_CONTENT : SL_SHARE_ATTRIBUTES;
+    unsigned char intent = SL_SHARE_INTENT | (content ? SL_SHARE_CONTENT : SL_SHARE_ATTRIBUTES);
     if (attributes) intent |= SL_SHARE_ATTRIBUTES;
     if (created && entry.present && !before.present) intent |= SL_SHARE_CREATED;
+    struct sl_share_state state = {entry.size, entry.modified.tv_sec * NSEC_PER_SEC + entry.modified.tv_nsec};
     size_t length = strlen(name) + 1;
-    if (_batch.length + 1 + length > sizeof(uint32_t) + SL_SHARE_BATCH) [self send];
+    if (_batch.length + 1 + length + sizeof(state) > sizeof(uint32_t) + SL_SHARE_BATCH) [self send];
     [_batch appendBytes:&intent length:1];
     [_batch appendBytes:name length:length];
-    return directory;
+    [_batch appendBytes:&state length:sizeof(state)];
+    return folder;
 }
 
 - (void)check:(const char *)name {
     char path[PATH_MAX], child[PATH_MAX];
-    BOOL top = !strcmp(name, ".");
-    if (snprintf(path, sizeof(path), top ? "%s" : "%s/%s", _root, name) >= (int)sizeof(path)) return;
-    if (!top && ![self note:path created:NO folder:NO reported:NO]) return;
     NSString *key = @(name);
-    DIR *directory = key ? opendir(path) : NULL;
+    if (!key || !shared(name) || snprintf(path, sizeof(path), "/%s", name) >= (int)sizeof(path)) return;
+    NSString *above = key.stringByDeletingLastPathComponent;
+    int parent = open([@"/" stringByAppendingString:above].fileSystemRepresentation,
+                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (parent < 0) return;
+    [_asking addObject:key];
+    BOOL folder = [self note:name in:parent leaf:key.lastPathComponent.fileSystemRepresentation created:NO reported:_behind];
+    [_covering addObject:folder ? key : above];
+    int listing = folder ? openat(parent, key.lastPathComponent.fileSystemRepresentation,
+                                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    close(parent);
+    DIR *directory = listing < 0 ? NULL : fdopendir(listing);
     if (!directory) return;
     NSSet<NSString *> *earlier = _listed[key];
     NSMutableSet<NSString *> *entries = [NSMutableSet set];
     for (struct dirent *entry; (entry = readdir(directory));) {
         NSString *found = @(entry->d_name);
         if (!found || !strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..") ||
-            snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int)sizeof(child)) continue;
+            snprintf(child, sizeof(child), "%s/%s", name, entry->d_name) >= (int)sizeof(child)) continue;
         [entries addObject:found];
         BOOL added = earlier && ![earlier containsObject:found];
-        [self note:child created:added folder:NO reported:added];
+        [self note:child in:listing leaf:entry->d_name created:added reported:added || _behind];
     }
-    closedir(directory);
     for (NSString *lost in earlier) {
         if ([entries containsObject:lost]) continue;
-        [self note:[@(path) stringByAppendingPathComponent:lost].fileSystemRepresentation created:NO folder:NO reported:YES];
+        const char *leaf = lost.fileSystemRepresentation;
+        [self note:[key stringByAppendingPathComponent:lost].fileSystemRepresentation in:listing leaf:leaf created:NO reported:YES];
     }
+    closedir(directory);
     _listed[key] = entries;
+}
+
+- (void)cover {
+    NSMutableArray<NSString *> *roots = [NSMutableArray array];
+    for (NSString *name in [_covering.allObjects sortedArrayUsingSelector:@selector(compare:)]) {
+        NSString *path = [@"/" stringByAppendingString:name];
+        if (!roots.count || ![path hasPrefix:[roots.lastObject stringByAppendingString:@"/"]]) [roots addObject:path];
+    }
+    if ([roots isEqual:_streamed]) return;
+    FSEventStreamRef old = _stream;
+    _stream = NULL;
+    _streamed = roots;
+    if (roots.count) {
+        FSEventStreamContext context = {0, (__bridge void *)self, NULL, NULL, NULL};
+        _stream = FSEventStreamCreate(NULL, changed, &context, (__bridge CFArrayRef)roots,
+            kFSEventStreamEventIdSinceNow, 0.02, kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
+        FSEventStreamSetDispatchQueue(_stream, _queue);
+        FSEventStreamStart(_stream);
+    }
+    if (!old) return;
+    FSEventStreamStop(old);
+    FSEventStreamInvalidate(old);
+    FSEventStreamRelease(old);
 }
 
 - (void)asked:(NSData *)data {
@@ -211,52 +235,41 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     while (_asked.length >= sizeof(uint32_t)) {
         const char *bytes = _asked.bytes;
         size_t size = ntohl(*(const uint32_t *)bytes), whole = sizeof(uint32_t) + size;
-        if (!size || size > SL_SHARE_BATCH) return [self leave];
+        if (size > SL_SHARE_BATCH) return [self leave];
         if (_asked.length < whole) break;
-        if (bytes[whole - 1]) return [self leave];
+        if (size && bytes[whole - 1]) return [self leave];
         NSData *names = [_asked subdataWithRange:NSMakeRange(sizeof(uint32_t), size)];
         [_asked replaceBytesInRange:NSMakeRange(0, whole) withBytes:NULL length:0];
         const char *end = (const char *)names.bytes + size;
         for (const char *name = names.bytes; name < end; name += strlen(name) + 1) [self check:name];
+        if (size) continue;
+        _watched = _asking;
+        [self cover];
+        _asking = [NSMutableSet set];
+        _covering = [NSMutableSet set];
+        if (_behind) _behind--;
     }
     [self send];
-}
-
-- (void)scan {
-    NSMutableSet<NSString *> *found = [NSMutableSet set];
-    char *const roots[] = {_root, NULL};
-    FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR | FTS_NOSTAT | FTS_XDEV, NULL);
-    for (FTSENT *item; tree && (item = fts_read(tree));) {
-        if (item->fts_info == FTS_DP || !item->fts_level) continue;
-        NSString *key = @(item->fts_path + _prefix + 1);
-        if (key) [found addObject:key];
-        [self note:item->fts_path created:NO folder:NO reported:YES];
-    }
-    if (tree) fts_close(tree);
-    for (NSString *key in _known.allKeys) {
-        if ([found containsObject:key]) continue;
-        [self note:[@(_root) stringByAppendingPathComponent:key].fileSystemRepresentation created:NO folder:NO reported:YES];
-    }
 }
 
 - (void)changed:(size_t)count paths:(char **)paths flags:(const FSEventStreamEventFlags *)flags {
     FSEventStreamEventFlags seen = 0;
     for (size_t i = 0; i < count; i++) seen |= flags[i];
     if (seen & SL_SHARE_LOST) {
-        fprintf(stderr, "Rescanning the shared directory after the Mac dropped changes\n");
-        [self scan];
-    } else {
-        for (size_t i = 0; i < count; i++) {
-            [self note:paths[i] created:!!(flags[i] & kFSEventStreamEventFlagItemCreated)
-                folder:!!(flags[i] & kFSEventStreamEventFlagItemIsDir) reported:YES];
-        }
+        fprintf(stderr, "Reporting every watched path after the Mac dropped changes\n");
+        return [self fallBehind];
+    }
+    for (size_t i = 0; i < count; i++) {
+        NSString *key = @(paths[i] + 1);
+        if (!key || !([_watched containsObject:key] || [_watched containsObject:key.stringByDeletingLastPathComponent])) continue;
+        [self note:paths[i] + 1 in:AT_FDCWD leaf:paths[i] created:!!(flags[i] & kFSEventStreamEventFlagItemCreated) reported:YES];
     }
     [self send];
 }
 @end
 
-void sl_watch(VZVirtioSocketDevice *device, NSString *path) {
+void sl_watch(VZVirtioSocketDevice *device) {
     static SLShare *share;
-    share = [[SLShare alloc] initWithDevice:device path:path];
+    share = [[SLShare alloc] initWithDevice:device];
     [share connect:50];
 }
