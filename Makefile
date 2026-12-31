@@ -1,29 +1,21 @@
-.PHONY: all host guest test smoke bench
+.PHONY: all test smoke app bundle bench app-check app-preview stream stream-linux
+
+VERSION := $(shell sed -n 's/^ *version: "\(.*\)"$$/\1/p' package.blood)
+ENGINE := .build/supalight .build/supalight-vm
+GUEST := .build/guest/.ready
+APP := .build/Supalight.app
+SIGNED := $(APP)/Contents/_CodeSignature/CodeResources
+ARCHIVE := supalight-$(VERSION)-arm64.zip
 STREAM_BLOOD := $(wildcard stream/*.blood) workspace.blood
 STREAM_NATIVE := stream/stream.h stream/stream_abi.h stream/io.c
-all: host guest
+STREAM_HARNESS := $(STREAM_NATIVE) $(wildcard stream/test/*.c stream/test/*.h)
+STREAM_ARCHIVE = cd stream && blood build --release --emit staticlib --emit-header ../$(@D)/stream_abi.h -o ../$@
+STREAM_HEADER = cmp $(@D)/stream_abi.h stream/stream_abi.h
+ZIG := zig-aarch64-macos-0.16.0
 
-host: .build/supalight .build/supalight-vm
-.build/supalight: $(wildcard *.blood)
-	mkdir -p .build
-	blood build -o $@.tmp
-	mv $@.tmp $@
+all: $(ENGINE) $(GUEST)
 
-.build/supalight-vm: workspace.blood $(wildcard host/* guest/*.h) $(STREAM_BLOOD) $(STREAM_NATIVE)
-	mkdir -p .build
-	blood build supalight.vm.main -o $@.tmp
-	codesign --force --sign - --entitlements host/entitlements.plist $@.tmp
-	mv $@.tmp $@
-
-guest: .build/guest/.ready
-.build/guest/.ready: $(wildcard guest/*) .build/linux/network
-	mkdir -p $(@D)
-	docker buildx build --platform linux/arm64 --build-context programs=.build/linux \
-		--output type=local,dest=$(@D)/../export guest
-	cd $(@D) && mv ../export/Image ../export/system.ext4 .
-	touch $@
-
-test: host
+test: $(ENGINE) stream
 	blood test
 	blood check
 	blood lint
@@ -31,14 +23,58 @@ test: host
 smoke: all
 	./test/smoke
 
-bench: all
-	./bench/suite $(SUITE)
+app: $(SIGNED)
 
-.PHONY: stream stream-linux stream-guest
-STREAM_HARNESS := $(STREAM_NATIVE) $(wildcard stream/test/*.c stream/test/*.h)
-STREAM_ARCHIVE = cd stream && blood build --release --emit staticlib --emit-header ../$(@D)/stream_abi.h -o ../$@
-STREAM_HEADER = cmp $(@D)/stream_abi.h stream/stream_abi.h
-ZIG := zig-aarch64-macos-0.16.0
+bundle: .build/$(ARCHIVE)
+
+bench: all
+	./bench/suite
+
+app-check: app
+	mkdir -p .build/app-check/MacOS
+	ln -sfn ../Supalight.app/Contents/Resources .build/app-check/Resources
+	blood build supalight.app.check.main -o .build/app-check/MacOS/check
+	./test/app .build/app-check/MacOS/check
+
+app-preview:
+	mkdir -p .build/previews
+	blood build supalight.app.preview.main -o .build/app-preview
+	for screen in containers logs images volumes confirm problem stopped failed empty starting; do for theme in dark light; do \
+		.build/app-preview $$screen $$theme --headless-render $(CURDIR)/.build/previews/$$screen-$$theme.png --frames 40 >/dev/null & done; done; wait
+
+stream: .build/stream/macos/check
+	$<
+
+stream-linux: .build/stream/linux/check
+	cat $<.txt
+
+.build/supalight: $(wildcard *.blood)
+	mkdir -p $(@D)
+	blood build -o $@.tmp
+	mv $@.tmp $@
+
+.build/supalight-vm: workspace.blood $(wildcard host/* guest/*.h) $(STREAM_BLOOD) $(STREAM_NATIVE)
+	mkdir -p $(@D)
+	blood build supalight.vm.main -o $@.tmp
+	codesign --force --sign - --entitlements host/entitlements.plist $@.tmp
+	mv $@.tmp $@
+
+$(GUEST): $(wildcard guest/*) .build/linux/network
+	mkdir -p $(@D)
+	docker buildx build --platform linux/arm64 --build-context programs=.build/linux \
+		--output type=local,dest=$(@D)/../export guest
+	cd $(@D) && mv ../export/Image ../export/system.ext4 .
+	touch $@
+
+.build/linux/network: $(wildcard guest/*.blood) $(STREAM_BLOOD) .build/sysroot/.ready .build/toolchain/ld.lld
+	mkdir -p $(@D)
+	export BLOOD_MUSL_SYSROOT=$(abspath .build/sysroot) PATH="$(abspath .build/toolchain):$$PATH" && \
+		blood build supalight.guest.main --release --target aarch64-linux-musl -o $@.tmp
+	mv $@.tmp $@
+
+.build/sysroot/.ready: guest/Dockerfile
+	docker buildx build --platform linux/arm64 --target sysroot --output type=local,dest=$(@D) guest
+	touch $@
 
 .build/toolchain/llvm-ar:
 	mkdir -p $(@D)
@@ -55,28 +91,18 @@ ZIG := zig-aarch64-macos-0.16.0
 	chmod +x $@.tmp
 	mv $@.tmp $@
 
-.build/sysroot/.ready: guest/Dockerfile
-	docker buildx build --platform linux/arm64 --target sysroot --output type=local,dest=$(@D) guest
-	touch $@
-
-.build/linux/network: $(wildcard guest/*.blood) $(STREAM_BLOOD) .build/sysroot/.ready .build/toolchain/ld.lld
-	mkdir -p $(@D)
-	export BLOOD_MUSL_SYSROOT=$(abspath .build/sysroot) PATH="$(abspath .build/toolchain):$$PATH" && \
-		blood build supalight.guest.main --release --target aarch64-linux-musl -o $@.tmp
-	mv $@.tmp $@
-
 .build/stream/macos/libstream.a: $(STREAM_BLOOD) $(STREAM_NATIVE)
 	mkdir -p $(@D)
 	$(STREAM_ARCHIVE)
 	$(STREAM_HEADER)
 
+.build/stream/macos/check: .build/stream/macos/libstream.a $(STREAM_HARNESS)
+	$(CC) -O2 -std=c17 -Wall -Wextra -Werror -pthread $(wildcard stream/test/*.c) $< -o $@
+
 .build/stream/linux/libstream.a: $(STREAM_BLOOD) $(STREAM_NATIVE) .build/toolchain/llvm-ar
 	mkdir -p $(@D)
 	export BLOOD_LLVM_BIN=$(abspath .build/toolchain) && $(STREAM_ARCHIVE) --target aarch64-linux-musl
 	$(STREAM_HEADER)
-
-.build/stream/macos/check: .build/stream/macos/libstream.a $(STREAM_HARNESS)
-	$(CC) -O2 -std=c17 -Wall -Wextra -Werror -pthread $(wildcard stream/test/*.c) $< -o $@
 
 .build/stream/linux/check: .build/stream/linux/libstream.a $(STREAM_HARNESS) stream/Dockerfile
 	docker buildx build --platform linux/arm64 --build-context blood=$(@D) --output type=local,dest=$(@D)/export stream
@@ -84,55 +110,22 @@ ZIG := zig-aarch64-macos-0.16.0
 	mv $(@D)/export/check $@
 	touch $@
 
-stream: .build/stream/macos/check
-	$<
-
-stream-linux: .build/stream/linux/check
-	cat $<.txt
-
-stream-guest: .build/stream/linux/check all
-	./stream/test/guest
-
-test: stream
-
-VERSION := $(shell sed -n 's/^ *version: "\(.*\)"$$/\1/p' package.blood)
-
-APP := .build/Supalight.app
-.PHONY: app
-app: $(APP)/Contents/_CodeSignature/CodeResources
 .build/supalight-app: $(wildcard app/*.blood) workspace.blood
-	mkdir -p .build
+	mkdir -p $(@D)
 	blood build supalight.app.main --release -o $@.tmp
 	mv $@.tmp $@
-$(APP)/Contents/_CodeSignature/CodeResources: .build/supalight-app .build/supalight .build/supalight-vm .build/guest/.ready app/Info.plist app/Supalight.icns
+
+$(SIGNED): .build/supalight-app $(ENGINE) $(GUEST) app/Info.plist app/Supalight.icns
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources/engine/guest
 	sed 's/VERSION/$(VERSION)/' app/Info.plist > $(APP)/Contents/Info.plist
 	cp app/Supalight.icns $(APP)/Contents/Resources/
 	cp .build/supalight-app $(APP)/Contents/MacOS/Supalight
-	cp .build/supalight .build/supalight-vm $(APP)/Contents/Resources/engine/
+	cp $(ENGINE) $(APP)/Contents/Resources/engine/
 	cp -c .build/guest/Image .build/guest/system.ext4 $(APP)/Contents/Resources/engine/guest/
 	codesign --force --sign - $(APP)
 
-.PHONY: app-preview
-app-preview:
-	mkdir -p .build/previews
-	blood build supalight.app.preview.main -o .build/app-preview
-	for screen in containers logs images volumes confirm problem stopped failed empty starting; do for theme in dark light; do \
-		.build/app-preview $$screen $$theme --headless-render $(CURDIR)/.build/previews/$$screen-$$theme.png --frames 40 >/dev/null & done; done; wait
-
-.PHONY: app-check
-app-check: app
-	mkdir -p .build/app-check/MacOS
-	ln -sfn ../Supalight.app/Contents/Resources .build/app-check/Resources
-	blood build supalight.app.check.main -o .build/app-check/MacOS/check
-	./test/app .build/app-check/MacOS/check
-
-ARCHIVE := supalight-$(VERSION)-arm64.zip
-
-.PHONY: bundle
-bundle: .build/$(ARCHIVE)
-.build/$(ARCHIVE): $(APP)/Contents/_CodeSignature/CodeResources
+.build/$(ARCHIVE): $(SIGNED)
 	rm -rf $@.tmp .build/unpacked
 	ditto -c -k --keepParent $(APP) $@.tmp
 	ditto -x -k $@.tmp .build/unpacked
