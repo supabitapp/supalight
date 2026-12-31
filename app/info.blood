@@ -1,14 +1,394 @@
 namespace supalight.app
 
-const INFO_AVAILABLE: bool = false
+const INFO_AVAILABLE: bool = true
 
-@derive(Copy) pub struct InfoState {}
-@derive(Copy) pub enum InfoMsg { Clear }
+priv const INFO_RIGHT: f32 = 12.0
+priv const INFO_WIDEST: f32 = 720.0
+priv const INFO_GAP: f32 = 6.0
+priv const INFO_LONGEST: u64 = 600
+priv const INFO_CODE: ui.Font = ui.Font.sized(11.5, ui.FACE_MONO)
+priv const INFO_PROSE: ui.Font = ui.Font.sized(12.0, ui.FACE_REGULAR)
 
-fn update_info(mut s: State, move _action: InfoMsg) { s.info = InfoState {} }
+pub struct InfoState { view: InfoView = .Waiting, revealed: Vec<u64> = [] }
 
-fn info_panel(_s: State, _l: Look, mut _v: ui.View<Msg>, _c: Container) {}
+pub enum InfoView { Waiting, Failed { reason: str }, Ready { sections: Vec<InfoSection> } }
+
+pub struct InfoSection { key: str, title: str, none: str, rows: Vec<InfoRow> }
+
+pub struct InfoRow { label: str, value: InfoValue, copy: Option<str> = .None, apart: bool = false }
+
+pub enum InfoValue {
+    Text { text: str }
+    Code { text: str }
+    Quiet { text: str }
+    Bad { text: str }
+    Note { text: str }
+    Link { address: str }
+    Secret { text: str }
+}
+
+pub enum InfoMsg { Reveal { rows: Vec<u64> } }
+
+@derive(std.Json)
+priv struct InspectBinding {
+    @std.Json(rename: "HostIp") ip: str = ""
+    @std.Json(rename: "HostPort") port: str = ""
+}
+
+@derive(Copy, std.Json)
+priv struct InspectExposed {}
+
+@derive(std.Json)
+priv struct InspectCheck { @std.Json(rename: "Output") output: str = "" }
+
+@derive(std.Json)
+priv struct InspectHealth {
+    @std.Json(rename: "Status") status: str = ""
+    @std.Json(rename: "FailingStreak") failing: u64 = 0
+    @std.Json(rename: "Log") log: Option<Vec<InspectCheck>> = .None
+}
+
+@derive(std.Json)
+priv struct InspectState {
+    @std.Json(rename: "Status") status: str = ""
+    @std.Json(rename: "ExitCode") code: i64 = 0
+    @std.Json(rename: "OOMKilled") starved: bool = false
+    @std.Json(rename: "Error") error: str = ""
+    @std.Json(rename: "Health") health: Option<InspectHealth> = .None
+}
+
+@derive(std.Json)
+priv struct InspectConfig {
+    @std.Json(rename: "Image") image: str = ""
+    @std.Json(rename: "Env") env: Option<Vec<str>> = .None
+    @std.Json(rename: "ExposedPorts") exposed: Option<Map<str, InspectExposed>> = .None
+}
+
+@derive(std.Json)
+priv struct InspectHost {
+    @std.Json(rename: "PortBindings") ports: Option<Map<str, Option<Vec<InspectBinding>>>> = .None
+}
+
+@derive(std.Json)
+priv struct InspectEndpoint {
+    @std.Json(rename: "IPAddress") v4: str = ""
+    @std.Json(rename: "GlobalIPv6Address") v6: str = ""
+}
+
+@derive(std.Json)
+priv struct InspectNetwork {
+    @std.Json(rename: "Ports") ports: Option<Map<str, Option<Vec<InspectBinding>>>> = .None
+    @std.Json(rename: "Networks") networks: Option<Map<str, Option<InspectEndpoint>>> = .None
+}
+
+@derive(std.Json)
+priv struct InspectMount {
+    @std.Json(rename: "Type") kind: str = ""
+    @std.Json(rename: "Name") name: str = ""
+    @std.Json(rename: "Source") source: str = ""
+    @std.Json(rename: "Destination") target: str = ""
+    @std.Json(rename: "RW") writable: bool = true
+}
+
+@derive(std.Json)
+priv struct Inspect {
+    @std.Json(rename: "Id") id: str
+    @std.Json(rename: "Name") name: str = ""
+    @std.Json(rename: "Image") image_id: str = ""
+    @std.Json(rename: "Path") path: str = ""
+    @std.Json(rename: "Args") args: Option<Vec<str>> = .None
+    @std.Json(rename: "RestartCount") restarts: u64 = 0
+    @std.Json(rename: "State") state: InspectState
+    @std.Json(rename: "Config") config: InspectConfig
+    @std.Json(rename: "HostConfig") host: InspectHost
+    @std.Json(rename: "NetworkSettings") network: InspectNetwork
+    @std.Json(rename: "Mounts") mounts: Option<Vec<InspectMount>> = .None
+}
 
 fn info_request(id: str) -> str { request("GET", "/containers/$id/json") }
 
-fn receive_info(mut _s: State, _id: str, _reply: Reply) {}
+fn receive_info(mut s: State, _id: str, reply: Reply) {
+    s.info.view = if reply.status >= 400 { .Failed { reason: problem(reply) } } else { info_parsed(reply.body) }
+}
+
+fn update_info(mut s: State, move action: InfoMsg) {
+    match move action { .Reveal { rows } => s.info.revealed = move rows }
+}
+
+priv fn info_parsed(body: [u8]) -> InfoView {
+    let found: Option<Inspect> = try std.json.decode_bytes<Inspect>(body)
+    let .Some(i) = found else { return .Failed { reason: "Docker’s answer could not be read." } }
+    .Ready { sections: [
+        InfoSection { key: "status", title: "Status", none: "", rows: i.status_rows() }
+        InfoSection { key: "container", title: "Container", none: "", rows: i.identity_rows() }
+        InfoSection { key: "ports", title: "Ports", none: "No ports", rows: i.port_rows() }
+        InfoSection { key: "mounts", title: "Mounts", none: "No volumes or folders", rows: i.mount_rows() }
+        InfoSection { key: "networks", title: "Networks", none: "No networks", rows: i.network_rows() }
+        InfoSection { key: "environment", title: "Environment", none: "No variables", rows: i.environment_rows() }
+    ] }
+}
+
+priv fn info_one_line(text: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for b in std.bytes.of_str(text) { out.push(if b < 32 || b == 127 { 32 } else { b }) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn info_code(label: str, text: str) -> InfoRow {
+    InfoRow { label: label.clone(), value: .Code { text: info_one_line(text) }, copy: .Some(text.clone()) }
+}
+
+priv fn info_note(label: str, text: str) -> InfoRow {
+    let whole = text.trim()
+    let lines = [info_one_line(line) for line in whole.split("\n")]
+    let shown = std.text.join(lines, "\n")
+    if shown.len() > INFO_LONGEST { shown = "${shown[0..shown.floor_char_boundary(INFO_LONGEST)]}…" }
+    InfoRow { label: label.clone(), value: .Note { text: shown }, copy: .Some(move whole) }
+}
+
+priv fn info_capital(word: str) -> str {
+    if word == "" { return "Unknown" }
+    let at = word.floor_char_boundary(1)
+    "${std.text.ascii_upper_str(word[0..at].clone())}${word[at..word.len()]}"
+}
+
+priv fn info_quoted(arg: str) -> str {
+    let safe = arg != "" && std.slice.all(std.bytes.of_str(arg), { b =>
+        (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || "_-./:=@%+,".contains(std.text.from_scalar(b.to_u32()))
+    })
+    if safe { arg.clone() } else { "'${arg.replace("'", "'\\''")}'" }
+}
+
+priv fn Inspect.live(i: Inspect) -> bool { i.state.status == "running" || i.state.status == "paused" }
+
+priv fn Inspect.status_rows(i: Inspect) -> Vec<InfoRow> {
+    let s = i.state
+    let rows: Vec<InfoRow> = [InfoRow { label: "State", value: .Text { text: info_capital(s.status) } }]
+    if i.live() && s.health is .Some(h) && h.status != "" && h.status != "none" {
+        if h.status == "unhealthy" {
+            let checks = if h.failing == 1 { "1 failed check" } else { "${h.failing} failed checks" }
+            rows.push(InfoRow { label: "Health", value: .Bad { text: "Unhealthy  ·  $checks" } })
+            if h.log is .Some(log) && !log.is_empty() && log[log.len() - 1].output.trim() != "" {
+                rows.push(info_note("Last check", log[log.len() - 1].output))
+            }
+        } else {
+            rows.push(InfoRow { label: "Health", value: .Text { text: info_capital(h.status) } })
+        }
+    }
+    if s.status == "exited" || s.status == "dead" || s.status == "restarting" {
+        rows.push(InfoRow { label: "Exit code", value: if s.starved { .Bad { text: "${s.code}  ·  Out of memory" } } else { .Text { text: "${s.code}" } } })
+    }
+    if s.error.trim() != "" { rows.push(info_note("Error", s.error)) }
+    if i.restarts > 0 { rows.push(InfoRow { label: "Restarts", value: .Text { text: "${i.restarts}" } }) }
+    rows
+}
+
+priv fn Inspect.identity_rows(i: Inspect) -> Vec<InfoRow> {
+    let words: Vec<str> = [info_quoted(i.path)]
+    if i.args is .Some(args) { for arg in args { words.push(info_quoted(arg)) } }
+    let rows: Vec<InfoRow> = [
+        info_code("Name", if i.name.starts_with("/") { i.name[1..i.name.len()].clone() } else { i.name.clone() })
+        InfoRow { label: "ID", value: .Code { text: short(i.id) }, copy: .Some(i.id.clone()) }
+        info_code("Image", i.config.image)
+        InfoRow { label: "Image ID", value: .Code { text: short(i.image_id) }, copy: .Some(i.image_id.clone()) }
+    ]
+    if i.path != "" { rows.push(info_code("Command", std.text.join(words, " "))) }
+    rows
+}
+
+priv fn info_number(text: str) -> u64 {
+    let found: Option<u64> = try std.num.parse_u64(text)
+    found ?? 0
+}
+
+priv fn info_port_order(name: str) -> (u64, str) { (info_number(name.split("/")[0]), name.clone()) }
+
+priv fn Inspect.port_rows(i: Inspect) -> Vec<InfoRow> {
+    let live = i.live()
+    let names: Vec<str> = []
+    let bindings: Map<str, Option<Vec<InspectBinding>>> = (if live { i.network.ports.clone() } else { i.host.ports.clone() }) ?? Map.new()
+    for name in bindings.keys() { names.push(name.clone()) }
+    if i.config.exposed is .Some(exposed) { for name in exposed.keys() { if !names.contains(name) { names.push(name.clone()) } } }
+    names.sort_by({ (a: str, b: str) -> std.Ordering => info_port_order(a).cmp(info_port_order(b)) })
+    let rows: Vec<InfoRow> = []
+    for name in names {
+        let seen: Vec<str> = []
+        for b in (bindings.get_cloned(name) ?? .None) ?? [] {
+            let public = info_number(b.port)
+            let address = if public == 0 { "" } else { Port { ip: b.ip.clone(), public }.address() }
+            if seen.contains(address) { continue }
+            seen.push(address.clone())
+            rows.push(if address == "" {
+                InfoRow { label: name.clone(), value: .Quiet { text: "Assigned at start" } }
+            } else {
+                InfoRow {
+                    label: name.clone()
+                    value: if !live { .Quiet { text: address.clone() } } else if name.ends_with("/tcp") { .Link { address: address.clone() } } else { .Code { text: address.clone() } }
+                    copy: .Some(address.clone())
+                }
+            })
+        }
+        if seen.is_empty() { rows.push(InfoRow { label: name.clone(), value: .Quiet { text: "Not published" } }) }
+    }
+    rows
+}
+
+priv fn Inspect.mount_rows(i: Inspect) -> Vec<InfoRow> {
+    let rows: Vec<InfoRow> = []
+    for m in i.mounts ?? [] {
+        let source = if m.kind == "volume" && m.name != "" { m.name.clone() } else { m.source.clone() }
+        let label = match m.kind { "bind" => "Folder", "volume" => "Volume", "tmpfs" => "Temporary", _ => info_capital(m.kind) }
+        let first = if source == "" { InfoRow { label, value: .Quiet { text: "In memory" } } } else { info_code(label, source) }
+        rows.push(InfoRow { apart: !rows.is_empty(), ..first })
+        rows.push(info_code(if m.writable { "Mounted at" } else { "Read-only at" }, m.target))
+    }
+    rows
+}
+
+priv fn Inspect.network_rows(i: Inspect) -> Vec<InfoRow> {
+    let networks = i.network.networks.clone() ?? Map.new()
+    let names = networks.keys()
+    names.sort()
+    let rows: Vec<InfoRow> = []
+    for name in names {
+        rows.push(InfoRow { apart: !rows.is_empty(), ..info_code("Network", name) })
+        let endpoint = (networks.get_cloned(name) ?? .None) ?? InspectEndpoint {}
+        if endpoint.v4 != "" { rows.push(info_code("IPv4 address", endpoint.v4)) }
+        if endpoint.v6 != "" { rows.push(info_code("IPv6 address", endpoint.v6)) }
+    }
+    rows
+}
+
+priv fn Inspect.environment_rows(i: Inspect) -> Vec<InfoRow> {
+    let rows: Vec<InfoRow> = []
+    for entry in i.config.env ?? [] {
+        let at = entry.find_byte_from(0, { b => b == '=' }) ?? entry.len()
+        let name = entry[0..at].clone()
+        let value = if at < entry.len() { entry[at + 1..entry.len()].clone() } else { "" }
+        rows.push(if value == "" {
+            InfoRow { label: name, value: .Quiet { text: "Empty" } }
+        } else {
+            InfoRow { label: name, value: .Secret { text: info_one_line(value) }, copy: .Some(value) }
+        })
+    }
+    rows
+}
+
+fn info_panel(s: State, l: Look, mut v: ui.View<Msg>, _c: Container) {
+    match s.info.view {
+        .Waiting => empty(l, mut v, "Loading details…", "", "")
+        .Failed { reason } => empty(l, mut v, "Details are not available", reason, "")
+        .Ready { sections } => {
+            v.scroll("info", ui.Box { pad: ui.Insets { left: PAD, top: 4.0, right: INFO_RIGHT, bottom: 16.0 }, ..ui.Box.fill() }) { mut v =>
+                v.col("sections", ui.Box { max_w: INFO_WIDEST }) { mut v =>
+                    for section in sections { info_section(s, l, mut v, section) }
+                }
+            }
+        }
+    }
+}
+
+priv fn InfoSection.secrets(section: InfoSection) -> Vec<u64> {
+    [n for n in 0..section.rows.len() if section.rows[n].value is .Secret { .. }]
+}
+
+priv fn info_section(s: State, l: Look, mut v: ui.View<Msg>, section: InfoSection) {
+    let secrets = section.secrets()
+    v.col(section.key, ui.Box { pad: ui.Insets { bottom: 8.0 } }) { mut v =>
+        v.row("heading", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
+            words(mut v, "title", section.title, 13.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
+            v.describe_heading()
+            if !secrets.is_empty() {
+                let all = std.slice.all(secrets, { n => s.info.revealed.contains(n) })
+                let st = v.style(ui.Style {
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                    radius: 6.0
+                    pad: ui.Insets.xy(8.0, 5.0)
+                    color: .Some(l.t.muted)
+                    hover_color: .Some(l.t.text)
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(l.t.text.with_alpha(0.08))
+                })
+                v.button_styled("reveal", if all { "Hide all" } else { "Show all" }, st, .InfoAction { action: .Reveal { rows: if all { [] } else { secrets.clone() } } })
+            }
+        }
+        if section.rows.is_empty() { words(mut v, "none", section.none, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill) }
+        for n in 0..section.rows.len() { info_row(s, l, mut v, section.rows[n], n) }
+    }
+}
+
+priv fn info_row(s: State, l: Look, mut v: ui.View<Msg>, row: InfoRow, n: u64) {
+    let secret = row.value is .Secret { .. }
+    let shown = s.info.revealed.contains(n)
+    let buttons = if secret { ACTION * 2.0 } else if row.copy.is_some() { ACTION } else { 0.0 }
+    let whole = std.num.min(v.width() - SIDEBAR - 1.0 - PAD - INFO_RIGHT, INFO_WIDEST)
+    let side = std.num.clamp(whole * 0.32, 120.0, 200.0)
+    let room = whole - side - buttons - INFO_GAP * 3.0
+    if row.apart { v.spacer("apart-$n", .Fill, .Fixed { pt: 8.0 }) }
+    v.row("$n", ui.Box { min_h: ACTION, align: .Start }) { mut v =>
+        let label = info_fitted(mut v, row.label, INFO_PROSE, side - INFO_GAP)
+        let line = v.style(ui.Style { font: INFO_PROSE, color: .Some(l.t.muted), pad: ui.Insets.xy(0.0, 6.0) })
+        v.text_box("label", label, .Fixed { pt: side }, .Hug, line)
+        if label != row.label { v.describe_label(row.label) }
+        v.row("value", ui.Box {}) { mut v =>
+            match row.value {
+                .Text { text } => info_text(mut v, text, INFO_PROSE, l.t.text, room)
+                .Quiet { text } => info_text(mut v, text, INFO_PROSE, l.t.muted, room)
+                .Bad { text } => info_text(mut v, text, INFO_PROSE, l.danger, room)
+                .Code { text } => info_text(mut v, text, INFO_CODE, l.t.text, room)
+                .Secret { text } if shown => info_text(mut v, text, INFO_CODE, l.t.text, room)
+                .Secret { .. } => {
+                    info_text(mut v, "••••••••", INFO_CODE, l.t.muted, room)
+                    v.describe_label("Hidden")
+                }
+                .Note { text } => {
+                    let st = v.style(ui.Style { font: INFO_PROSE, color: .Some(l.t.text), pad: ui.Insets.xy(INFO_GAP, 6.0) })
+                    v.text_box("text", text, .Fill, .Hug, st)
+                }
+                .Link { address } => {
+                    let st = v.style(ui.Style {
+                        font: INFO_PROSE
+                        radius: 5.0
+                        pad: ui.Insets.xy(INFO_GAP, 6.0)
+                        color: .Some(ui.Color.from_rgb(l.theme.ink(.Link).rgb, 1.0))
+                        bg: .Some(ui.Color.clear())
+                        hover_bg: .Some(l.t.text.with_alpha(0.08))
+                    })
+                    v.button_styled("link", info_fitted(mut v, address, INFO_PROSE, room), st, .Visit { address: address.clone() })
+                    v.describe_label("Open $address")
+                }
+            }
+        }
+        if secret {
+            let rows = if shown { [r for r in s.info.revealed if r != n] } else { s.info.revealed.clone() }
+            if !shown { rows.push(n) }
+            icon_button(l, mut v, "reveal", if shown { "Hide ${row.label}" } else { "Show ${row.label}" }, if shown { "eye.slash" } else { "eye" }, .InfoAction { action: .Reveal { rows } })
+        }
+        if row.copy is .Some(text) { icon_button(l, mut v, "copy", "Copy ${row.label}", "doc.on.doc", .Copy { text: text.clone() }) }
+    }
+}
+
+priv fn info_text(mut v: ui.View<Msg>, text: str, font: ui.Font, color: ui.Color, room: f32) {
+    let shown = info_fitted(mut v, text, font, room)
+    let st = v.style(ui.Style { font, color: .Some(color), pad: ui.Insets.xy(INFO_GAP, 6.0) })
+    v.text_box("text", shown, .Fill, .Hug, st)
+    if shown != text { v.describe_label(text) }
+}
+
+priv fn info_middle(text: str, keep: u64) -> str {
+    let head = text.floor_char_boundary(keep - keep / 2)
+    let tail = text.len() - keep / 2
+    while tail < text.len() && text.floor_char_boundary(tail) != tail { tail += 1 }
+    "${text[0..head]}…${text[tail..text.len()]}"
+}
+
+priv fn info_fitted(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    if text.len() <= INFO_LONGEST && v.measure_text(text, font) <= room { return text.clone() }
+    let low: u64 = 0
+    let high = std.num.min(text.len(), INFO_LONGEST)
+    while low + 1 < high {
+        let keep = (low + high) / 2
+        if v.measure_text(info_middle(text, keep), font) <= room { low = keep } else { high = keep }
+    }
+    info_middle(text, low)
+}

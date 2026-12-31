@@ -1,0 +1,162 @@
+namespace supalight.app
+
+priv const INSPECT_RUNNING: str = r#"{"Id":"8f3b1c2d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef","Created":"2026-12-30T22:41:07.123456789Z","Path":"docker-entrypoint.sh","Args":["postgres","-c","max_connections=200","-c","log_line_prefix=%m it's"],"State":{"Status":"running","Running":true,"Paused":false,"Restarting":false,"OOMKilled":false,"Dead":false,"Pid":4211,"ExitCode":0,"Error":"","StartedAt":"2026-12-30T22:41:08Z","FinishedAt":"0001-01-01T00:00:00Z","Health":{"Status":"healthy","FailingStreak":0,"Log":[{"Start":"2026-12-30T22:41:13Z","End":"2026-12-30T22:41:13Z","ExitCode":0,"Output":"accepting connections\n"}]}},"Image":"sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef","Name":"/shop-db-1","RestartCount":2,"Driver":"overlayfs","MountLabel":"","HostConfig":{"Binds":null,"NetworkMode":"shop_default","PortBindings":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"5432"}]},"RestartPolicy":{"Name":"always","MaximumRetryCount":0}},"Mounts":[{"Type":"volume","Name":"shop_db","Source":"/var/lib/docker/volumes/shop_db/_data","Destination":"/var/lib/postgresql/data","Driver":"local","Mode":"z","RW":true,"Propagation":""},{"Type":"bind","Source":"/Users/sam/shop/db/init","Destination":"/docker-entrypoint-initdb.d","Mode":"ro","RW":false,"Propagation":"rprivate"},{"Type":"tmpfs","Source":"","Destination":"/run/cache","Mode":"","RW":true,"Propagation":""}],"Config":{"Hostname":"8f3b1c2d4e5f","User":"","ExposedPorts":{"5432/tcp":{},"9187/tcp":{}},"Tty":false,"Env":["POSTGRES_PASSWORD=s3cret=with=equals","PGDATA=/var/lib/postgresql/data","MULTI=one\ntwo","EMPTY=","BARE"],"Cmd":["postgres"],"Image":"postgres:18","Volumes":null,"Entrypoint":["docker-entrypoint.sh"],"Labels":{"com.docker.compose.project":"shop"}},"NetworkSettings":{"SandboxID":"x","Ports":{"9187/tcp":null,"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"5432"}],"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"8080"},{"HostIp":"::","HostPort":"8080"}],"53/udp":[{"HostIp":"192.168.1.5","HostPort":"5353"}]},"Networks":{"shop_default":{"IPAMConfig":null,"Aliases":["db"],"Gateway":"172.18.0.1","IPAddress":"172.18.0.3","IPPrefixLen":16,"IPv6Gateway":"","GlobalIPv6Address":"fd00:18::3","GlobalIPv6PrefixLen":64},"metrics":{"IPAddress":"172.19.0.2","GlobalIPv6Address":""}}}}"#
+
+priv const INSPECT_STOPPED: str = r#"{"Id":"one-off","Name":"/one-off","Image":"sha256:alpine","Path":"sh","Args":[],"RestartCount":0,"State":{"Status":"exited","OOMKilled":true,"ExitCode":137,"Error":"failed to start: exec: \"nope\": not found","Health":{"Status":"unhealthy","FailingStreak":1,"Log":null}},"Config":{"Image":"alpine:3.23","Env":null},"HostConfig":{"PortBindings":{"80/tcp":[{"HostIp":"","HostPort":"8080"}],"443/tcp":[{"HostIp":"","HostPort":""}]}},"NetworkSettings":{"Ports":{},"Networks":{"bridge":{"IPAddress":"","GlobalIPv6Address":""}}},"Mounts":[]}"#
+
+priv fn inspecting(id: str, body: str) -> State {
+    let s = preview.sample(true)
+    s.open = .Some(id.clone())
+    s.tab = .Info
+    s.receive(.Inspect { id: id.clone() }, preview.answer(body))
+    s
+}
+
+priv fn info_lines(s: State, key: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if s.info.view is .Ready { sections } {
+        for section in sections {
+            if section.key == key { for row in section.rows { lines.push("${row.label}: ${info_words(row.value)}") } }
+        }
+    }
+    lines
+}
+
+priv fn info_words(value: InfoValue) -> str {
+    match value {
+        .Text { text } | .Code { text } | .Quiet { text } | .Bad { text } | .Note { text } => text.clone()
+        .Link { address } => "link $address"
+        .Secret { .. } => "secret"
+    }
+}
+
+test "a running container shows its health, identity and exact command" {
+    let s = inspecting("db", INSPECT_RUNNING)
+    assert info_lines(s, "status") == ["State: Running", "Health: Healthy", "Restarts: 2"]
+    assert info_lines(s, "container") == [
+        "Name: shop-db-1"
+        "ID: 8f3b1c2d4e5f"
+        "Image: postgres:18"
+        "Image ID: 0a1b2c3d4e5f"
+        "Command: docker-entrypoint.sh postgres -c max_connections=200 -c 'log_line_prefix=%m it'\\''s'"
+    ]
+}
+
+test "published TCP ports are links and other ports are not" {
+    assert info_lines(inspecting("db", INSPECT_RUNNING), "ports") == [
+        "53/udp: 192.168.1.5:5353"
+        "80/tcp: link localhost:8080"
+        "5432/tcp: link 127.0.0.1:5432"
+        "9187/tcp: Not published"
+    ]
+    assert info_lines(inspecting("one-off", INSPECT_STOPPED), "ports") == ["80/tcp: localhost:8080", "443/tcp: Assigned at start"]
+}
+
+test "mounts and networks name both ends" {
+    let s = inspecting("db", INSPECT_RUNNING)
+    assert info_lines(s, "mounts") == [
+        "Volume: shop_db"
+        "Mounted at: /var/lib/postgresql/data"
+        "Folder: /Users/sam/shop/db/init"
+        "Read-only at: /docker-entrypoint-initdb.d"
+        "Temporary: In memory"
+        "Mounted at: /run/cache"
+    ]
+    assert info_lines(s, "networks") == [
+        "Network: metrics"
+        "IPv4 address: 172.19.0.2"
+        "Network: shop_default"
+        "IPv4 address: 172.18.0.3"
+        "IPv6 address: fd00:18::3"
+    ]
+}
+
+test "a stopped container explains its exit instead of its last health" {
+    let s = inspecting("one-off", INSPECT_STOPPED)
+    assert info_lines(s, "status") == ["State: Exited", "Exit code: 137  ·  Out of memory", "Error: failed to start: exec: \"nope\": not found"]
+    assert info_lines(s, "mounts").is_empty() && info_lines(s, "environment").is_empty()
+    assert info_lines(s, "networks") == ["Network: bridge"]
+}
+
+test "an unhealthy container shows the output of its last check" {
+    let s = inspecting("db", INSPECT_RUNNING.replace(r#""healthy","FailingStreak":0"#, r#""unhealthy","FailingStreak":3"#))
+    assert info_lines(s, "status")[1..3] == ["Health: Unhealthy  ·  3 failed checks", "Last check: accepting connections"]
+}
+
+priv fn info_id(section: str, row: str, control: str) -> ui.Id {
+    ui.key("window").child("root").child("content").child("info").child("sections").child(section).child(row).child(control)
+}
+
+priv fn info_scene(s: State, height: f32) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(1024, 620.0, height)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(Probe { s: s.clone(), sent: [] }, mut shell, ui.OutlineText {}, paint)
+    scene
+}
+
+priv fn info_press(s: State, id: ui.Id) -> Vec<Msg> {
+    let probe = Probe { s: s.clone(), sent: [] }
+    let scene = info_scene(s, 2000.0)
+    scene.input_with(mut probe, .Activate { id }, paint, note)
+    let Probe { sent, .. } = move probe
+    sent
+}
+
+test "copying sends the whole value even while it is hidden or shortened" {
+    let s = inspecting("db", INSPECT_RUNNING)
+    assert info_press(s, info_id("container", "1", "copy"))[0] is .Copy { text } && text == "8f3b1c2d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef"
+    assert info_press(s, info_id("environment", "0", "copy"))[0] is .Copy { text } && text == "s3cret=with=equals"
+    assert info_press(s, info_id("environment", "2", "copy"))[0] is .Copy { text } && text == "one\ntwo"
+    assert info_press(s, info_id("environment", "3", "copy")).is_empty()
+    assert info_press(s, info_id("ports", "1", "value").child("link"))[0] is .Visit { address } && address == "localhost:8080"
+}
+
+priv fn info_apply(mut s: State, move sent: Vec<Msg>) {
+    for msg in move sent { if move msg is .InfoAction { action } { update_info(mut s, move action) } }
+}
+
+priv fn info_spoken(s: State, row: str) -> str { info_scene(s, 2000.0).a11y.speak(info_id("environment", row, "value").child("text")) }
+
+test "environment values stay hidden until asked for" {
+    let s = inspecting("db", INSPECT_RUNNING)
+    assert info_lines(s, "environment") == ["POSTGRES_PASSWORD: secret", "PGDATA: secret", "MULTI: secret", "EMPTY: Empty", "BARE: Empty"]
+    assert s.info.revealed.is_empty() && info_spoken(s, "1").contains("Hidden")
+    info_apply(mut s, info_press(s, info_id("environment", "1", "reveal")))
+    assert s.info.revealed == [1] && info_spoken(s, "0").contains("Hidden") && info_spoken(s, "1").contains("/var/lib/postgresql/data")
+    s.receive(.Inspect { id: "db" }, preview.answer(INSPECT_RUNNING))
+    assert s.info.revealed == [1]
+    info_apply(mut s, info_press(s, info_id("environment", "heading", "reveal")))
+    assert s.info.revealed == [0, 1, 2]
+    info_apply(mut s, info_press(s, info_id("environment", "0", "reveal")))
+    assert s.info.revealed == [1, 2]
+    info_apply(mut s, info_press(s, info_id("environment", "heading", "reveal")))
+    info_apply(mut s, info_press(s, info_id("environment", "heading", "reveal")))
+    assert s.info.revealed.is_empty()
+}
+
+test "an answer that fails or makes no sense says so and the next one recovers" {
+    let s = inspecting("db", "[]")
+    assert s.info.view is .Failed { reason } && reason != ""
+    assert !s.receive(.Inspect { id: "db" }, std.bytes.of_str("HTTP/1.0 404 Not Found\r\n\r\n{\"message\":\"No such container: db\"}"))
+    assert s.info.view is .Failed { reason } && reason == "No such container: db"
+    assert s.problem == ""
+    assert s.receive(.Inspect { id: "db" }, preview.answer(INSPECT_RUNNING))
+    assert s.info.view is .Ready { .. }
+}
+
+test "every row fits the smallest window" {
+    let s = inspecting("db", INSPECT_RUNNING)
+    s.info.revealed = [0, 1, 2]
+    let scene = info_scene(s, 360.0)
+    assert scene.scroll_range_of(ui.key("window").child("root").child("content").child("info")) is .Some(range) && range.most > 0.0
+    if s.info.view is .Ready { sections } {
+        for section in sections {
+            for n in 0..section.rows.len() {
+                if section.rows[n].copy.is_none() { continue }
+                let .Some(value) = scene.rect_of(info_id(section.key, "$n", "value")) else { fail std.NotFound {} }
+                let .Some(copy) = scene.rect_of(info_id(section.key, "$n", "copy")) else { fail std.NotFound {} }
+                assert copy.x + copy.w <= 620.0 && value.x + value.w <= copy.x && value.h <= ACTION
+            }
+        }
+    }
+}
