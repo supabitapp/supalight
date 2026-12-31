@@ -24,21 +24,13 @@ RUN apk add --no-cache gcc musl-dev && mkdir -p /out/usr/lib/aarch64-linux-musl 
 FROM scratch AS sysroot
 COPY --from=musl /out/ /
 
-FROM base AS network
-RUN apk add --no-cache gcc musl-dev linux-headers libevent-dev json-c-dev
-COPY --from=stream stream.h stream_abi.h io.c /
-COPY --from=blood libstream.a /
-COPY network.c network.h /
-RUN cc -Os -std=c17 -Wall -Wextra -Werror -s -Wl,--gc-sections /network.c /io.c /libstream.a -levent_core -ljson-c -o /network
-
 FROM base AS system
-RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent
+RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
-RUN apk add --no-cache --no-scripts containerd-ctr dnsmasq git json-c
+RUN apk add --no-cache --no-scripts containerd-ctr dnsmasq git
 COPY --from=kernel /boot/ /boot/
 COPY --from=kernel /lib/modules/ /lib/modules/
 COPY --from=kernel /src/flow.ko /src/refresh.ko /lib/
-COPY --from=network /network /sbin/legacy
 COPY --from=programs --chmod=755 network /sbin/network
 RUN ln -s network /sbin/share
 COPY inittab rosetta.json /etc/

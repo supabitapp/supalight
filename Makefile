@@ -16,10 +16,10 @@ host: .build/supalight .build/supalight-vm
 	mv $@.tmp $@
 
 guest: .build/guest/.ready
-.build/guest/.ready: $(wildcard guest/*) .build/stream/linux/libstream.a $(STREAM_NATIVE) .build/linux/network
+.build/guest/.ready: $(wildcard guest/*) .build/linux/network
 	mkdir -p $(@D)
-	docker buildx build --platform linux/arm64 --build-context stream=stream --build-context blood=.build/stream/linux \
-		--build-context programs=.build/linux --output type=local,dest=$(@D)/../export guest
+	docker buildx build --platform linux/arm64 --build-context programs=.build/linux \
+		--output type=local,dest=$(@D)/../export guest
 	cd $(@D) && mv ../export/Image ../export/system.ext4 .
 	touch $@
 
@@ -59,7 +59,7 @@ ZIG := zig-aarch64-macos-0.16.0
 	docker buildx build --platform linux/arm64 --target sysroot --output type=local,dest=$(@D) guest
 	touch $@
 
-.build/linux/network: $(wildcard guest/*.blood) workspace.blood .build/sysroot/.ready .build/toolchain/ld.lld
+.build/linux/network: $(wildcard guest/*.blood) $(STREAM_BLOOD) .build/sysroot/.ready .build/toolchain/ld.lld
 	mkdir -p $(@D)
 	export BLOOD_MUSL_SYSROOT=$(abspath .build/sysroot) PATH="$(abspath .build/toolchain):$$PATH" && \
 		blood build supalight.guest.main --release --target aarch64-linux-musl -o $@.tmp

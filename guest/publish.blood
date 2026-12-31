@@ -7,7 +7,6 @@ priv const TCP4: u8 = 2
 priv const UDP4: u8 = 4
 priv const STATUS: i32 = 3
 priv const LISTENER: i32 = 4
-priv const LEGACY: str = "/sbin/legacy"
 priv const DOCKER_PROXY: str = "/usr/bin/docker-proxy"
 
 priv fn refuse(reason: str, error: std.os.Errno) -> u8 needs { Linux } {
@@ -25,11 +24,6 @@ priv fn replace(program: str, args: [str]) -> std.os.Errno needs { std.sys.Env, 
     for arg in args { argv.push(arg.clone()) }
     std.sys.exec_replace(program, argv, std.sys.Env.snapshot()) catch { error => return error }
     std.os.Errno { code: 0 }
-}
-
-fn legacy(args: [str]) -> u8 needs { std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {
-    std.sys.Stdio.eprintln("exec $LEGACY: ${replace(LEGACY, args)}")
-    1
 }
 
 priv fn lease(request: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
@@ -52,12 +46,10 @@ priv fn refusal(reply: u8) -> std.os.Errno {
     } }
 }
 
-priv fn service(target: Address, mut request: [u8]) -> i32 needs { Linux, std.os.Libc } fails { std.os.Errno } {
-    let fd = Linux.socket(VSOCK.to_i32(), STREAM | NONBLOCK, 0)?
-    let local = vsock(ANY, ANY)
-    let _ = Linux.bind(fd, local.bytes, local.size)?
+priv fn offer(target: Address, mut request: [u8]) -> i32 needs { Linux, std.os.Libc } fails { std.os.Errno } {
+    let fd = service(ANY, NONBLOCK)?
+    let local = Address {}
     let _ = Linux.name(fd, mut local.bytes, mut local.size)?
-    let _ = Linux.listen(fd, 256)?
     std.os.fcntl_nonblocking(LISTENER, true)?
     let _ = Linux.listen(LISTENER, 256)?
     std.bytes.store_u32_be_slice(mut request, 4, std.bytes.load_u32_le(local.bytes, 4))
@@ -104,7 +96,7 @@ fn publish(args: [str]) -> u8 needs { Linux, std.os.Libc, std.sys.Env, std.sys.P
     if number == 0 || number > 65535 { return refuse("invalid container address", invalid) }
     let target = internet(address, number.to_u16())
     let listeners: Vec<i32> = if udp { [] } else {
-        [LISTENER, service(target, mut request) catch { error => return refuse("listen for published port", error) }]
+        [LISTENER, offer(target, mut request) catch { error => return refuse("listen for published port", error) }]
     }
     let fd = lease(request) catch { error => return refuse("contact Mac port service", error) }
     let reply: [u8; 1] = [0]

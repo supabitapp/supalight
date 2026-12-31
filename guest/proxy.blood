@@ -38,28 +38,14 @@ struct Proxy {
     serial: u64 = 0
 }
 
-fn interest(bits: u8) -> std.sys.Interest {
-    if bits == READ { std.sys.Interest.of(.Readable) } else if bits == WRITE { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
-}
-
 priv fn quiet(fd: i32) -> bool needs { Linux } {
     let byte: [u8; 1] = [0]
     (try Linux.receive(fd, mut byte, PEEK | DONTWAIT)) is .Err(error) && error.code == std.os.EAGAIN
 }
 
 priv fn Proxy.watch(mut s: Proxy, side: u64, wanted: u8) needs { std.sys.Poll } {
-    let held = s.sides[side].watched
-    if held == wanted { return }
-    let fd = s.sides[side].fd
-    let token = std.sys.Token { raw: s.links[side >> 1].serial << 32 | side << 4 | SIDES }
-    if wanted == 0 {
-        std.sys.Poll.deregister(mut s.poller, fd) ?? ()
-    } else if held == 0 {
-        std.sys.Poll.register(mut s.poller, fd, token, interest(wanted)) ?? ()
-    } else {
-        std.sys.Poll.modify(mut s.poller, fd, token, interest(wanted)) ?? ()
-    }
-    s.sides[side].watched = wanted
+    let token = s.links[side >> 1].serial << 32 | side << 4 | SIDES
+    s.sides[side].watched = watch(mut s.poller, s.sides[side].fd, token, s.sides[side].watched, wanted)
 }
 
 priv fn Proxy.close(mut s: Proxy, link: u64) needs { Linux, std.sys.Poll } {

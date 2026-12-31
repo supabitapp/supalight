@@ -1,0 +1,141 @@
+namespace supalight.guest
+
+priv const TASKS: str = "/run/docker/containerd/daemon/io.containerd.runtime.v2.task/moby"
+priv const TERMINATE: i32 = 15
+priv const KILL: i32 = 9
+
+@derive(Copy)
+struct Supervisor { daemon: i32, running: bool = false, owner: i32 = -1 }
+
+priv fn configured(data: [u8]) -> Option<i64> fails { std.json.Bad } {
+    std.json.Cursor.new(data).field("Config")?.opt_i64("StopTimeout")?
+}
+
+priv fn stop_timeout(id: str, mut grants: Map<str, i64>) -> i64 needs { std.sys.Fs } {
+    if grants.lookup(id) is .Some(seconds) { return seconds }
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow("/var/lib/docker/containers/$id/config.v2.json", 1 << 26) else { return 0 }
+    let .Some(seconds) = configured(data) ?? .None else { return 0 }
+    grants.insert(id.clone(), seconds)
+    seconds
+}
+
+priv fn hex(id: str) -> bool {
+    for at in 0..id.len() {
+        let byte = id.byte(at)
+        if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn container_stop_timeout(mut grants: Map<str, i64>) -> i64 needs { Linux, std.sys.Fs } {
+    let longest: i64 = 0
+    for entry in std.sys.Fs.list(TASKS) ?? [] {
+        let id = entry.name
+        if id.len() != 64 || !hex(id) { continue }
+        let .Ok(text) = try std.sys.Fs.read("$TASKS/$id/init.pid") else { continue }
+        let pid = std.num.parse_i64(std.text.from_utf8_lossy(text).trim()) ?? 0
+        if pid < 2 || pid > std.i32.MAX.to_i64() || Linux.kill(pid.to_i32(), 0) != 0 { continue }
+        let seconds = stop_timeout(id, mut grants)
+        if seconds < 0 || (longest >= 0 && seconds > longest) { longest = seconds }
+    }
+    longest
+}
+
+priv fn stopped(pid: i32, options: i32) -> bool needs { Linux } {
+    let info: [u8; 128] = [0; 128]
+    Linux.examine(1, pid, mut info, options | NOHANG | NOWAIT) != 0 || std.bytes.load_u32_le(info, 16) != 0
+}
+
+priv fn Supervisor.wait(s: Supervisor, fd: i32, gate: i32, mut grants: Map<str, i64>) -> bool needs { Linux, std.sys.Fs, std.sys.Stdio } {
+    let events = [Wait { fd }, Wait { fd: gate }, Wait { fd: s.owner }]
+    let seconds: i64 = if s.running { 20 } else { 2 }
+    let (elapsed, limit): (i64, i64) = (0, 0)
+    loop {
+        let ready = Linux.poll(mut events[0..(if elapsed == 0 { 1 } else { 3 })], (seconds * 1000).to_i32()) ?? -1
+        if ready < 0 || events[0].ready != 0 { return ready > 0 && (events[0].ready & 1) != 0 }
+        if events[1].ready != 0 { return false }
+        if events[2].ready != 0 {
+            let request: [u8; 1] = [0]
+            let count = try Linux.read(events[2].fd, mut request)
+            if count is .Err(error) && blocked(error) { continue }
+            if count is .Ok(1) && request[0] == 'F' {
+                if (Linux.write(gate, "force\n") ?? 0) != 6 { return false }
+                return (Linux.poll(mut events[0..2], 20000) ?? 0) > 0 && (events[0].ready & 1) != 0
+            }
+            std.sys.Stdio.eprintln("Shutdown control unavailable")
+            events[2].fd = -1
+            continue
+        }
+        if !s.running || gate < 0 || stopped(s.daemon, STOPPED) { return false }
+        elapsed = elapsed + seconds
+        if limit <= 0 || limit > elapsed {
+            let next = container_stop_timeout(mut grants)
+            limit = if limit != 0 && next >= 0 && next < elapsed { elapsed } else { next }
+        }
+        if limit >= 0 {
+            let left = limit - (elapsed - 5)
+            if left <= 0 { return false }
+            seconds = std.num.min(seconds, left)
+        }
+    }
+}
+
+priv fn Supervisor.stop(s: Supervisor, gate: i32) -> bool needs { Linux, std.sys.Fs, std.sys.Stdio } {
+    if s.daemon <= 0 { return false }
+    let process = [Wait { fd: (Linux.process(PIDFD_OPEN, s.daemon, 0) ?? -1).to_i32() }]
+    if process[0].fd < 0 || (Linux.poll(mut process, 0) ?? -1) != 0 || Linux.signal_process(PIDFD_SIGNAL, process[0].fd, TERMINATE, 0, 0) != 0 { return false }
+    let grants: Map<str, i64> = Map.new()
+    if !s.wait(process[0].fd, gate, mut grants) {
+        std.sys.Stdio.eprintln("Docker did not stop after TERM")
+        let _ = Linux.signal_process(PIDFD_SIGNAL, process[0].fd, KILL, 0, 0)
+        return false
+    }
+    let status: i32 = 0
+    Linux.reap(s.daemon, mut status, 0) == s.daemon && s.running && (status & 0xff7f) == 0
+}
+
+priv fn Supervisor.shut(mut s: Supervisor) -> i32 needs { Linux, std.sys.Fs, std.sys.Stdio } {
+    let pair: [i32; 2] = [-1, -1]
+    if Linux.pair(UNIX.to_i32(), STREAM, 0, mut pair) != 0 { return -1 }
+    let child = Linux.fork()
+    if child == 0 {
+        if Linux.duplicate(pair[1], 0) >= 0 && Linux.close_from(CLOSE_RANGE, 3, ANY, 0) == 0 {
+            let _ = Linux.execute(c"/sbin/shutdown", [c"shutdown".as_ptr(), (if s.running { c"running" } else { c"failed" }).as_ptr(), 0])
+        }
+        Linux.exit(1)
+    }
+    let _ = Linux.close(pair[1])
+    if child < 0 { return child }
+    let group = Linux.open(c"/sys/fs/cgroup/cgroup.procs", WRITE_ONLY | CLOEXEC) ?? -1
+    if group < 0 || (Linux.write(group, "0") ?? 0) != 1 { return child }
+    let _ = Linux.close(group)
+    let gate = [Wait { fd: pair[0] }]
+    let ready: [u8; 1] = [0]
+    if (Linux.poll(mut gate, 25000) ?? 0) <= 0 || (Linux.read(pair[0], mut ready) ?? 0) != 1 || ready[0] != 'S' { return child }
+    let clean = s.stop(pair[0])
+    s.daemon = 0
+    if (Linux.write(pair[0], if clean { "1\n" } else { "0\n" }) ?? 0) == 2 { let _ = Linux.poll(mut gate, 25000) ?? 0 }
+    child
+}
+
+fn relay(daemon: str, aborting: bool) -> u8 needs { Linux, sl.Io, std.sys.Fs, std.sys.Poll, std.sys.Stdio } {
+    let s = Supervisor { daemon: (std.num.parse_i64(daemon) ?? 0).to_i32() }
+    if s.daemon <= 0 || stopped(s.daemon, EXITED) { s.daemon = 0 }
+    if !aborting && s.daemon != 0 {
+        s.running = s.serve() catch {
+            std.os.Errno { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+    }
+    if !s.running { std.sys.Stdio.eprintln("Docker engine or relay stopped unexpectedly") }
+    let _ = Linux.signal(CHILD, 0)
+    if s.owner >= 0 { s.owner = Linux.duplicate(s.owner, 0) }
+    let _ = Linux.close_from(CLOSE_RANGE, 3, ANY, 0)
+    let child = s.shut()
+    std.sys.Stdio.eprintln("Guest cleanup failed, forcing power off")
+    if child > 0 { let _ = Linux.kill(child, KILL) }
+    if s.daemon > 0 { let _ = s.stop(-1) }
+    Linux.sync()
+    let _ = Linux.execute(c"/sbin/poweroff", [c"poweroff".as_ptr(), c"-f".as_ptr(), 0])
+    1
+}

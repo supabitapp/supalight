@@ -18,13 +18,6 @@ priv struct Route { fd: i32 = -1, reservation: i32 = -1, port: u16 = 0, serial: 
 
 struct Routes { rules: i32 = -1, listener: i32 = -1, routes: Vec<Route> = [], serial: u64 = 0 }
 
-priv fn local() -> [u8; 110] {
-    let address: [u8; 110] = [0; 110]
-    address[0] = UNIX.to_u8()
-    std.slice.copy_from(mut address[2..2 + CONTROL.len()], CONTROL)
-    address
-}
-
 priv fn attribute(mut out: std.bytes.Bytes, kind: u16, value: [u8]) {
     out.push_u16_le((4 + value.len()).to_u16())
     out.push_u16_le(kind)
@@ -97,7 +90,7 @@ priv fn Routes.install(mut s: Routes, slot: u64) -> bool needs { Linux } {
 fn Routes.open() -> Routes needs { Linux } fails { std.os.Errno } {
     let rules = Linux.socket(NETLINK, RAW | CLOEXEC, NETFILTER)?
     let listener = Linux.socket(UNIX.to_i32(), SEQPACKET | CLOEXEC | NONBLOCK, 0)?
-    let _ = Linux.bind(listener, local(), 110)?
+    let _ = Linux.bind(listener, unix(CONTROL), 110)?
     let _ = Linux.listen(listener, 128)?
     Routes { rules, listener }
 }
@@ -144,7 +137,7 @@ fn route(target: Address) -> u32 needs { Linux } {
     let limit: [u8; 16] = [0; 16]
     limit[0] = 1
     let port: [u8; 2] = [0; 2]
-    if (try Linux.set(fd, SOCKET, RECEIVE_TIMEOUT, limit, 16)) is .Err(_) || (try Linux.connect(fd, local(), 110)) is .Err(_) ||
+    if (try Linux.set(fd, SOCKET, RECEIVE_TIMEOUT, limit, 16)) is .Err(_) || (try Linux.connect(fd, unix(CONTROL), 110)) is .Err(_) ||
         (Linux.send(fd, target.bytes[0..16], NOSIGNAL) ?? 0) != 16 || (Linux.receive(fd, mut port, 0) ?? 0) != 2 {
         let _ = Linux.close(fd)
         return 0

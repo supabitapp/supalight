@@ -29,35 +29,49 @@ priv const SHUT_WRITE: u32 = 1
 pub struct Stream {
     wire: i32
     local: i32
-    sent_fin: bool
-    got_fin: bool
-    local_shutdown: bool
-    wire_shutdown: bool
-    wire_eof: bool
-    stop_pending: bool
-    got_stop: bool
-    local_ended: bool
-    local_gone: bool
-    sent_drain: bool
-    got_drain: bool
-    outstanding: u64
-    consumed: u64
-    offset: u64
-    length: u64
-    head: u64
-    buffered: u64
-    header: u64
-    remaining: u64
-    frame: [u8; 2]
-    output: [u8; 16386]
-    input: [u8; 65536]
+    sent_fin: bool = false
+    got_fin: bool = false
+    local_shutdown: bool = false
+    wire_shutdown: bool = false
+    wire_eof: bool = false
+    stop_pending: bool = false
+    got_stop: bool = false
+    local_ended: bool = false
+    local_gone: bool = false
+    sent_drain: bool = false
+    got_drain: bool = false
+    outstanding: u64 = 0
+    consumed: u64 = 0
+    offset: u64 = 0
+    length: u64 = 0
+    head: u64 = 0
+    buffered: u64 = 0
+    header: u64 = 0
+    remaining: u64 = 0
+    frame: [u8; 2] = [0; 2]
+    output: [u8; 16386] = [0; 16386]
+    input: [u8; 65536] = [0; 65536]
 }
 
-extern service Io {
+pub service Io {
+    fn read(fd: i32, mut data: [u8]) -> i64
+    fn write(fd: i32, data: [u8]) -> i64
+    fn shut(fd: i32, how: u32)
+    fn unbound(fd: i32)
+}
+
+extern service Native {
     fn read(fd: i32, mut data: [u8]) -> i64 = "sl_io_read"
     fn write(fd: i32, data: [u8]) -> i64 = "sl_io_write"
     fn shut(fd: i32, how: u32) = "sl_io_shut"
     fn unbound(fd: i32) = "sl_io_unbound"
+}
+
+layer Io.Native: Io needs { Native } {
+    fn read(fd: i32, mut data: [u8]) -> i64 { Native.read(fd, mut data) }
+    fn write(fd: i32, data: [u8]) -> i64 { Native.write(fd, data) }
+    fn shut(fd: i32, how: u32) { Native.shut(fd, how) }
+    fn unbound(fd: i32) { Native.unbound(fd) }
 }
 
 @derive(Copy, Eq)
@@ -225,12 +239,12 @@ priv fn Stream.interests(mut s: Stream) -> u32 needs { Io } {
     mask
 }
 
-@export("sl_receive") pub fn receive(mut s: Stream) -> i64 needs { Io } {
+pub fn Stream.accept(mut s: Stream) -> i64 needs { Io } {
     assert s.sound()
     s.receive()
 }
 
-@export("sl_pump") pub fn pump(mut s: Stream) -> u32 needs { Io } {
+pub fn Stream.pump(mut s: Stream) -> u32 needs { Io } {
     assert s.sound()
     let blocked: u32 = ~((1 << EVENTS) - 1)
     for _ in 0..ROUNDS {
@@ -248,4 +262,12 @@ priv fn Stream.interests(mut s: Stream) -> u32 needs { Io } {
         }
     }
     s.interests()
+}
+
+@export("sl_receive") pub fn receive(mut s: Stream) -> i64 needs { Native } {
+    provide { Io.Native } { s.accept() }
+}
+
+@export("sl_pump") pub fn pump(mut s: Stream) -> u32 needs { Native } {
+    provide { Io.Native } { s.pump() }
 }

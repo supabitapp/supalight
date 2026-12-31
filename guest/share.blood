@@ -35,7 +35,7 @@ priv fn ask(host: i32, device: i32, mut batch: [u8]) -> Option<()> needs { Linux
 }
 
 priv fn serve(host: i32, device: i32, mut batch: [u8]) -> Option<()> needs { Linux, std.sys.Clock, std.sys.Stdio } {
-    let wire = Wait { fd: host }
+    let wire = [Wait { fd: host }]
     let next = std.sys.Clock.now()
     loop {
         let now = std.sys.Clock.now()
@@ -44,7 +44,7 @@ priv fn serve(host: i32, device: i32, mut batch: [u8]) -> Option<()> needs { Lin
             next = std.sys.Clock.now() + CHECK
             continue
         }
-        let ready = Linux.poll(mut wire, 1, ((next - now + 999999) / 1000000).to_i32()) catch {
+        let ready = Linux.poll(mut wire, ((next - now + 999999) / 1000000).to_i32()) catch {
             error => if error.code == std.os.EINTR { 0 } else { return .None },
         }
         if ready == 0 { continue }

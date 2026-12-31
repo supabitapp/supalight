@@ -12,9 +12,11 @@ const RAW: i32 = 3
 const SEQPACKET: i32 = 5
 const NONBLOCK: i32 = 0x800
 const CLOEXEC: i32 = 0x80000
+const WRITE_ONLY: i32 = 1
 const READ_WRITE: i32 = 2
 const SOCKET: i32 = 1
 const RECEIVE_TIMEOUT: i32 = 20
+const FORCE_SEND_BUFFER: i32 = 32
 const REUSE: i32 = 2
 const FAILURE: i32 = 4
 const KEEPALIVE: i32 = 9
@@ -27,6 +29,14 @@ const READ: u8 = 1
 const WRITE: u8 = 2
 const IGNORE: u64 = 1
 const PIPE: i32 = 13
+const CHILD: i32 = 17
+const NOHANG: i32 = 1
+const STOPPED: i32 = 2
+const EXITED: i32 = 4
+const NOWAIT: i32 = 0x1000000
+const PIDFD_SIGNAL: i64 = 424
+const PIDFD_OPEN: i64 = 434
+const CLOSE_RANGE: i64 = 436
 const HOST: u32 = 2
 const ANY: u32 = 0xffffffff
 
@@ -49,7 +59,7 @@ extern service Linux {
     fn get(fd: i32, level: i32, option: i32, @ptr mut value: [u8], mut size: u32) -> i32 fails { std.os.Errno } = "getsockopt"
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
     fn mask(mode: u32) -> u32 = "umask"
-    fn poll(mut wait: Wait, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn poll(mut waits: [Wait], timeout: i32) -> i32 fails { std.os.Errno } = "poll"
     fn read(fd: i32, mut data: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn write(fd: i32, data: [u8]) -> i64 fails { std.os.Errno } = "write"
     fn receive(fd: i32, mut data: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
@@ -58,6 +68,18 @@ extern service Linux {
     fn send_to(fd: i32, data: [u8], flags: i32, @ptr target: [u8], size: u32) -> i64 fails { std.os.Errno } = "sendto"
     fn close(fd: i32) -> i32 = "close"
     fn signal(number: i32, action: u64) -> u64 = "signal"
+    fn fork() -> i32 = "fork"
+    fn duplicate(fd: i32, target: i32) -> i32 = "dup2"
+    fn execute(path: std.ffi.CStr, @ptr arguments: [u64]) -> i32 = "execv"
+    fn exit(code: i32) = "_exit"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn reap(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid"
+    fn examine(kind: i32, id: i32, @ptr mut info: [u8], options: i32) -> i32 = "waitid"
+    fn pair(family: i32, kind: i32, protocol: i32, @ptr mut fds: [i32]) -> i32 = "socketpair"
+    fn sync() = "sync"
+    fn process(number: i64, pid: i32, flags: u32) -> i64 fails { std.os.Errno } = "syscall"
+    fn signal_process(number: i64, fd: i32, signal: i32, info: u64, flags: u32) -> i64 = "syscall"
+    fn close_from(number: i64, first: u32, last: u32, flags: u32) -> i64 = "syscall"
     fn describe(code: i32) -> std.ffi.CStr = "strerror"
 }
 
@@ -77,6 +99,14 @@ fn vsock(cid: u32, port: u32) -> Address {
     a
 }
 
+fn service(port: u32, flags: i32) -> i32 needs { Linux } fails { std.os.Errno } {
+    let fd = Linux.socket(VSOCK.to_i32(), STREAM | flags, 0)?
+    let local = vsock(ANY, port)
+    let _ = Linux.bind(fd, local.bytes, local.size)?
+    let _ = Linux.listen(fd, 256)?
+    fd
+}
+
 fn internet(ip: std.sys.IpAddr, port: u16) -> Address {
     let a = Address {}
     std.bytes.store_u16_be_slice(mut a.bytes, 2, port)
@@ -93,6 +123,29 @@ fn internet(ip: std.sys.IpAddr, port: u16) -> Address {
         },
     }
     a
+}
+
+fn unix(path: str) -> [u8; 110] {
+    let address: [u8; 110] = [0; 110]
+    address[0] = UNIX.to_u8()
+    std.slice.copy_from(mut address[2..2 + path.len()], path)
+    address
+}
+
+fn interest(bits: u8) -> std.sys.Interest {
+    if bits == READ { std.sys.Interest.of(.Readable) } else if bits == WRITE { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
+}
+
+fn watch(mut poller: std.sys.Poller, fd: i32, token: u64, held: u8, wanted: u8) -> u8 needs { std.sys.Poll } {
+    if wanted == held { return held }
+    if wanted == 0 {
+        std.sys.Poll.deregister(mut poller, fd) ?? ()
+    } else if held == 0 {
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: token }, interest(wanted)) ?? ()
+    } else {
+        std.sys.Poll.modify(mut poller, fd, std.sys.Token { raw: token }, interest(wanted)) ?? ()
+    }
+    wanted
 }
 
 fn message(error: std.os.Errno) -> str needs { Linux } {
