@@ -1,6 +1,6 @@
 # Development
 
-This page is for people who change Supalight. It describes the code in this repository: the command line in the top-level `.blood` files, the VM worker in `host/`, the guest in `guest/`, the shared `stream/` package and the app in `app/`. The [README](../README.md) covers use.
+This page is for people who change Supalight. It describes the code in this repository: the command line in the top-level `.blood` files, the VM worker in `host/`, the guest in `guest/`, the shared `stream/` package and the app in `app/`. See the [user guide](./usage.md) for installation and everyday use.
 
 ## Parts
 
@@ -61,7 +61,9 @@ The block and ext4 drivers are built in, so the kernel mounts the system image i
 
 ## Build
 
-You need the Xcode Command Line Tools, Blood 0.0.28 (`workspace.blood` names the version), the Docker client with Buildx, and a Docker engine that can build `linux/arm64` images. Any such engine works, a running Supalight included. `make` builds through the engine that `docker` currently points at.
+You need the Xcode Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.28 and the Docker CLI with Buildx. The current Docker engine must support `linux/arm64` builds. If you use [mise](https://mise.jdx.dev/), run `mise install` for the [pinned tools](../mise.toml).
+
+Run `make app` in the repository root to build `.build/Supalight.app`. The first build compiles the Linux kernel. Follow the [installation steps](./usage.md) to use the app.
 
 `make` builds everything the engine needs into `.build`:
 
@@ -97,6 +99,8 @@ The `stream` harness replays generated event traces against a scripted peer and 
 ## Package
 
 `make app` builds `.build/Supalight.app` with the engine and command-line tools inside and signs it ad hoc. [scripts/docker-tools](../scripts/docker-tools) downloads the Apple silicon binaries and license files at build time and checks their SHA-256 hashes. `make bundle` zips the app into `.build/supalight-VERSION-arm64.zip`, unpacks the archive again, verifies the signatures of the app and the worker, and writes the checksum beside the archive. The version comes from `package.blood`.
+
+Bundled software keeps its own licenses. See `Contents/Resources/Licenses` in the app and the separate source archive in each release.
 
 ### System links
 

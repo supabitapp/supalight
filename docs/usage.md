@@ -1,0 +1,142 @@
+# Using Supalight
+
+On an Apple silicon Mac with macOS 15 or later, [build the app](./development.md#build) or unzip an arm64 build from [Releases](https://github.com/supabitapp/supalight/releases).
+
+1. Move `Supalight.app` to Applications and open it.
+2. Choose **Skip** to run without administrator access or **Install** to add [system links](#system-links).
+3. Once the engine starts, run `docker version` in a new terminal. Look for both Client and Server.
+
+Click a container to read its logs or a port to open it in your browser. Closing the window leaves containers running.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="app-dark.png">
+  <img src="app-light.png" alt="Containers grouped by Compose project with their status and published ports" width="720">
+</picture>
+
+## Docker CLI and context
+
+Supalight includes the Docker CLI, Compose, Buildx and the macOS Keychain helper. It appends `~/.supalight/bin` to `PATH` for zsh, bash and fish. Add it manually for other shells. Missing plugin links go in `~/.docker/cli-plugins` by default.
+
+Starting the engine selects the `supalight` Docker context. Stopping restores your previous context unless you switched away. Sleep keeps the context selected. If Docker connects elsewhere, check `docker context ls` and any `DOCKER_HOST` or `DOCKER_CONTEXT` overrides.
+
+## System links
+
+Run `supalight setup` to add missing commands in `/usr/local/bin` and point `/var/run/docker.sock` at Supalight. This changes which engine other apps use and requires administrator approval.
+
+Supalight saves any previous socket link and leaves actual sockets and regular files alone. Run `supalight setup --remove` to undo setup.
+
+Only your account can access the socket. Anyone with socket access can read and change shared files with your Mac account's permissions.
+
+## Ports and Compose
+
+Start a web server on [localhost:8080](http://localhost:8080).
+
+```sh
+docker run -d --name web -p 127.0.0.1:8080:80 nginx:alpine
+```
+
+Run `docker rm -f web` to remove it. Use `-p 8080:80` to allow access from other machines on your network.
+
+For Compose, save this as `compose.yaml`. Run `docker compose up -d` to start it and `docker compose down` to remove it.
+
+```yaml
+services:
+  web:
+    image: nginx:alpine
+    ports: ["127.0.0.1:8080:80"]
+```
+
+Containers can reach all TCP ports on your Mac's loopback interface by default. Use `http://host.docker.internal:3000` for a server on `127.0.0.1:3000`. Restrict access with [`SUPALIGHT_HOST_PORTS`](#settings).
+
+## Shared folders
+
+Mount folders under `/Users`, `/Volumes`, `/private`, `/tmp` and `/var/folders` by their Mac paths.
+
+```sh
+docker run --rm -v "$PWD":/work -w /work alpine ls
+```
+
+File watchers usually see edits within two seconds, except while a container holds the file open for writing. Your Mac account owns shared files. Running `chown` has no effect.
+
+Each file open requires a request to macOS. Use a Docker volume for directories with many small files such as `node_modules`.
+
+## Intel images
+
+Install Rosetta once and restart the engine when you can interrupt your containers. The last command prints `x86_64`.
+
+```sh
+softwareupdate --install-rosetta
+supalight stop
+supalight start
+docker run --rm --platform linux/amd64 alpine uname -m
+```
+
+Add `--device=supalight.dev/rosetta=cached` to reuse translated programs on disk. Only enable this for trusted images. All containers using this option share one cache.
+
+## Sleep and shutdown
+
+After 60 seconds without a Docker client, the VM sleeps unless a container is running, paused or has a restart policy. An active swarm or enabled plugin also keeps it awake.
+
+| Command | Effect |
+| --- | --- |
+| `supalight status` | Shows the engine state without waking the VM. |
+| `supalight stop` | Shuts down the VM and disables automatic wake. |
+| `supalight start` | Starts the engine and restores automatic wake. |
+
+If shutdown times out after 30 seconds, repeat `supalight stop` to keep waiting. Forcing shutdown with `supalight stop --force` can lose unfinished writes.
+
+The VM returns memory and unused disk space to macOS on sleep or shutdown. Images, containers and volumes share `~/.supalight/data.raw`, which grows up to 256 GiB. Back up important data.
+
+## Settings
+
+Stop the engine before changing settings. Running and sleeping instances keep their startup values.
+
+```sh
+supalight stop
+SUPALIGHT_MEMORY_MIB=4096 supalight start
+```
+
+Set variables in your shell profile for future command-line starts. Launching from Finder uses the defaults.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `SUPALIGHT_CPUS` | All cores, up to 64 | CPU cores available to the VM. |
+| `SUPALIGHT_MEMORY_MIB` | Half the Mac's memory, up to 8192 MiB | VM memory limit in MiB. |
+| `SUPALIGHT_IDLE_SECONDS` | `60` | Seconds before the idle check. Use `0` to disable sleep. |
+| `SUPALIGHT_HOST_PORTS` | `all` | TCP ports reachable through `host.docker.internal`. Use `all`, `none` or a list like `3000,8080`. |
+| `SUPALIGHT_DISK_SYNC` | `fsync` | `full` also flushes the drive cache. Slower, but safer on power loss. |
+| `SUPALIGHT_HOME` | `~/.supalight` | Directory for the disk, sockets and log. Absolute path, up to 90 bytes. |
+
+A custom `SUPALIGHT_HOME` skips Docker context setup. Run `export DOCKER_HOST="$(supalight socket)"` in the same terminal.
+
+## Troubleshooting
+
+- If the engine fails to start, check `~/.supalight/machine.log`.
+- If a container stays in `Created` after many start at once, restart the engine. See the [Go runtime issue](https://github.com/golang/go/issues/81759).
+- If a full Mac disk causes `read-only file system` errors, free space and restart the engine. Recent writes may be lost.
+- If macOS cannot eject a shared disk, stop the engine or wait for sleep.
+- If `-p 127.0.0.1:80:80` reports `Permission denied`, use a host port above 1023. Publishing with `-p 80:80` also allows network access.
+- Each published UDP port supports up to 512 clients and can drop packets under load.
+
+## Updates
+
+Release builds check automatically. Use the Supalight menu to turn off automatic checks or choose **Check for Updates…**.
+
+**Install and Relaunch** leaves containers running. Restart the engine to load the new version.
+
+## Uninstall
+
+Quit the app. If you enabled system links, run `supalight setup --remove`. Wait for `supalight stop` to finish successfully.
+
+**These commands delete all containers, images and volumes in the default Supalight folder.** Back up your data first, then run them in zsh or bash.
+
+```sh
+docker context rm -f supalight
+for plugin in docker-compose docker-buildx; do
+  link="${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins/$plugin"
+  if [ "$(readlink "$link")" = "$HOME/.supalight/bin/$plugin" ]; then rm "$link"; fi
+done
+rm -rf ~/.supalight
+```
+
+Trash `Supalight.app` and remove the line containing `.supalight/bin` from `~/.zshrc`, your bash login profile or `~/.config/fish/conf.d/supalight.fish`.
