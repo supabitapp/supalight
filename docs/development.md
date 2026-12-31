@@ -117,7 +117,54 @@ The `stream` harness replays generated event traces against a scripted peer and 
 
 ## Benchmark Docker engines
 
-Start the local engines you want to measure. Use Python 3.9 or later and the same Docker CLI for every run. List the context names, then pass one or more to the benchmark.
+### Disposable engines
+
+Build Supalight with `make` first. The benchmark task uses [mise install-into](https://mise.jdx.dev/cli/install-into.html) to download a pinned Docker CLI and the tools listed in `benchmark.local.json`. It keeps them in `.build/benchmarks/tools` and leaves your shell and system tools alone.
+
+```sh
+mise run benchmark --prepare
+mise run benchmark
+mise run benchmark supalight --cpus 8 --memory 8 --runs 5
+```
+
+`--prepare` only downloads tools. A normal run downloads missing tools, then benchmarks each selected engine in order. With no names, it runs Supalight and all local profiles. Each managed VM defaults to 8 CPUs and 8 GiB. Use `--cpus` and `--memory` to match the engines you compare.
+
+The task creates a private home and Docker configuration for each target. VM data lives in a temporary directory under `/tmp` to keep Unix socket paths short. The task stops each managed engine and removes its temporary files. It keeps downloads, logs and JSON reports under `.build/benchmarks/`.
+
+The repository ignores `benchmark.local.json`. Copy it to the root of another checkout to reuse your profiles. Without it, the task runs only Supalight. Profiles can execute programs, so review them before use.
+
+For an engine you already run, use a socket path in a profile like this:
+
+```json
+{
+  "existing": {"attach": "~/.supalight/docker.sock"}
+}
+```
+
+An attached engine keeps its settings, data and image cache. The task runs the benchmark containers on it and leaves it running. Select `existing` alone if you want to measure that engine only.
+
+For a disposable engine, `tools` maps each pinned mise package to its executable directory inside the download. Use `daemon` for a foreground process or provide both `start` and `stop`. Each command is an array of arguments. An optional `configure` command runs first. Set `env` and `socket` to direct the engine to its private state.
+
+```json
+{
+  "dev": {
+    "env": {
+      "SUPALIGHT_HOME": "{vm}/data",
+      "SUPALIGHT_CPUS": "{cpus}",
+      "SUPALIGHT_MEMORY_MIB": "{mib}"
+    },
+    "start": ["{root}/.build/supalight", "start"],
+    "stop": ["{root}/.build/supalight", "stop"],
+    "socket": "{vm}/data/docker.sock"
+  }
+}
+```
+
+The runner substitutes `{root}` (checkout), `{home}` (temporary home), `{vm}` (temporary VM directory), `{cpus}`, `{gib}` and `{mib}`. The default socket is `{vm}/docker.sock`. Choose commands that respect those directories and skip system setup. Profiles run as your Mac user.
+
+### Running engines and saved reports
+
+To run the workload directly, start the local engines you want to measure. Use Python 3.9 or later and the same Docker CLI for every run. List the context names, then pass one or more to the benchmark.
 
 ```sh
 docker context ls
