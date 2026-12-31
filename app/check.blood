@@ -40,7 +40,7 @@ priv fn is_running(s: supalight.app.State, name: str) -> bool { match named(s, n
 
 pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unmet } {
     provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Live } {
-        let s = supalight.app.State { home: std.sys.Env.var_non_empty("SUPALIGHT_HOME") ?? std.os.env("SUPALIGHT_HOME")? }
+        let s = supalight.app.State { home: std.os.env("SUPALIGHT_HOME")? }
         let child: Option<std.sys.IoChild> = .None
         defer supalight.app.abandon(move child)
         supalight.app.begin(mut s, mut child)
