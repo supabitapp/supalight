@@ -126,7 +126,7 @@ Set the variables in your shell profile so that every start asks for the same va
 
 ## Build from source
 
-You need the Xcode Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.28, Python 3.9 or later, and the Docker client with Buildx and an engine that builds `linux/arm64` images. The first build compiles the Linux kernel through that engine.
+You need the Xcode Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.28, Python 3.9 or later, and the Docker client with Buildx and an engine that builds `linux/arm64` images. A running Supalight is such an engine. The first build compiles the Linux kernel through it.
 
 ```sh
 make

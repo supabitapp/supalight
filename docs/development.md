@@ -1,6 +1,6 @@
 # Development
 
-This page is for people who change Supalight. It describes the code in this repository: the command line in `main.blood`, the VM worker in `host/`, the guest in `guest/`, the shared `stream/` package and the app in `app/`. The [README](../README.md) covers use.
+This page is for people who change Supalight. It describes the code in this repository: the command line in the top-level `.blood` files, the VM worker in `host/`, the guest in `guest/`, the shared `stream/` package and the app in `app/`. The [README](../README.md) covers use.
 
 ## Parts
 
@@ -8,7 +8,7 @@ Supalight is three programs on the Mac, one Linux system and one package that bo
 
 | Part | Code | Job |
 | --- | --- | --- |
-| `supalight` | `main.blood` | The command line. It owns the instance folder, its locks and the data disk. `start` runs a copy of itself as a supervisor that holds `docker.sock` and runs the worker. |
+| `supalight` | `*.blood` | The command line. It owns the instance folder, its locks and the data disk. `start` runs a copy of itself as a supervisor that holds `docker.sock` and runs the worker. |
 | `supalight-vm` | `host/` | The worker. It boots the VM through Apple's Virtualization framework and is the only program with the virtualization entitlement. `worker.blood` builds the VM configuration and `life.blood` decides when the VM listens, sleeps and stops. The Objective-C files hold Apple's objects, the sockets and the event loop. |
 | Guest | `guest/` | The Linux system: our kernel build, two kernel modules (`flow.c`, `refresh.c`), an Alpine image with Alpine's own `dockerd`, shell scripts for boot and shutdown, and one Blood program installed as `/sbin/network`. |
 | `stream` | `stream/` | A Blood package that carries one Docker API connection over a virtio socket. The worker and the guest program both build it in. |
@@ -61,7 +61,7 @@ The block and ext4 drivers are built in, so the kernel mounts the system image i
 
 ## Build
 
-You need the Xcode Command Line Tools, Blood 0.0.28 (`workspace.blood` names the version), the Docker client with Buildx, and a Docker engine that can build `linux/arm64` images.
+You need the Xcode Command Line Tools, Blood 0.0.28 (`workspace.blood` names the version), the Docker client with Buildx, and a Docker engine that can build `linux/arm64` images. Any such engine works, a running Supalight included. `make` builds through the engine that `docker` currently points at.
 
 `make` builds everything the engine needs into `.build`:
 
@@ -76,7 +76,6 @@ You need the Xcode Command Line Tools, Blood 0.0.28 (`workspace.blood` names the
 | Command | What it does |
 | --- | --- |
 | `make test` | Runs `blood test`, `blood check` and `blood lint`, compiles the worker, and runs the `stream` harness on the Mac. |
-| `make stream-linux` | Builds the `stream` package for Linux and runs the same harness in an Alpine build stage. |
 | `make smoke` | Runs `test/smoke` against a temporary VM with its own folder under `/tmp`. Needs Python 3.9 or later. |
 | `make app-check` | Builds the app and drives its logic against a temporary VM. |
 | `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
@@ -89,7 +88,7 @@ SUPALIGHT_BIN=$PWD/.build/Supalight.app/Contents/Resources/engine/supalight ./te
 
 The tests keep each image they pull as an archive in `.build/images` and load it from there on later runs. When Docker Hub refuses a pull, `test/pull` takes the same image from `mirror.gcr.io`.
 
-The `stream` harness replays named and generated event traces against a scripted peer and compares one digest of every I/O call with the value pinned in `stream/test/check.c`. A change to the protocol changes that value. The build also fails if the generated `stream/stream_abi.h` differs from the committed copy.
+The `stream` harness replays generated event traces against a scripted peer and compares one digest of every I/O call with the value pinned in `stream/test/check.c`. A change to the protocol changes that value. The build also fails if the generated `stream/stream_abi.h` differs from the committed copy.
 
 ## Benchmark
 
