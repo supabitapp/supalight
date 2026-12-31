@@ -52,6 +52,8 @@ def serve(mapping):
 
 def published():
     container, port = serve("8080")
+    if int(port) < 40000:
+        raise RuntimeError(f"Docker chose port {port} from the range other engines use")
     try:
         for address in ("127.0.0.1", "::1", lan()):
             expect_ready(address, port)

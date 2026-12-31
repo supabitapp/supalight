@@ -76,6 +76,7 @@ insmod /lib/flow.ko || echo "Using standard TCP segmentation" >&2
 iptables -w -P FORWARD DROP
 echo 1 >/proc/sys/net/ipv4/ip_forward
 echo 1 >/proc/sys/net/ipv4/ip_nonlocal_bind
+echo "40000 60999" >/proc/sys/net/ipv4/ip_local_port_range
 echo 1 >/proc/sys/net/ipv6/ip_nonlocal_bind
 ip addr add 192.0.2.254/32 dev lo
 ip addr add 192.0.2.253/32 dev lo
