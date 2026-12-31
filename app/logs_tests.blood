@@ -1,0 +1,275 @@
+namespace supalight.app
+
+priv const AT: str = "2026-12-30T23:10:07.123456789Z"
+
+priv struct LogProbe { s: State, sent: Vec<Msg> }
+
+priv fn paint_logs(p: LogProbe, mut v: ui.View<Msg>) { draw(p.s, mut v) }
+
+priv fn note_logs(mut p: LogProbe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    p.sent.push(move msg)
+    move cmds
+}
+
+priv fn sent_by(s: State, event: ui.Input) -> Vec<Msg> {
+    let probe = LogProbe { s: s.clone(), sent: [] }
+    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint_logs)
+    scene.input_with(mut probe, event, paint_logs, note_logs)
+    let LogProbe { sent, .. } = move probe
+    sent
+}
+
+priv fn watching(lines: str) -> State {
+    let s = preview.sample(true)
+    s.open = .Some("web")
+    s.receive(.Logs { id: "web" }, preview.answer(lines))
+    s
+}
+
+priv fn search(mut s: State, query: str) {
+    s.log_view.search.select_all()
+    let change = ui.FieldChange { operation: .Type, selection: s.log_view.search.selection, text: query.clone() }
+    update_logs(mut s, .Search { change })
+}
+
+priv fn copied(mut s: State) -> str {
+    update_logs(mut s, .Copy)
+    std.mem.replace(mut s.clipboard, .None) ?? ""
+}
+
+priv fn frame(stream: u8, text: str) -> Vec<u8> {
+    let out: Vec<u8> = [stream, 0, 0, 0]
+    let size = text.len()
+    for shift in [24u64, 16, 8, 0] { out.push(((size >> shift) & 255).to_u8()) }
+    out.push_bytes(std.bytes.of_str(text))
+    out
+}
+
+test "a long line split across frames is joined without its repeated timestamps" {
+    let body = frame(1, "$AT first half,")
+    body.push_bytes(frame(2, "$AT warning\n"))
+    body.push_bytes(frame(1, "$AT second half\n"))
+    assert readable_logs(body, true) == ["$AT warning", "$AT first half,second half"]
+}
+
+test "damaged frames keep every byte that can be read" {
+    let cut = frame(1, "$AT whole\n")
+    cut.push_bytes([1, 0, 0, 0, 0, 0, 0, 200])
+    cut.push_bytes(std.bytes.of_str("$AT cut"))
+    assert readable_logs(cut, true) == ["$AT whole", "$AT cut"]
+    cut.push_bytes([1, 0, 0])
+    let raw = frame(1, "$AT framed\n")
+    raw.push_bytes(std.bytes.of_str("plain\ntext\n"))
+    assert readable_logs(raw, true) == ["$AT framed", "plain", "text"]
+    assert readable_logs(std.bytes.of_str("hi\n"), true) == ["hi"]
+    assert readable_logs(frame(3, "log driver failed\n"), true) == ["log driver failed"]
+    assert readable_logs([1, 0, 0], true).is_empty() && readable_logs([], true).is_empty()
+    assert readable_logs([104, 255, 105], false).len() == 1
+}
+
+test "terminal output reads as the terminal shows it" {
+    let body = "$AT \u{1b}]0;title\u{7}\u{1b}[1;32mok\u{1b}(B\u{1b}[m\r\r\n$AT 10%\r$AT 55%\r100%\r\n\u{1b}[\nnext"
+    assert readable_logs(std.bytes.of_str(body), false) == ["$AT ok", "$AT 100%", "", "next"]
+}
+
+test "Docker is asked for timestamps, which stay hidden until they are turned on" {
+    assert log_request("web").contains("timestamps=1") && log_request("web").contains("tail=1000")
+    let s = watching("$AT 2026-01-01T00:00:00Z from the app\n$AT \nno stamp\n2026-12-30T23:10:07.5+07:00 zone\n")
+    assert copied(mut s) == "2026-01-01T00:00:00Z from the app\n\nno stamp\nzone"
+    update_logs(mut s, .Stamps)
+    assert copied(mut s) == "2026-12-30T23:10:07.123Z 2026-01-01T00:00:00Z from the app\n2026-12-30T23:10:07.123Z \nno stamp\n2026-12-30T23:10:07.5+07:00 zone"
+}
+
+test "search starts at the newest match, ignores case and wraps around" {
+    let s = watching("GET /a\nerror one\nGET /b\nERROR two\n")
+    search(mut s, "error")
+    assert s.log_view.matches == [1, 3] && s.log_view.target() == .Some(3)
+    update_logs(mut s, .Step { older: true })
+    assert s.log_view.target() == .Some(1)
+    update_logs(mut s, .Step { older: true })
+    assert s.log_view.target() == .Some(3)
+    update_logs(mut s, .Step { older: false })
+    assert s.log_view.target() == .Some(1)
+    search(mut s, "absent")
+    update_logs(mut s, .Step { older: true })
+    assert s.log_view.target().is_none()
+}
+
+test "timestamps are searched only while they are shown" {
+    let s = watching("$AT ready\n")
+    search(mut s, "23:10")
+    assert s.log_view.matches.is_empty()
+    update_logs(mut s, .Stamps)
+    assert s.log_view.matches == [0]
+}
+
+test "the filter keeps matching lines and copies only those" {
+    let s = watching("GET /a\nerror one\nGET /b\n")
+    update_logs(mut s, .Only)
+    assert copied(mut s) == "GET /a\nerror one\nGET /b"
+    search(mut s, "get")
+    assert copied(mut s) == "GET /a\nGET /b"
+    s.receive(.Logs { id: "web" }, preview.answer("GET /a\nerror one\nGET /b\nGET /c\n"))
+    assert copied(mut s) == "GET /a\nGET /b\nGET /c"
+    update_logs(mut s, .Leave)
+    assert copied(mut s) == "GET /a\nerror one\nGET /b\nGET /c"
+}
+
+test "a paused log holds still and catches up when it follows again" {
+    let s = watching("one\n")
+    update_logs(mut s, .Follow)
+    s.receive(.Logs { id: "web" }, preview.answer("one\ntwo\n"))
+    s.receive(.Logs { id: "web" }, preview.answer("one\ntwo\nthree\n"))
+    assert s.logs == ["one"] && s.logs_rev == 1
+    update_logs(mut s, .Follow)
+    assert s.logs == ["one", "two", "three"] && s.logs_rev == 2
+    s.receive(.Logs { id: "web" }, preview.answer("two\nthree\nfour\n"))
+    assert s.logs == ["two", "three", "four"]
+}
+
+test "a refused log says why and keeps the lines already read" {
+    let s = watching("one\n")
+    s.receive(.Logs { id: "web" }, std.bytes.of_str("HTTP/1.0 501 Not Implemented\r\n\r\n{\"message\":\"logging driver does not support reading\"}"))
+    assert s.log_view.feed == .Refused { reason: "logging driver does not support reading" } && s.logs == ["one"] && s.problem == ""
+    s.receive(.Logs { id: "web" }, preview.answer("one\n"))
+    assert s.log_view.feed == .Ready
+}
+
+test "Escape clears a search before it leaves the container, and Cmd-F opens search" {
+    let s = watching("one\n")
+    let find = sent_by(s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } })
+    assert find.len() == 1 && find[0] is .LogAction { action } && action is .Find
+    assert sent_by(s, .Key { key: .Escape })[0] is .Back
+    search(mut s, "one")
+    let left = sent_by(s, .Key { key: .Escape })
+    assert left.len() == 1 && left[0] is .LogAction { action } && action is .Leave
+}
+
+test "every log control fits the smallest window" {
+    let s = watching("$AT one\n")
+    search(mut s, "one")
+    update_logs(mut s, .Stamps)
+    let probe = LogProbe { s, sent: [] }
+    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint_logs)
+    let tools = ui.key("window").child("root").child("content").child("log-tools")
+    let edge: f32 = 188.0
+    for key in ["search", "only", "stamps", "wrap", "follow", "copy"] {
+        let .Some(r) = scene.rect_of(tools.child(key)) else { fail std.Malformed { at: 0 } }
+        assert r.x >= edge && r.x + r.w <= 620.0 && r.w >= 28.0
+        edge = r.x + r.w
+    }
+    let .Some(field) = scene.rect_of(log_search_id()) else { fail std.Malformed { at: 0 } }
+    assert field.w >= 80.0
+    let .Some(area) = scene.rect_of(log_scroll_id()) else { fail std.Malformed { at: 0 } }
+    assert area.h >= 180.0 && area.y + area.h <= 360.0
+}
+
+priv fn long_log(count: u64) -> str { std.text.join([if i == 5 { "needle" } else { "line $i" } for i in 0..count], "\n") }
+
+priv fn settle_logs(mut scene: ui.Scene<Msg>, mut p: LogProbe) {
+    let shell = ui.FakeShell {}
+    for _ in 0..4 {
+        scene.invalidate()
+        let _ = scene.step_with(p, mut shell, ui.OutlineText {}, paint_logs)
+        let _ = place_logs(mut scene, mut p.s, 0)
+    }
+}
+
+priv fn wheel(mut scene: ui.Scene<Msg>, mut p: LogProbe, dy: f32) {
+    scene.input_with(mut p, .Wheel { x: 400.0, y: 300.0, dy, precise: true }, paint_logs, note_logs)
+    let _ = place_logs(mut scene, mut p.s, 0)
+    settle_logs(mut scene, mut p)
+}
+
+priv fn bottom(scene: ui.Scene<Msg>) -> f32 { match scene.scroll_range_of(log_scroll_id()) { .Some(range) => range.most, .None => -1.0 } }
+
+test "the log follows new lines until the reader scrolls up, and again from the end" {
+    let p = LogProbe { s: watching(long_log(200)), sent: [] }
+    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
+    settle_logs(mut scene, mut p)
+    let end = bottom(scene)
+    assert end > 0.0 && scene.scroll_of(log_scroll_id()) == end
+    p.s.receive(.Logs { id: "web" }, preview.answer(long_log(220)))
+    settle_logs(mut scene, mut p)
+    assert bottom(scene) > end && scene.scroll_of(log_scroll_id()) == bottom(scene) && !p.s.log_view.paused
+    wheel(mut scene, mut p, -300.0)
+    let reading = scene.scroll_of(log_scroll_id())
+    assert p.s.log_view.paused && reading < bottom(scene)
+    p.s.receive(.Logs { id: "web" }, preview.answer(long_log(240)))
+    settle_logs(mut scene, mut p)
+    assert scene.scroll_of(log_scroll_id()) == reading && p.s.logs.len() == 220
+    wheel(mut scene, mut p, 5000.0)
+    assert !p.s.log_view.paused && p.s.logs.len() == 240 && scene.scroll_of(log_scroll_id()) == bottom(scene)
+}
+
+test "a paused log at its end stays paused, and turning wrapping off does not pause" {
+    let p = LogProbe { s: watching("${std.text.repeat("wide ", 400)}\n${long_log(100)}"), sent: [] }
+    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
+    settle_logs(mut scene, mut p)
+    let wrapped = bottom(scene)
+    update_logs(mut p.s, .Wrap)
+    settle_logs(mut scene, mut p)
+    assert bottom(scene) < wrapped && !p.s.log_view.paused && scene.scroll_of(log_scroll_id()) == bottom(scene)
+    update_logs(mut p.s, .Follow)
+    settle_logs(mut scene, mut p)
+    assert p.s.log_view.paused
+}
+
+test "a match out of view is scrolled into view, and leaving the filter keeps it there" {
+    let p = LogProbe { s: watching(long_log(200)), sent: [] }
+    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
+    settle_logs(mut scene, mut p)
+    let row = log_scroll_id().child("pane").child("lines").index(5)
+    let .Some(area) = scene.rect_of(log_scroll_id()) else { fail std.Malformed { at: 0 } }
+    search(mut p.s, "needle")
+    settle_logs(mut scene, mut p)
+    let .Some(shown) = scene.rect_of(row) else { fail std.Malformed { at: 0 } }
+    assert p.s.log_view.paused && p.s.log_view.target() == .Some(5) && shown.y >= area.y && shown.y + shown.h <= area.y + area.h
+    update_logs(mut p.s, .Only)
+    settle_logs(mut scene, mut p)
+    assert scene.rect_of(log_scroll_id().child("pane").child("lines").index(6)).is_none()
+    update_logs(mut p.s, .Leave)
+    settle_logs(mut scene, mut p)
+    let .Some(kept) = scene.rect_of(row) else { fail std.Malformed { at: 0 } }
+    assert kept.y >= area.y && kept.y + kept.h <= area.y + area.h
+}
+
+test "with wrapping off a sideways scroll moves long lines and stops at their end" {
+    let s = watching("${std.text.repeat("wide ", 100)}\nshort\n")
+    let sideways: ui.Input = .Wheel { x: 400.0, y: 300.0, dy: 1.0, dx: 40.0, precise: true }
+    assert sent_by(s, sideways).is_empty()
+    update_logs(mut s, .Wrap)
+    let moved = sent_by(s, sideways)
+    assert moved.len() == 1 && moved[0] is .LogAction { action } && action is .Slide { to } && to == 40.0
+    let far = sent_by(s, .Wheel { x: 400.0, y: 300.0, dy: 0.0, dx: 90000.0, precise: true })
+    assert far.len() == 1 && far[0] is .LogAction { action } && action is .Slide { to } && to > 40.0 && to < 5000.0
+}
+
+test "Cmd-F moves the keyboard to the search field and Escape gives it back" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer runner.close()
+        let s = watching("one\n")
+        let focus: Vec<ui.Id> = []
+        for step in 0..12u64 {
+            if step == 3 { update_logs(mut s, .Find) }
+            if step == 8 { update_logs(mut s, .Leave) }
+            let _ = runner.next(
+                mut s,
+                { s, mut shell => shell.window_with(ui.app.MAIN, "Supalight", ui.app.WindowSpec { kind: WINDOW, theme: s.theme() }) },
+                { _, s, mut v => draw(s, mut v) },
+                { mut _s, move _msg, mut _cmds => () },
+            )
+            follow(mut runner, mut s)
+            let .Some(slot) = runner.find_slot(ui.app.MAIN) else { fail std.Malformed { at: step } }
+            let .Some(window) = runner.take_slot(slot) else { fail std.Malformed { at: step } }
+            focus.push(window.session.scene.focused())
+            runner.restore_slot(slot, move window)
+        }
+        assert focus[2].is_none() && focus[7] == log_search_id() && focus[11].is_none()
+    }
+}
