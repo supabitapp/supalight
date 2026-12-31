@@ -1,12 +1,10 @@
 namespace supalight.app
 
-pub struct ListState { search: Option<ListSearch> = .None, menu: Option<ListMenu> = .None }
+pub struct ListState { search: Option<ListSearch> = .None, menu: Option<ListMenu> = .None, focus: Option<ui.Id> = .None }
 
 pub enum ListMsg {
     Find
     Filter { query: str }
-    Type { ch: u32 }
-    Erase
     StopTyping
     EndSearch
     OpenMenu { on: Subject, at: Option<MenuAnchor>, keyed: bool }
@@ -17,17 +15,14 @@ pub enum ListMsg {
 }
 
 fn update_list(mut s: State, move action: ListMsg) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
-    let search = s.list_search()
     match move action {
-        .Find => s.listing.search = .Some(ListSearch { typing: true, ..search })
+        .Find => s.listing.focus = .Some(list_search_id())
         .Filter { query } => s.listing.search = .Some(ListSearch { section: s.section, query: move query })
-        .Type { ch } => s.listing.search = .Some(ListSearch { query: "${search.query}${std.text.from_scalar(ch)}", ..search })
-        .Erase => {
-            let end = search.query.floor_char_boundary(std.num.max(search.query.len(), 1) - 1)
-            s.listing.search = .Some(ListSearch { query: search.query[0..end].clone(), ..search })
+        .StopTyping => s.listing.focus = .Some(ui.Id.none())
+        .EndSearch => {
+            s.listing.search = .None
+            s.listing.focus = .Some(ui.Id.none())
         }
-        .StopTyping => s.listing.search = .Some(ListSearch { typing: false, ..search })
-        .EndSearch => s.listing.search = .None
         .OpenMenu { on, at, keyed } => {
             s.listing.menu = .Some(ListMenu { on: move on, at })
             if keyed { step_menu(mut s, false) }

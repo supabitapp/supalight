@@ -1,7 +1,5 @@
 namespace supalight.app
 
-const STATS_AVAILABLE: bool = true
-
 const STATS_WINDOW_NS: i64 = 60000000000
 const STATS_SHORTEST_NS: i64 = 500000000
 const STATS_BREAK_NS: i64 = 5000000000
@@ -63,9 +61,6 @@ pub struct Sample {
 }
 
 pub struct StatsState { samples: Vec<Sample> = [], last: Option<Reading> = .None, problem: str = "" }
-@derive(Copy) pub enum StatsMsg { Clear }
-
-fn update_stats(mut s: State, move _action: StatsMsg) { s.stats = StatsState {} }
 
 fn stats_request(id: str) -> str { request("GET", "/containers/$id/stats?stream=false&one-shot=true") }
 

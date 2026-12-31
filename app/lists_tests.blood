@@ -44,7 +44,7 @@ priv fn ListDesk.send(mut d: ListDesk, event: ui.Input, meta: ui.engine.InputMet
                 let cmds = ui.dispatch_prepare(mut d.scene)
                 d.stage.sent.push(msg.clone())
                 let child: Option<std.sys.IoChild> = .None
-                update(mut d.stage.s, move msg, mut child)
+                dispatch(mut d.stage.s, move msg, mut child, mut cmds)
                 abandon(move child)
                 ui.dispatch_enqueue(mut d.scene, move cmds)
                 pump = driver.after_on(mut d.scene)
@@ -93,7 +93,19 @@ test "Enter ends a search without pressing what was focused before it" {
         d.type_text("x")
         assert d.shows("$LIST_PATH/web")
         d.key(.Enter)
-        assert d.stage.s.asking.is_some()
+        assert d.stage.s.asking.is_none()
+    }
+}
+
+test "find focuses the editable field and accepts composed text" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let d = list_desk(preview.sample(true), 860.0, 560.0)
+        d.key(.Char { ch: 'f' }, ui.Mods { cmd: true })
+        assert d.scene.focused() == list_search_id()
+        d.send(.Commit { text: "réseau 東京", composed: true })
+        assert d.stage.s.list_search().query == "réseau 東京"
+        d.key(.Escape)
+        assert d.stage.s.list_search().query == "" && d.scene.focused().is_none()
     }
 }
 
@@ -117,7 +129,7 @@ test "find narrows containers as you type, whatever the case, and Escape restore
 test "the search field takes typing once it has focus" {
     provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
         let d = list_desk(preview.sample(true), 860.0, 560.0)
-        d.click_on("root/content/heading/search/text/field")
+        d.click_on("root/content/heading/search/field")
         d.type_text("nginx")
         assert d.shows("$LIST_PATH/web") && !d.shows("$LIST_PATH/api")
         d.key(.Char { ch: 'f' }, ui.Mods { cmd: true })

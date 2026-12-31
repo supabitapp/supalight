@@ -12,6 +12,19 @@ fn copy_pending(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs
     }
 }
 
+fn State.reset_detail(mut s: State, move open: Option<str>, tab: Tab) {
+    s.open = move open
+    s.tab = tab
+    s.listing.menu = .None
+    s.info = InfoState {}
+    s.stats = StatsState {}
+    s.files = FileState {}
+    s.log_view = LogState {}
+    s.logs.clear()
+    s.logs_rev += 1
+    s.logs_end = 0.0
+}
+
 fn State.detail_request(s: State) -> Option<Purpose> {
     let .Some(c) = s.opened() else { return .None }
     match s.tab {
@@ -33,6 +46,7 @@ fn cancel_detail(mut s: State) needs { std.os.Libc, std.sys.Net } {
 fn select_tab(mut s: State, tab: Tab) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     if s.tab == tab || s.open.is_none() { return }
     cancel_detail(mut s)
+    s.info.revealed.clear()
     s.tab = tab
     refresh_detail(mut s)
 }
@@ -56,14 +70,12 @@ fn detail(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
         icon_button(l, mut v, "back", "Back to containers", "chevron.left", .Back)
         container(s, l, mut v, c, true)
     }
-    if INFO_AVAILABLE || TERMINAL_AVAILABLE || FILES_AVAILABLE || STATS_AVAILABLE {
-        v.row("tabs", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, bottom: 10.0 } }) { mut v =>
-            if INFO_AVAILABLE { tab_button(s, l, mut v, .Info, "Info") }
-            tab_button(s, l, mut v, .Logs, "Logs")
-            if TERMINAL_AVAILABLE { tab_button(s, l, mut v, .Terminal, "Terminal") }
-            if FILES_AVAILABLE { tab_button(s, l, mut v, .Files, "Files") }
-            if STATS_AVAILABLE { tab_button(s, l, mut v, .Stats, "Stats") }
-        }
+    v.row("tabs", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, bottom: 10.0 } }) { mut v =>
+        tab_button(s, l, mut v, .Info, "Info")
+        tab_button(s, l, mut v, .Logs, "Logs")
+        tab_button(s, l, mut v, .Terminal, "Terminal")
+        tab_button(s, l, mut v, .Files, "Files")
+        tab_button(s, l, mut v, .Stats, "Stats")
     }
     ui.kit.divider_h(mut v, "rule", l.theme)
     match s.tab {

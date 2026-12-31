@@ -307,3 +307,20 @@ test "the wheel scrolls within the text and typing brings the caret back" {
         assert probe.s.files.doc.down == 0.0
     }
 }
+
+test "a replacement container cannot inherit a draft from a previous container with the same name" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let s = editing("original")
+        let jobs = FileJobs {}
+        defer close_files(move jobs)
+        write(mut s, "changed")
+        file_keep(mut s, mut jobs)
+        s.receive(.Containers, preview.answer(r#"[{"Id":"other","Names":["/shop-web-1"]}]"#))
+        s.open = .Some("other")
+        s.tab = .Files
+        assert file_adopt(mut s, jobs)
+        assert s.files.pane == .Folder && !s.files.dirty()
+        file_keep(mut s, mut jobs)
+        assert s.files.keeper == "" && jobs.drafts.len() == 1
+    }
+}

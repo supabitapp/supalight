@@ -1,7 +1,5 @@
 namespace supalight.app
 
-const TERMINAL_AVAILABLE: bool = true
-
 priv const TERMINAL: str = "terminal"
 priv const FONT_SIZE: f32 = 12.0
 priv const READING: u64 = 8000000

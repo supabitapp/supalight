@@ -109,3 +109,23 @@ test "a slow change keeps only its own container busy" {
     assert s.busy("web") && !s.busy("one-off")
     assert s.asks(stop) && !s.asks(.Change { id: "web", method: "DELETE", path: "/containers/web?force=1" })
 }
+
+test "all five container tabs fit and respond in the smallest window" {
+    let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
+    let shell = ui.FakeShell {}
+    let probe = Probe { s: preview.sample(false), sent: [] }
+    probe.s.open = .Some("web")
+    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
+    let tabs = ui.key("window").child("root").child("content").child("tabs")
+    let expected: Vec<Tab> = [.Info, .Logs, .Terminal, .Files, .Stats]
+    let right: f32 = 0.0
+    for label in ["Info", "Logs", "Terminal", "Files", "Stats"] {
+        let id = tabs.child(label)
+        let rect = scene.rect_of(id) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert rect.w > 0.0 && rect.x >= right && rect.x + rect.w <= 620.0
+        right = rect.x + rect.w
+        scene.input_with(mut probe, .Activate { id }, paint, note)
+    }
+    assert probe.sent.len() == expected.len()
+    for i in 0..expected.len() { assert probe.sent[i] is .SelectTab { tab } && tab == expected[i] }
+}

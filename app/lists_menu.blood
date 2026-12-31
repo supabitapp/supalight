@@ -30,7 +30,7 @@ priv fn container_items(s: State, c: Container) -> Vec<MenuItem> {
             if items.len() == MENU_PORTS { break }
             items.push(MenuItem { label: "Open $address", msg: .Some(.Visit { address: address.clone() }) })
         }
-        if TERMINAL_AVAILABLE { items.push(MenuItem { label: "Open Terminal", msg: .Some(.OpenTab { id: c.id.clone(), tab: .Terminal }) }) }
+        if c.state == "running" { items.push(MenuItem { label: "Open Terminal", msg: .Some(.OpenTab { id: c.id.clone(), tab: .Terminal }) }) }
         items.push(MenuItem { label: "Stop", msg: change_power(s, c, .Stop), rule: !items.is_empty() })
         items.push(MenuItem { label: "Restart", msg: change_power(s, c, .Restart) })
     } else {

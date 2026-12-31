@@ -25,7 +25,6 @@ pub enum Msg {
     ListAction { action: ListMsg }
     LogAction { action: LogMsg }
     InfoAction { action: InfoMsg }
-    StatsAction { action: StatsMsg }
     TerminalAction { action: TerminalMsg }
     FileAction { action: FileMsg }
     Show { section: Section }
@@ -150,13 +149,7 @@ pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
                 s.containers = arranged(move found)
                 s.loaded = true
                 if s.open.is_some() && s.opened().is_none() {
-                    s.open = .None
-                    s.tab = .Logs
-                    s.logs.clear()
-                    s.info = InfoState {}
-                    s.stats = StatsState {}
-                    s.log_view = LogState {}
-                    s.files = FileState {}
+                    s.reset_detail(.None, .Logs)
                 }
             }
         }

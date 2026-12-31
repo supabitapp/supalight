@@ -1,6 +1,5 @@
 namespace supalight.app
 
-const FILES_AVAILABLE: bool = true
 const FILE_LIMIT: u64 = 1048576
 const FILE_ROWS: u64 = 2000
 const FILE_LINE: f32 = 17.0
@@ -377,9 +376,9 @@ fn update_files(mut s: State, move action: FileMsg) needs { std.os.Libc, std.sys
             let drafted = s.files.unsaved != ""
             if keeper != "" && s.open != .Some(keeper.clone()) {
                 s.section = .Containers
-                show(mut s, .Some(keeper.clone()))
+                show(mut s, .Some(keeper.clone()), .Files)
             }
-            if drafted && keeper != "" { s.tab = .Files }
+            if drafted && keeper != "" { select_tab(mut s, .Files) }
             s.files.leaving = true
             s.problem = move text
         }

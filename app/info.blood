@@ -1,7 +1,5 @@
 namespace supalight.app
 
-const INFO_AVAILABLE: bool = true
-
 priv const INFO_RIGHT: f32 = 12.0
 priv const INFO_WIDEST: f32 = 720.0
 priv const INFO_GAP: f32 = 6.0

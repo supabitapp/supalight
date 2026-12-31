@@ -65,17 +65,9 @@ priv fn renew(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     refresh(mut s)
 }
 
-fn show(mut s: State, move open: Option<str>) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+fn show(mut s: State, move open: Option<str>, tab: Tab) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     cancel_detail(mut s)
-    s.tab = .Logs
-    s.info = InfoState {}
-    s.stats = StatsState {}
-    s.files = FileState {}
-    s.log_view = LogState {}
-    s.open = move open
-    s.logs.clear()
-    s.logs_rev += 1
-    s.logs_end = 0.0
+    s.reset_detail(move open, tab)
     refresh(mut s)
 }
 
@@ -139,7 +131,7 @@ priv fn settle(mut s: State, mut child: Option<std.sys.IoChild>) needs { std.os.
             s.containers.clear()
             s.images.clear()
             s.volumes.clear()
-            s.open = .None
+            s.reset_detail(.None, .Logs)
             s.loaded = false
         } else {
             s.engine = .Running
@@ -167,23 +159,19 @@ fn begin(mut s: State, mut child: Option<std.sys.IoChild>) needs { std.os.Libc, 
 pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
     match move msg {
         .SelectTab { tab } => select_tab(mut s, tab)
-        .OpenTab { id, tab } => {
-            show(mut s, .Some(move id))
-            select_tab(mut s, tab)
-        }
+        .OpenTab { id, tab } => show(mut s, .Some(move id), tab)
         .Copy { text } => s.clipboard = .Some(move text)
         .ListAction { action } => update_list(mut s, move action)
         .LogAction { action } => update_logs(mut s, move action)
         .InfoAction { action } => update_info(mut s, move action)
-        .StatsAction { action } => update_stats(mut s, move action)
         .TerminalAction { action } => update_terminal(mut s, move action)
         .FileAction { action } => update_files(mut s, move action)
         .Show { section } => {
             s.section = section
-            show(mut s, .None)
+            show(mut s, .None, .Logs)
         }
-        .Open { id } => show(mut s, .Some(move id))
-        .Back => show(mut s, .None)
+        .Open { id } => show(mut s, .Some(move id), .Logs)
+        .Back => show(mut s, .None, .Logs)
         .Do { act, ids } => {
             s.problem = ""
             let verb = match act { .Start => "start", .Stop => "stop", .Restart => "restart" }
@@ -194,7 +182,7 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
             s.problem = ""
             match std.mem.replace(mut s.asking, .None) {
                 .Some(.Containers { ids, .. }) => {
-                    show(mut s, .None)
+                    show(mut s, .None, .Logs)
                     for id in ids { change(mut s, id, "DELETE", "/containers/$id?force=1") }
                 }
                 .Some(.Image { id, .. }) => change(mut s, id, "DELETE", "/images/$id")
@@ -222,6 +210,12 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
             }
         }
     }
+}
+
+fn dispatch(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+    update(mut s, move msg, mut child)
+    if std.mem.replace(mut s.listing.focus, .None) is .Some(id) { cmds.focus(id) }
+    focus_terminal(mut s, mut cmds)
 }
 
 priv fn declare(s: State, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
@@ -271,10 +265,7 @@ pub fn main() -> u8 fails { std.NotFound } {
                 watch_terminals(terminals, mut shell)
             },
             { _, s, mut v => draw(s, mut v) },
-            { mut s, move msg, mut cmds =>
-                update(mut s, move msg, mut child)
-                focus_terminal(mut s, mut cmds)
-            },
+            { mut s, move msg, mut cmds => dispatch(mut s, move msg, mut child, mut cmds) },
         ) {
             if drive_files(mut state, mut jobs) { runner.invalidate(ui.app.MAIN) }
             copy_pending(mut runner, mut state)

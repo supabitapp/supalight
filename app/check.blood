@@ -51,12 +51,22 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         until(mut s, mut child, "logs shown") { s => s.logs.len() > 2 && s.logs[s.logs.len() - 1].contains("GET / 200") }?
         let seen = s.logs_rev
         until(mut s, mut child, "logs followed") { s => s.logs_rev > seen }?
-        supalight.app.update(mut s, .Back, mut child)
+        supalight.app.update(mut s, .SelectTab { tab: .Info }, mut child)
         assert !s.asks(.Logs { id: web.id.clone() })
+        until(mut s, mut child, "container inspected") { s => s.info.view is .Ready { sections } && !sections.is_empty() }?
+        supalight.app.update(mut s, .SelectTab { tab: .Stats }, mut child)
+        assert !s.asks(.Inspect { id: web.id.clone() })
+        until(mut s, mut child, "first memory reading") { s => !s.stats.samples.is_empty() && s.stats.samples[0].memory.is_some() }?
+        assert s.stats.samples[0].cpu.is_none()
+        until(mut s, mut child, "live CPU readings") { s => std.slice.any(s.stats.samples, { sample => sample.cpu.is_some() }) }?
         supalight.app.update(mut s, .Do { act: .Stop, ids: [web.id.clone()] }, mut child)
         until(mut s, mut child, "container stopped") { s => !is_running(s, "shop-web-1") && !s.busy(web.id) }?
+        let last = s.stats.samples[s.stats.samples.len() - 1].at
         supalight.app.update(mut s, .Do { act: .Start, ids: [web.id.clone()] }, mut child)
         until(mut s, mut child, "container started") { s => is_running(s, "shop-web-1") }?
+        until(mut s, mut child, "stats resume after start") { s => std.slice.any(s.stats.samples, { sample => sample.at > last && sample.cpu.is_some() }) }?
+        supalight.app.update(mut s, .Back, mut child)
+        assert !s.asks(.Stats { id: web.id.clone() }) && s.stats.samples.is_empty()
         supalight.app.update(mut s, .Show { section: .Images }, mut child)
         until(mut s, mut child, "images listed") { s => s.images.len() >= 2 }?
         let used = ""

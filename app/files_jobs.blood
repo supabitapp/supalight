@@ -64,7 +64,7 @@ struct FileJob {
 
 struct FileResult { id: str, name: str, route: FileRoute, work: FileWork, out: std.bytes.Bytes, heads: Vec<FileHead>, code: Option<u8>, reason: str, spilled: bool }
 
-struct FileDraft { name: str, folder: str, doc: FileDoc }
+struct FileDraft { id: str, folder: str, doc: FileDoc }
 
 struct FileJobs {
     browse: Option<FileJob> = .None
@@ -378,14 +378,14 @@ fn file_browsed(mut s: State, mut jobs: FileJobs, move r: FileResult) {
     }
 }
 
-fn file_stored(mut s: State, mut jobs: FileJobs, id: str, name: str, save: FileSave) {
+fn file_stored(mut s: State, mut jobs: FileJobs, id: str, save: FileSave) {
     if s.files.id == id && s.files.pane == .Text && s.files.doc.path == save.path {
         s.files.doc.saved = save.text.clone()
         s.files.doc.stored = !s.files.doc.dirty()
         if save.leave && !s.files.dirty() { file_close(mut s) }
         return
     }
-    let .Some(at) = std.slice.find_index(jobs.drafts, { d => d.name == name && d.doc.path == save.path }) else { return }
+    let .Some(at) = std.slice.find_index(jobs.drafts, { d => d.id == id && d.doc.path == save.path }) else { return }
     jobs.drafts[at].doc.saved = save.text.clone()
     jobs.drafts.retain({ d => d.doc.dirty() })
 }
@@ -414,7 +414,7 @@ priv fn file_moved(mut s: State, mut jobs: FileJobs, move r: FileResult) -> Opti
             file_say(mut s, id, name, move verdict)
         }
         .Write { save, .. } => {
-            if ok { file_stored(mut s, mut jobs, id, name, save) } else {
+            if ok { file_stored(mut s, mut jobs, id, save) } else {
                 file_say(mut s, id, name, .Failed { text: file_sentence("Could not save ${file_name(save.path)}", file_cause(code, reason)) })
             }
         }
@@ -457,7 +457,7 @@ fn file_adopt(mut s: State, jobs: FileJobs) -> bool {
     }
     if id == "" { return false }
     let fresh = FileState { id: move id, name: name.clone(), leaving: s.files.leaving }
-    if std.slice.find_index(jobs.drafts, { d => d.name == name }) is .Some(at) {
+    if std.slice.find_index(jobs.drafts, { d => d.id == fresh.id }) is .Some(at) {
         fresh.path = jobs.drafts[at].folder.clone()
         fresh.pane = .Text
         fresh.doc = FileDoc { focused: false, dragging: false, composing: "", ..jobs.drafts[at].doc.clone() }
@@ -469,14 +469,14 @@ fn file_adopt(mut s: State, jobs: FileJobs) -> bool {
 
 fn file_keep(mut s: State, mut jobs: FileJobs) {
     if s.files.id != "" {
-        let kept = std.slice.find_index(jobs.drafts, { d => d.name == s.files.name })
+        let kept = std.slice.find_index(jobs.drafts, { d => d.id == s.files.id })
         if !s.files.dirty() {
-            jobs.drafts.retain({ d => d.name != s.files.name })
+            jobs.drafts.retain({ d => d.id != s.files.id })
         } else {
             let known = if kept is .Some(at) { jobs.drafts[at].doc.text.text == s.files.doc.text.text && jobs.drafts[at].doc.saved == s.files.doc.saved } else { false }
             if !known {
-                jobs.drafts.retain({ d => d.name != s.files.name })
-                jobs.drafts.push(FileDraft { name: s.files.name.clone(), folder: s.files.path.clone(), doc: s.files.doc.clone() })
+                jobs.drafts.retain({ d => d.id != s.files.id })
+                jobs.drafts.push(FileDraft { id: s.files.id.clone(), folder: s.files.path.clone(), doc: s.files.doc.clone() })
             }
         }
     }
@@ -486,7 +486,7 @@ fn file_keep(mut s: State, mut jobs: FileJobs) {
     for d in jobs.drafts {
         if s.files.keeper != "" { break }
         s.files.unsaved = file_name(d.doc.path)
-        for c in s.containers { if c.name() == d.name { s.files.keeper = c.id.clone() } }
+        for c in s.containers { if c.id == d.id { s.files.keeper = c.id.clone() } }
     }
 }
 
