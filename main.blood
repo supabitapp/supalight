@@ -302,7 +302,8 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
         }
     }
     if !ready {
-        std.sys.Stdio.eprintln("Docker is unavailable. Check $home/machine.log")
+        let log = std.sys.Fs.read_text("$home/machine.log") ?? ""
+        std.sys.Stdio.eprintln(if !running && refusal(log) is .Some(reason) { reason } else { "Docker is unavailable. Check $home/machine.log" })
         return 1
     }
     if !running {
@@ -312,6 +313,14 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
     }
     std.sys.Stdio.write_out("Supalight ready. DOCKER_HOST=$host\n")?
     0
+}
+
+priv fn refusal(log: str) -> Option<str> {
+    let prefix = "VM configuration: "
+    for line in std.text.lines(log) {
+        if line.starts_with(prefix) { return .Some(line[prefix.len()..line.len()].clone()) }
+    }
+    .None
 }
 
 pub fn main() -> u8 fails { NotFound } {
@@ -325,6 +334,11 @@ pub fn main() -> u8 fails { NotFound } {
             },
         }
     }
+}
+
+test "a rejected VM configuration explains why the engine did not start" {
+    assert refusal("[    0.1] Booting Linux\nVM configuration: No disk space left.\n") == .Some("No disk space left.")
+    assert refusal("[    0.1] Booting Linux\n") == .None
 }
 
 test "the persistent disk is created only once" {

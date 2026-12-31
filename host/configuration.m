@@ -79,6 +79,10 @@ void sl_linux(VZVirtualMachineConfiguration *config, const uint8_t *kernel, size
 }
 
 bool sl_validate(VZVirtualMachineConfiguration *config) {
+    if (!VZVirtualMachine.supported) {
+        fputs("VM configuration: This Mac does not support virtual machines, so Supalight cannot run containers.\n", stderr);
+        return false;
+    }
     NSError *error;
     return [config validateWithError:&error] || rejected(error);
 }
