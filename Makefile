@@ -86,7 +86,7 @@ app-check: app
 app-preview:
 	mkdir -p .build/previews
 	blood build supalight.app.preview.main -o .build/app-preview
-	for screen in containers logs images volumes confirm problem stopped failed empty starting; do for theme in dark light; do \
+	for screen in containers info logs terminal files stats images volumes confirm problem stopped failed empty starting; do for theme in dark light; do \
 		.build/app-preview $$screen $$theme --headless-render $(CURDIR)/.build/previews/$$screen-$$theme.png --frames 40 >/dev/null & done; done; wait
 
 stream: .build/stream/check

@@ -19,7 +19,7 @@ fn State.reset_detail(mut s: State, move open: Option<str>, tab: Tab) {
     s.info = InfoState {}
     s.stats = StatsState {}
     s.files = FileState {}
-    s.log_view = LogState {}
+    s.log_view = LogState { stamps: s.log_view.stamps, clip: s.log_view.clip, only: s.log_view.only }
     s.logs.clear()
     s.logs_rev += 1
     s.logs_end = 0.0
@@ -51,15 +51,22 @@ fn select_tab(mut s: State, tab: Tab) needs { std.os.Libc, std.sys.Net, std.sys.
     refresh_detail(mut s)
 }
 
+fn stopped_panel(s: State, l: Look, mut v: ui.View<Msg>, c: Container, reason: str) {
+    if s.busy(c.id) { return empty(l, mut v, "Updating container…", "", "") }
+    if c.state != "exited" && c.state != "created" { return empty(l, mut v, "Container unavailable", c.status, "") }
+    empty(l, mut v, "Container stopped", reason, "Start container", .Do { act: .Start, ids: [c.id.clone()] })
+}
+
 priv fn tab_button(s: State, l: Look, mut v: ui.View<Msg>, tab: Tab, label: str) {
     let on = s.tab == tab
     let st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
         radius: 6.0
-        pad: ui.Insets.xy(11.0, 5.0)
+        pad: ui.Insets.xy(11.0, 6.0)
         color: .Some(if on { l.t.text } else { l.t.muted })
         bg: .Some(if on { l.t.border } else { ui.Color.clear() })
-        hover_bg: .Some(l.t.text.with_alpha(0.08))
+        hover_bg: .Some(l.t.text.with_alpha(if on { 0.13 } else { 0.07 }))
+        pressed_bg: .Some(l.t.text.with_alpha(0.17))
     })
     v.button_styled(label, label, st, .SelectTab { tab })
     v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
@@ -70,7 +77,7 @@ fn detail(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
         icon_button(l, mut v, "back", "Back to containers", "chevron.left", .Back)
         container(s, l, mut v, c, true)
     }
-    v.row("tabs", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, bottom: 10.0 } }) { mut v =>
+    v.row("tabs", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, bottom: 7.0 } }) { mut v =>
         tab_button(s, l, mut v, .Info, "Info")
         tab_button(s, l, mut v, .Logs, "Logs")
         tab_button(s, l, mut v, .Terminal, "Terminal")

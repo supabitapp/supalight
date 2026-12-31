@@ -45,6 +45,7 @@ fn icon_button(l: Look, mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
         let ink = v.style(ui.Style { color: .Some(l.t.muted), hover_color: .Some(l.t.text), inherit_hover: true })
         v.system_symbol_styled("icon", symbol, 16.0, 12.0, 1, ui.IconTint.StyleInk, ink)
     }
+    v.describe_label(label)
 }
 
 fn dot(mut v: ui.View<Msg>, color: ui.Color) {
@@ -141,7 +142,7 @@ fn banner(l: Look, mut v: ui.View<Msg>, text: str) {
     }
 }
 
-fn empty(l: Look, mut v: ui.View<Msg>, title: str, detail: str, action: str) {
+fn empty(l: Look, mut v: ui.View<Msg>, title: str, detail: str, action: str, move msg: Msg = .Power) {
     v.col("empty", ui.Box { justify: .Center, align: .Center, gap: 6.0, pad: ui.Insets.all(32.0), ..ui.Box.fill() }) { mut v =>
         let title_st = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), color: .Some(l.t.text) })
         v.text_box("title", title, .Fill, .Hug, title_st)
@@ -160,7 +161,7 @@ fn empty(l: Look, mut v: ui.View<Msg>, title: str, detail: str, action: str) {
                 hover_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.12))
                 pressed_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.22))
             })
-            v.button_styled("action", action, st, .Power)
+            v.button_styled("action", action, st, move msg)
         }
     }
 }

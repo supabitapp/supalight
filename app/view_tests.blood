@@ -129,3 +129,21 @@ test "all five container tabs fit and respond in the smallest window" {
     assert probe.sent.len() == expected.len()
     for i in 0..expected.len() { assert probe.sent[i] is .SelectTab { tab } && tab == expected[i] }
 }
+
+test "stopped terminal and stats panels start only their container" {
+    let s = preview.sample(false)
+    s.open = .Some("one-off")
+    for tab in [Tab.Terminal, Tab.Stats] {
+        s.tab = tab
+        let sent = press(s, ["root", "content", "empty", "action"])
+        assert sent.len() == 1 && sent[0] is .Do { act, ids } && act == .Start && ids == ["one-off"]
+    }
+}
+
+test "log display choices follow navigation but searches and pause stay local" {
+    let s = preview.sample(false)
+    s.log_view = LogState { stamps: true, clip: true, only: true, paused: true, matches: [1] }
+    s.reset_detail(.Some("web"), .Logs)
+    assert s.log_view.stamps && s.log_view.clip && s.log_view.only
+    assert !s.log_view.paused && s.log_view.matches.is_empty() && !s.log_view.filters()
+}

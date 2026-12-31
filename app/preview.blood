@@ -46,6 +46,43 @@ priv fn screen(name: str, dark: bool) -> supalight.app.State {
         s.containers[6].names = .Some(["/a-container-with-a-very-long-name-that-someone-really-did-give-it-in-production-last-week"])
         s.containers[6].image = "registry.example.com/team/platform/service-with-a-long-name:2026.12.30-rc1"
     }
+    if name == "info" {
+        s.open = .Some("db")
+        s.tab = .Info
+        s.receive(.Inspect { id: "db" }, answer(r#"{"Id":"8f3b1c2d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef","Image":"sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef","Path":"docker-entrypoint.sh","Args":["postgres"],"State":{"Status":"running","Health":{"Status":"healthy"}},"Name":"/shop-db-1","HostConfig":{},"Config":{"Image":"postgres:18","Env":["POSTGRES_DB=shop","POSTGRES_USER=shop"]},"Mounts":[{"Type":"volume","Name":"shop_db","Destination":"/var/lib/postgresql","RW":true}],"NetworkSettings":{"Ports":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"5432"}]},"Networks":{"shop_default":{"IPAddress":"172.18.0.3"}}}}"#))
+    }
+    if name == "terminal" {
+        s.open = .Some("wiki")
+        s.tab = .Terminal
+    }
+    if name == "files" {
+        s.open = .Some("web")
+        s.tab = .Files
+        s.files = supalight.app.FileState { id: "web", path: "/etc/nginx", listed: true, entries: [
+            supalight.app.FileEntry { name: "conf.d", kind: .Folder }
+            supalight.app.FileEntry { name: "fastcgi_params", kind: .File, size: .Some(1007) }
+            supalight.app.FileEntry { name: "mime.types", kind: .File, size: .Some(5349) }
+            supalight.app.FileEntry { name: "nginx.conf", kind: .File, size: .Some(648) }
+            supalight.app.FileEntry { name: "scgi_params", kind: .File, size: .Some(636) }
+            supalight.app.FileEntry { name: "uwsgi_params", kind: .File, size: .Some(664) }
+        ] }
+    }
+    if name == "stats" {
+        s.open = .Some("api")
+        s.tab = .Stats
+        for i in 0..61i64 {
+            let n = ((i * 13 + i * i) % 17).to_f64()
+            let burst = if i % 23 < 5 { 3.0 } else { 1.0 }
+            s.stats.samples.push(supalight.app.Sample {
+                at: i * 1000000000
+                cpu: .Some((n + 4.0) * burst)
+                memory: .Some(81500000.0 + i.to_f64() * 425000.0 + n * 180000.0)
+                received: .Some(n * burst * 4200.0), sent: .Some((20.0 - n) * burst * 1800.0)
+                read: .Some(n * 380.0), written: .Some(n * burst * 1600.0)
+            })
+        }
+        s.stats.last = .Some(supalight.app.Reading { at: 60000000000, cpus: 8.0, limit: .Some(536870912.0) })
+    }
     if name == "logs" {
         s.open = .Some("web")
         s.logs_rev = 1

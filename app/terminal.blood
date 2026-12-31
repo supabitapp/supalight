@@ -170,7 +170,7 @@ fn terminal_panel(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
             return
         }
         if c.state == "paused" { return empty(l, mut v, "The container is paused", "Unpause it to open a terminal.", "") }
-        return empty(l, mut v, "The container is not running", "Start it to open a terminal.", "")
+        return stopped_panel(s, l, mut v, c, "Start it to open a terminal.")
     }
     let t = s.terminal.sessions[at]
     if t.phase is .Shellless { return empty(l, mut v, "No shell in this container", "Its image has neither bash nor sh.", "") }

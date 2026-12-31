@@ -13,6 +13,20 @@ Click a container to read its logs or a port to open it in your browser. Closing
   <img src="app-light.png" alt="Containers grouped by Compose project with their status and published ports" width="720">
 </picture>
 
+## Working with containers
+
+Press **⌘1**, **⌘2** or **⌘3** to switch between Containers, Images and Volumes. Press **⌘F** to search the current list. A container search can match a name, Compose project, image, port or ID prefix. Right-click a row to see its actions.
+
+Open a container to switch between five tabs.
+
+- **Info** shows health, IDs, the startup command, ports, mounts, networks and environment variables. Values are hidden until you reveal them. Click a published port to open it.
+- **Logs** shows the last 1,000 lines. Press **⌘F** to find text and **⌘G** to move between matches. Use the toolbar to show only matches, toggle timestamps and wrapping, pause or resume following, and copy logs.
+- **Terminal** opens Bash or falls back to sh. Your shell stays open when you switch tabs or containers. Type `exit` to end the session.
+- **Files** lets you browse folders, upload files and download files or folders. Folder downloads are tar archives. Open a text file up to 1 MB and press **⌘S** to save. If the file changed on disk, Supalight asks before overwriting it. Changes to a bind mount also change the file on your Mac.
+- **Stats** charts the last minute of CPU, memory, network and disk activity. Each fully used CPU counts as 100%. Rates appear after two readings. Some engines omit disk counters.
+
+The Files tab also works with stopped containers and images without a shell. In either case, start a container with a shell to save through a symbolic link. Save your changes before quitting. If you quit again after the warning, Supalight discards unsaved edits.
+
 ## Docker CLI and context
 
 Supalight includes the Docker CLI, Compose, Buildx and the macOS Keychain helper. It appends `~/.supalight/bin` to `PATH` for zsh, bash and fish. Add it manually for other shells. Missing plugin links go in `~/.docker/cli-plugins` by default.
