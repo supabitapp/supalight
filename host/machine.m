@@ -117,7 +117,7 @@ static NSUInteger answerEnd(NSData *reply) {
 - (void)reply:(Probe *)probe answer:(NSData *)answer {
     if (probe.done) return;
     probe.done = YES;
-    BOOL ready = answer && waiting(probe.client) && self.listener == probe.listener && self.node &&
+    BOOL ready = answer && waiting(probe.client) && self.listener == probe.listener &&
         [self.node isEqual:[self served]];
     if (!probe.timely) {
         close(probe.client);
@@ -175,11 +175,10 @@ static NSUInteger answerEnd(NSData *reply) {
         });
         probe.reader = reader;
         dispatch_resume(reader);
-        dispatch_block_t finished = ^{
+        sl_engine(relay, socket, ^{
             relayed = YES;
             left();
-        };
-        sl_engine(relay, socket, finished);
+        });
         size_t size = sizeof(SL_PING) - 1;
         if (send(local, SL_PING, size, MSG_DONTWAIT) != (ssize_t)size) dispatch_source_cancel(reader);
     }];

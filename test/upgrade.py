@@ -5,12 +5,8 @@ import sys
 import tempfile
 import time
 
-IMAGE = "alpine:3.23"
-
-
-def check(condition, message):
-    if not condition:
-        raise RuntimeError(message)
+from idle import check
+from network import IMAGE
 
 
 def survives(docker, images, earlier):

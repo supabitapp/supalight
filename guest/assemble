@@ -1,5 +1,4 @@
 set -eu
-cp /usr/sbin/dumpe2fs /system/usr/sbin/
 mkdir -p /out
 mv /system/boot/Image /out/Image
 test "$(od -An -tx1 -j56 -N4 /out/Image | tr -d ' ')" = 41524d64

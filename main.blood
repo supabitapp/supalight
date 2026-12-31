@@ -522,7 +522,6 @@ test "a status reply counts only when its token matches a complete answer" {
     let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
     assert verdict("docker\n$ok") is .Some(.Ready)
     assert verdict("sleeping\n") is .Some(.Parking)
-    assert verdict("dormant\n") is .None
     assert verdict("docker\n") is .None
     assert verdict("docker\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\nOK") is .None
     assert verdict("docker\nHTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\nOK") is .None

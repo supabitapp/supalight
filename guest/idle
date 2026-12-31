@@ -1,13 +1,9 @@
 #!/bin/sh
 set -eu
 
-ready() {
-    reply=$(curl --unix-socket /run/docker.sock --max-time 30 -fsS -w '%{http_code}' http://localhost/_ping) || return 1
-    [ "$reply" = OK200 ]
-}
-
 if [ "${1-}" = ready ]; then
-    until [ -S /run/docker.sock ] && ready; do
+    until [ -S /run/docker.sock ] &&
+        [ "$(curl --unix-socket /run/docker.sock --max-time 30 -fsS -w '%{http_code}' http://localhost/_ping)" = OK200 ]; do
         kill -0 "$2"
         sleep .005
     done
