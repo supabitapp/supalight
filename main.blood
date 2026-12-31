@@ -373,7 +373,8 @@ priv fn add_context(config: str, host: str) -> bool needs { std.sys.Fs } fails {
     let directory = "$config/contexts/meta/$CONTEXT"
     if std.sys.Fs.exists("$directory/meta.json")? { return false }
     std.sys.Fs.make_dir_all(directory)?
-    std.sys.write_text("$directory/meta.json", "{\"Name\":\"supalight\",\"Metadata\":{\"Description\":\"Supalight\"},\"Endpoints\":{\"docker\":{\"Host\":\"$host\",\"SkipTLSVerify\":false}}}")?
+    std.sys.write_text("$directory/meta.json.new", "{\"Name\":\"supalight\",\"Metadata\":{\"Description\":\"Supalight\"},\"Endpoints\":{\"docker\":{\"Host\":${std.json.encode(host)},\"SkipTLSVerify\":false}}}")?
+    std.sys.Fs.rename("$directory/meta.json.new", "$directory/meta.json")?
     let chosen = (std.sys.Fs.read_text("$config/config.json") ?? "").contains("\"currentContext\"")
     !chosen && !std.sys.Fs.exists("/var/run/docker.sock")?
 }
@@ -541,10 +542,10 @@ test "the persistent disk is created only once" {
 
 test "the context is added once and chosen only when no other engine is set up" {
     provide { std.sys.MemFs } {
-        let host = "unix:///home/.supalight/docker.sock"
+        let host = "unix:///home/a\"b/.supalight/docker.sock"
         assert add_context("/home/.docker", host)?
         let entry = "/home/.docker/contexts/meta/$CONTEXT/meta.json"
-        assert std.sys.Fs.read_text(entry)?.contains("\"Host\":\"$host\"")
+        assert std.sys.Fs.read_text(entry)?.contains(r#""Host":"unix:///home/a\"b/.supalight/docker.sock""#)
         std.sys.write_text(entry, "edited")?
         assert !add_context("/home/.docker", host)?
         assert std.sys.Fs.read_text(entry)? == "edited"

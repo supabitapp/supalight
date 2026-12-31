@@ -11,7 +11,7 @@ from cycles import NODE
 
 
 GIB = 1 << 30
-NETWORK = "paths-ipv6"
+NETWORK = f"paths-{os.getpid()}"
 SERVER = """
 const http = require("node:http"), crypto = require("node:crypto")
 const block = crypto.randomBytes(64 << 20)
@@ -53,9 +53,9 @@ def serve(name, address, *flags):
         probe.bind((address, 0))
         port = probe.getsockname()[1]
     host = f"[{address}]" if ":" in address else address
-    docker("run", "-d", "--pull=never", "--name", name, *flags, "-p", f"{host}:{port}:9400", NODE, "node", "-e", SERVER)
+    docker("run", "-d", "--pull=never", "--name", f"{NETWORK}-{name}", *flags, "-p", f"{host}:{port}:9400", NODE, "node", "-e", SERVER)
     deadline = time.monotonic() + 30
-    while "ready" not in docker("logs", name):
+    while "ready" not in docker("logs", f"{NETWORK}-{name}"):
         if time.monotonic() > deadline:
             raise RuntimeError(f"{name} did not start")
         time.sleep(0.1)
@@ -65,11 +65,14 @@ def serve(name, address, *flags):
 def download(target):
     buffer = bytearray(GIB)
     view = memoryview(buffer)
-    with socket.create_connection(target) as client:
+    with socket.create_connection(target, timeout=60) as client:
         client.sendall(b"GET /down HTTP/1.1\r\nHost: bench\r\nConnection: close\r\n\r\n")
         head = b""
         while not head.endswith(b"\r\n\r\n"):
-            head += client.recv(1)
+            byte = client.recv(1)
+            if not byte:
+                raise RuntimeError("the server closed before its headers ended")
+            head += byte
         start = time.perf_counter()
         received = 0
         while received < GIB:
@@ -84,7 +87,7 @@ def download(target):
 
 
 def upload(target, payload, digest):
-    with socket.create_connection(target) as client:
+    with socket.create_connection(target, timeout=60) as client:
         start = time.perf_counter()
         client.sendall(b"POST / HTTP/1.1\r\nHost: bench\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % GIB)
         client.sendall(payload)
@@ -139,7 +142,7 @@ def main():
                 print(f"{name} round {trial}: {rate:.0f} connections/s, median {median:.0f} us, p99 {slow:.0f} us, "
                       f"peers seen by the container {sources}", flush=True)
     finally:
-        subprocess.run(["docker", "rm", "-f", *names], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", *(f"{NETWORK}-{name}" for name in names)], capture_output=True)
         docker("network", "rm", NETWORK)
 
 
