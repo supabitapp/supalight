@@ -6,7 +6,8 @@ pub fn main() -> u8 {
         let program = std.os.argv0_bytes() ?? std.bytes.Bytes.new()
         if program.view_of().ends_with("/share") { return share() }
         let args = std.os.args()
-        if args.is_empty() || args[0] == "relay" || args[0] == "abort" { return legacy(args) }
+        if args.is_empty() { return gateway() }
+        if args.len() == 2 && (args[0] == "relay" || args[0] == "abort") { return legacy(args) }
         publish(args)
     }
 }

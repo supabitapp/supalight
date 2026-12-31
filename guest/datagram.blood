@@ -8,8 +8,7 @@ priv const LARGEST: u64 = 65535
 priv const INPUT: u64 = 262144
 priv const BOUND: i32 = 4
 priv const LOCAL: u64 = 0
-priv const CHANNEL: u64 = 1
-priv const SIGNAL: u64 = 2
+priv const CHANNEL: u64 = 2
 priv const FIRST: u64 = 3
 
 @derive(Copy)
@@ -123,7 +122,7 @@ fn datagrams(move poller: std.sys.Poller, channel: i32, target: Address) -> u8 n
         let now = std.sys.Clock.now()
         for event in events {
             let token = event.token.raw
-            if token == SIGNAL { return 0 }
+            if token == STOP { return 0 }
             if token >= FIRST {
                 if !s.reply(token - FIRST, mut data.slice_mut(0, LARGEST), now) { return 0 }
             } else if token == LOCAL {

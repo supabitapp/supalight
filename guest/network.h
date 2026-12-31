@@ -24,11 +24,3 @@ struct sl_datagram {
 };
 
 _Static_assert(sizeof(struct sl_datagram) == 30, "datagram header size");
-
-#ifdef __linux__
-#include <sys/socket.h>
-struct event_base;
-struct sockaddr_in;
-int sl_routes(struct event_base *loop);
-uint16_t sl_route(const struct sockaddr_in *target);
-#endif

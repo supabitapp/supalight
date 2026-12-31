@@ -25,11 +25,11 @@ FROM scratch AS sysroot
 COPY --from=musl /out/ /
 
 FROM base AS network
-RUN apk add --no-cache gcc musl-dev linux-headers libevent-dev nftables-dev json-c-dev
+RUN apk add --no-cache gcc musl-dev linux-headers libevent-dev json-c-dev
 COPY --from=stream stream.h stream_abi.h io.c /
 COPY --from=blood libstream.a /
-COPY network.c network.h routes.c /
-RUN cc -Os -std=c17 -Wall -Wextra -Werror -s -Wl,--gc-sections /network.c /routes.c /io.c /libstream.a -levent_core -lnftables -ljson-c -o /network
+COPY network.c network.h /
+RUN cc -Os -std=c17 -Wall -Wextra -Werror -s -Wl,--gc-sections /network.c /io.c /libstream.a -levent_core -ljson-c -o /network
 
 FROM base AS system
 RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent

@@ -9,6 +9,7 @@ Package {
             "close",
             "connect",
             "getsockname",
+            "getsockopt",
             "listen",
             "open",
             "poll",
@@ -18,9 +19,11 @@ Package {
             "send",
             "sendto",
             "setsockopt",
+            "shutdown",
             "signal",
             "socket",
             "strerror",
+            "umask",
             "write",
         ]
     }

@@ -1,0 +1,153 @@
+namespace supalight.guest
+
+priv const CONTROL: str = "/run/tcp-routes"
+priv const PATIENCE_FOR_REQUEST: u64 = 2000000000
+priv const ROUTES: u64 = 3
+priv const ROUTE: u64 = 4
+priv const BEGIN: u16 = 16
+priv const END: u16 = 17
+priv const ADD: u16 = 0x0a0c
+priv const DELETE: u16 = 0x0a0e
+priv const NESTED: u16 = 0x8000
+priv const REQUEST: u16 = 1
+priv const ACKNOWLEDGE: u16 = 4
+priv const CREATE: u16 = 0x400
+
+@derive(Copy)
+priv struct Route { fd: i32 = -1, reservation: i32 = -1, port: u16 = 0, serial: u64 = 0, wake: u64 = 0 }
+
+struct Routes { rules: i32 = -1, listener: i32 = -1, routes: Vec<Route> = [], serial: u64 = 0 }
+
+priv fn local() -> [u8; 110] {
+    let address: [u8; 110] = [0; 110]
+    address[0] = UNIX.to_u8()
+    std.slice.copy_from(mut address[2..2 + CONTROL.len()], CONTROL)
+    address
+}
+
+priv fn attribute(mut out: std.bytes.Bytes, kind: u16, value: [u8]) {
+    out.push_u16_le((4 + value.len()).to_u16())
+    out.push_u16_le(kind)
+    out.push_bytes(value)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+priv fn command(mut out: std.bytes.Bytes, kind: u16, flags: u16, family: u8, resource: u16, body: [u8]) {
+    out.push_u32_le((20 + body.len()).to_u32())
+    out.push_u16_le(kind)
+    out.push_u16_le(flags)
+    out.push_u64_le(0)
+    out.push_byte(family)
+    out.push_byte(0)
+    out.push_u16_be(resource)
+    out.push_bytes(body)
+}
+
+priv fn Routes.element(s: Routes, port: u16, target: Option<[u8; 8]>) -> bool needs { Linux } {
+    let (key, data, item, list, body, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    attribute(mut key, 1, [(port >> 8).to_u8(), port.to_u8()])
+    attribute(mut item, NESTED | 1, key)
+    if target is .Some(mapped) {
+        attribute(mut data, 1, mapped)
+        attribute(mut item, NESTED | 2, data)
+    }
+    attribute(mut list, NESTED | 1, item)
+    attribute(mut body, 1, "supalight\0")
+    attribute(mut body, 2, "ports\0")
+    attribute(mut body, NESTED | 3, list)
+    command(mut out, BEGIN, REQUEST, 0, 10, [])
+    command(mut out, if target is .Some(_) { ADD } else { DELETE }, if target is .Some(_) { REQUEST | ACKNOWLEDGE | CREATE } else { REQUEST | ACKNOWLEDGE }, INET.to_u8(), 0, body)
+    command(mut out, END, REQUEST, 0, 10, [])
+    if (Linux.send(s.rules, out, 0) ?? 0) != out.len().to_i64() { return false }
+    let reply: [u8; 4096] = [0; 4096]
+    let accepted = false
+    while (try Linux.receive(s.rules, mut reply, DONTWAIT)) is .Ok(size) {
+        if size < 20 || std.bytes.load_u16_le(reply, 4) != 2 || std.bytes.load_u32_le(reply, 16) != 0 { return false }
+        accepted = true
+    }
+    accepted
+}
+
+priv fn Routes.release(mut s: Routes, mut poller: std.sys.Poller, slot: u64) needs { Linux, std.sys.Poll, std.sys.Stdio } {
+    let route = s.routes[slot]
+    if route.port != 0 && !s.element(route.port, .None) { std.sys.Stdio.eprintln("Could not remove route for ${route.port}") }
+    if route.reservation >= 0 { let _ = Linux.close(route.reservation) }
+    std.sys.Poll.deregister(mut poller, route.fd) ?? ()
+    let _ = Linux.close(route.fd)
+    s.routes[slot] = Route {}
+}
+
+priv fn Routes.install(mut s: Routes, slot: u64) -> bool needs { Linux } {
+    let fd = s.routes[slot].fd
+    let target: [u8; 16] = [0; 16]
+    if (Linux.receive(fd, mut target, 0) ?? 0) != 16 || target[0] != INET.to_u8() || target[1] != 0 || (target[2] == 0 && target[3] == 0) { return false }
+    let reserved = Address { size: 16 }
+    reserved.bytes[0] = INET.to_u8()
+    let reservation = Linux.socket(INET.to_i32(), STREAM | CLOEXEC, 0) ?? -1
+    s.routes[slot].reservation = reservation
+    if reservation < 0 || (try Linux.bind(reservation, reserved.bytes, reserved.size)) is .Err(_) ||
+        (try Linux.name(reservation, mut reserved.bytes, mut reserved.size)) is .Err(_) { return false }
+    let port = std.bytes.load_u16_be(reserved.bytes, 2)
+    if !s.element(port, .Some([target[4], target[5], target[6], target[7], target[2], target[3], 0, 0])) { return false }
+    s.routes[slot].port = port
+    s.routes[slot].wake = 0
+    (Linux.send(fd, reserved.bytes[2..4], NOSIGNAL) ?? 0) == 2
+}
+
+fn Routes.open() -> Routes needs { Linux } fails { std.os.Errno } {
+    let rules = Linux.socket(NETLINK, RAW | CLOEXEC, NETFILTER)?
+    let listener = Linux.socket(UNIX.to_i32(), SEQPACKET | CLOEXEC | NONBLOCK, 0)?
+    let _ = Linux.bind(listener, local(), 110)?
+    let _ = Linux.listen(listener, 128)?
+    Routes { rules, listener }
+}
+
+fn Routes.watch(s: Routes, mut poller: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if s.listener >= 0 { std.sys.Poll.register(mut poller, s.listener, std.sys.Token { raw: ROUTES }, interest(READ))? }
+}
+
+fn Routes.turn(mut s: Routes, mut poller: std.sys.Poller, event: std.sys.PollEvent, now: u64) needs { Linux, std.sys.Poll, std.sys.Stdio } {
+    let slot = (event.token.raw & 0xffffffff) >> 4
+    if (event.token.raw & 15) == ROUTE {
+        if slot >= s.routes.len() || s.routes[slot].serial != event.token.raw >> 32 { return }
+        if s.routes[slot].port != 0 || !s.install(slot) { s.release(mut poller, slot) }
+        return
+    }
+    loop {
+        let peer = Address {}
+        let fd = Linux.accept(s.listener, mut peer.bytes, mut peer.size, NONBLOCK | CLOEXEC) ?? -1
+        if fd < 0 { return }
+        let slot = s.routes.find_index { route => route.fd < 0 } ?? s.routes.len()
+        s.serial = s.serial + 1
+        let route = Route { fd, serial: s.serial & 0xffffffff, wake: now + PATIENCE_FOR_REQUEST }
+        if (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: route.serial << 32 | slot << 4 | ROUTE }, interest(READ))) is .Err(_) {
+            let _ = Linux.close(fd)
+            continue
+        }
+        if slot == s.routes.len() { s.routes.push(route) } else { s.routes[slot] = route }
+    }
+}
+
+fn Routes.expire(mut s: Routes, mut poller: std.sys.Poller, now: u64) -> u64 needs { Linux, std.sys.Poll, std.sys.Stdio } {
+    let next = std.u64.MAX
+    for slot in 0..s.routes.len() {
+        let wake = s.routes[slot].wake
+        if wake == 0 { continue }
+        if wake <= now { s.release(mut poller, slot) } else { next = std.num.min(next, wake) }
+    }
+    next
+}
+
+fn route(target: Address) -> u32 needs { Linux } {
+    let fd = Linux.socket(UNIX.to_i32(), SEQPACKET | CLOEXEC, 0) ?? -1
+    if fd < 0 { return 0 }
+    let limit: [u8; 16] = [0; 16]
+    limit[0] = 1
+    let port: [u8; 2] = [0; 2]
+    if (try Linux.set(fd, SOCKET, RECEIVE_TIMEOUT, limit, 16)) is .Err(_) || (try Linux.connect(fd, local(), 110)) is .Err(_) ||
+        (Linux.send(fd, target.bytes[0..16], NOSIGNAL) ?? 0) != 16 || (Linux.receive(fd, mut port, 0) ?? 0) != 2 {
+        let _ = Linux.close(fd)
+        return 0
+    }
+    std.bytes.load_u16_be(port, 0).to_u32()
+}

@@ -1,0 +1,299 @@
+namespace supalight.guest
+
+priv const BUFFER: u64 = 262144
+priv const PATIENCE: u64 = 200000000
+priv const FIRST_DELAY: u64 = 2000000
+priv const LONGEST_DELAY: u64 = 32000000
+priv const READY: u8 = 1
+priv const CONFIRM: u8 = 2
+priv const GATEWAY: u32 = 0xc00002fe
+priv const LISTENERS: u64 = 0
+priv const SIDES: u64 = 2
+priv const CLIENT: u64 = 0
+priv const TARGET: u64 = 1
+
+priv struct Side {
+    fd: i32 = -1
+    watched: u8 = 0
+    ready: bool = true
+    ended: bool = false
+    shut: bool = false
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Open, Connecting, Waiting, Confirming }
+
+@derive(Copy)
+priv struct Link { serial: u64 = 0, stage: Stage = .Open, deadline: u64 = 0, delay: u64 = 0, wake: u64 = 0, timed: bool = false }
+
+struct Proxy {
+    poller: std.sys.Poller
+    target: Address
+    lease: i32 = -1
+    sides: Vec<Side> = []
+    links: Vec<Link> = []
+    free: Vec<u64> = []
+    timed: Vec<u64> = []
+    serial: u64 = 0
+}
+
+fn interest(bits: u8) -> std.sys.Interest {
+    if bits == READ { std.sys.Interest.of(.Readable) } else if bits == WRITE { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable).with(.Writable) }
+}
+
+priv fn quiet(fd: i32) -> bool needs { Linux } {
+    let byte: [u8; 1] = [0]
+    (try Linux.receive(fd, mut byte, PEEK | DONTWAIT)) is .Err(error) && error.code == std.os.EAGAIN
+}
+
+priv fn Proxy.watch(mut s: Proxy, side: u64, wanted: u8) needs { std.sys.Poll } {
+    let held = s.sides[side].watched
+    if held == wanted { return }
+    let fd = s.sides[side].fd
+    let token = std.sys.Token { raw: s.links[side >> 1].serial << 32 | side << 4 | SIDES }
+    if wanted == 0 {
+        std.sys.Poll.deregister(mut s.poller, fd) ?? ()
+    } else if held == 0 {
+        std.sys.Poll.register(mut s.poller, fd, token, interest(wanted)) ?? ()
+    } else {
+        std.sys.Poll.modify(mut s.poller, fd, token, interest(wanted)) ?? ()
+    }
+    s.sides[side].watched = wanted
+}
+
+priv fn Proxy.close(mut s: Proxy, link: u64) needs { Linux, std.sys.Poll } {
+    for side in [link << 1, link << 1 | 1] {
+        if s.sides[side].fd < 0 { continue }
+        s.watch(side, 0)
+        let _ = Linux.close(s.sides[side].fd)
+        s.sides[side] = Side {}
+    }
+    s.links[link] = Link {}
+    s.free.push(link)
+}
+
+priv fn Proxy.wake(mut s: Proxy, link: u64, at: u64) {
+    s.links[link].wake = at
+    if !s.links[link].timed {
+        s.links[link].timed = true
+        s.timed.push(link)
+    }
+}
+
+priv fn Proxy.settle(mut s: Proxy, link: u64) needs { Linux, std.sys.Poll } {
+    let (a, b) = (link << 1, link << 1 | 1)
+    if s.sides[a].ended && s.sides[b].ended && s.sides[a].pending.is_empty() && s.sides[b].pending.is_empty() {
+        return s.close(link)
+    }
+    for side in [a, b] {
+        let peer = side ^ 1
+        let idle = s.sides[side].pending.is_empty()
+        if s.sides[peer].ended && idle && s.sides[side].ready && !s.sides[side].shut {
+            let _ = Linux.shutdown(s.sides[side].fd, 1)
+            s.sides[side].shut = true
+        }
+        let read = !s.sides[side].ended && s.sides[side].ready && s.sides[peer].ready && s.sides[peer].pending.is_empty()
+        s.watch(side, (if read { READ } else { 0 }) | (if idle && s.sides[side].ready { 0 } else { WRITE }))
+    }
+}
+
+priv fn Proxy.flush(mut s: Proxy, side: u64) -> bool needs { Linux } {
+    let fd = s.sides[side].fd
+    if !s.sides[side].ready {
+        let status: [u8; 4] = [0; 4]
+        let size: u32 = 4
+        if (try Linux.get(fd, SOCKET, FAILURE, mut status, mut size)) is .Err(_) || status != [0, 0, 0, 0] { return false }
+        s.sides[side].ready = true
+    }
+    while !s.sides[side].pending.is_empty() {
+        match try Linux.write(fd, s.sides[side].pending) {
+            .Ok(count) => s.sides[side].pending.consume(count.to_u64()),
+            .Err(error) => return blocked(error),
+        }
+    }
+    true
+}
+
+priv fn Proxy.pull(mut s: Proxy, side: u64, mut buffer: [u8]) -> bool needs { Linux } {
+    let size = match try Linux.read(s.sides[side].fd, mut buffer) {
+        .Ok(count) => count.to_u64(),
+        .Err(error) => return blocked(error),
+    }
+    if size == 0 {
+        s.sides[side].ended = true
+        return true
+    }
+    let sent = match try Linux.write(s.sides[side ^ 1].fd, buffer[0..size]) {
+        .Ok(count) => count.to_u64(),
+        .Err(error) => if blocked(error) { 0 } else { return false },
+    }
+    if sent < size { s.sides[side ^ 1].pending.push_bytes(buffer[sent..size]) }
+    true
+}
+
+priv fn Proxy.established(mut s: Proxy, link: u64) needs { Linux, std.sys.Poll } {
+    s.links[link].stage = .Open
+    s.links[link].wake = 0
+    s.sides[link << 1 | TARGET].ready = true
+    if (Linux.write(s.sides[link << 1].fd, [READY]) ?? 0) != 1 { return s.close(link) }
+    s.settle(link)
+}
+
+priv fn Proxy.refused(mut s: Proxy, link: u64, code: i32, now: u64) needs { Linux, std.sys.Poll } {
+    let delay = s.links[link].delay
+    if code != std.os.ECONNREFUSED || delay >= s.links[link].deadline - now { return s.close(link) }
+    let target = link << 1 | TARGET
+    s.watch(target, 0)
+    let _ = Linux.close(s.sides[target].fd)
+    s.sides[target].fd = -1
+    s.links[link].stage = .Waiting
+    if delay < LONGEST_DELAY { s.links[link].delay = delay * 2 }
+    s.wake(link, now + delay)
+}
+
+priv fn Proxy.present(s: Proxy, link: u64, now: u64) -> bool needs { Linux } {
+    now < s.links[link].deadline && quiet(s.lease) && quiet(s.sides[link << 1].fd)
+}
+
+priv fn Proxy.attempt(mut s: Proxy, link: u64, now: u64) needs { Linux, std.sys.Poll } {
+    if !s.present(link, now) { return s.close(link) }
+    let target = link << 1 | TARGET
+    let fd = Linux.socket(s.target.family().to_i32(), STREAM | NONBLOCK, 0) ?? -1
+    if fd < 0 { return s.close(link) }
+    s.sides[target].fd = fd
+    match try Linux.connect(fd, s.target.bytes, s.target.size) {
+        .Ok(_) => s.established(link),
+        .Err(error) => if error.code == std.os.EINPROGRESS {
+            s.links[link].stage = .Connecting
+            s.watch(target, WRITE)
+            s.wake(link, s.links[link].deadline)
+        } else {
+            s.refused(link, error.code, now)
+        },
+    }
+}
+
+priv fn Proxy.advance(mut s: Proxy, link: u64, expired: bool, now: u64) needs { Linux, std.sys.Poll } {
+    let client = s.sides[link << 1].fd
+    match s.links[link].stage {
+        .Open => {},
+        .Connecting => {
+            let status: [u8; 4] = [0; 4]
+            let size: u32 = 4
+            if !s.present(link, now) || expired || (try Linux.get(s.sides[link << 1 | TARGET].fd, SOCKET, FAILURE, mut status, mut size)) is .Err(_) {
+                return s.close(link)
+            }
+            let code = std.bytes.load_u32_le(status, 0).to_i32()
+            if code == 0 { s.established(link) } else { s.refused(link, code, now) }
+        },
+        .Waiting => {
+            if !expired { return }
+            if !s.present(link, now) || (Linux.write(client, [CONFIRM]) ?? 0) != 1 { return s.close(link) }
+            s.links[link].stage = .Confirming
+            s.watch(link << 1, READ)
+            s.wake(link, s.links[link].deadline)
+        },
+        .Confirming => {
+            let reply: [u8; 1] = [0]
+            if expired || (Linux.read(client, mut reply) ?? 0) != 1 || reply[0] != CONFIRM { return s.close(link) }
+            s.watch(link << 1, 0)
+            s.attempt(link, now)
+        },
+    }
+}
+
+priv fn Proxy.turn(mut s: Proxy, event: std.sys.PollEvent, mut buffer: [u8], now: u64) needs { Linux, std.sys.Poll } {
+    let side = (event.token.raw & 0xffffffff) >> 4
+    let link = side >> 1
+    if link >= s.links.len() || s.links[link].serial != event.token.raw >> 32 { return }
+    if s.links[link].stage != .Open { return s.advance(link, false, now) }
+    let broken = event.hangup || event.error
+    if (event.writable || broken) && (s.sides[side].watched & WRITE) != 0 && !s.flush(side) { return s.close(link) }
+    if (event.readable || broken) && (s.sides[side].watched & READ) != 0 && !s.pull(side, mut buffer) { return s.close(link) }
+    s.settle(link)
+}
+
+priv fn Proxy.expire(mut s: Proxy, now: u64) -> u64 needs { Linux, std.sys.Poll } {
+    let next = std.u64.MAX
+    let at: u64 = 0
+    while at < s.timed.len() {
+        let link = s.timed[at]
+        if s.links[link].wake != 0 && s.links[link].wake <= now { s.advance(link, true, now) }
+        let wake = s.links[link].wake
+        if wake == 0 || s.links[link].serial == 0 {
+            s.links[link].timed = false
+            let _ = s.timed.swap_remove(at) ?? 0
+        } else {
+            next = std.num.min(next, wake)
+            at = at + 1
+        }
+    }
+    next
+}
+
+priv fn Proxy.accept(mut s: Proxy, listener: i32, request: Option<[u8; 28]>, now: u64) needs { Linux, std.sys.Poll } {
+    loop {
+        let peer = Address {}
+        let fd = Linux.accept(listener, mut peer.bytes, mut peer.size, NONBLOCK) ?? -1
+        if fd < 0 { return }
+        let greeting = request ?? [0; 28]
+        if request is .Some(_) {
+            let wanted = Address { size: 16 }
+            let found = try Linux.get(fd, 0, ORIGINAL_TARGET, mut wanted.bytes, mut wanted.size)
+            std.slice.copy_from(mut greeting[2..4], wanted.bytes[2..4])
+            if found is .Err(_) || std.bytes.load_u32_be(wanted.bytes, 4) != GATEWAY { let _ = Linux.close(fd); continue }
+        }
+        if peer.family() == VSOCK && !peer.from_host() { let _ = Linux.close(fd); continue }
+        let link = s.free.pop() ?? s.links.len()
+        if link == s.links.len() {
+            s.links.push(Link {})
+            s.sides.push(Side {})
+            s.sides.push(Side {})
+        }
+        s.serial = s.serial + 1
+        s.links[link] = Link { serial: s.serial & 0xffffffff, deadline: now + PATIENCE, delay: FIRST_DELAY }
+        s.sides[link << 1].fd = fd
+        if peer.family() == VSOCK {
+            s.sides[link << 1 | TARGET].ready = false
+            s.attempt(link, now)
+            continue
+        }
+        let target = Linux.socket(s.target.family().to_i32(), STREAM | NONBLOCK, 0) ?? -1
+        if target < 0 { s.close(link); continue }
+        s.sides[link << 1 | TARGET].fd = target
+        if (try Linux.connect(target, s.target.bytes, s.target.size)) is .Err(error) {
+            if error.code != std.os.EINPROGRESS { s.close(link); continue }
+            s.sides[link << 1 | TARGET].ready = false
+        }
+        if request is .Some(_) { s.sides[link << 1 | TARGET].pending.push_bytes(greeting) }
+        s.settle(link)
+    }
+}
+
+fn Proxy.serve(mut s: Proxy, listeners: [i32], request: Option<[u8; 28]>, move routes: Routes) -> u8 needs { Linux, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    for at in 0..listeners.len() {
+        std.sys.Poll.register(mut s.poller, listeners[at], std.sys.Token { raw: at << 4 | LISTENERS }, interest(READ))?
+    }
+    routes.watch(mut s.poller)?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
+    let buffer = std.bytes.Bytes.zeroed(BUFFER)
+    let next = std.u64.MAX
+    loop {
+        let wait: Option<u64> = if next == std.u64.MAX { .None } else { .Some(next - std.num.min(next, std.sys.Clock.now())) }
+        let _ = std.sys.Poll.wait(mut s.poller, mut events, wait)?
+        let now = std.sys.Clock.now()
+        for event in events {
+            let kind = event.token.raw & 15
+            if kind == STOP { return 0 }
+            if kind == LISTENERS {
+                s.accept(listeners[(event.token.raw >> 4)], request, now)
+            } else if kind == SIDES {
+                s.turn(event, mut buffer.slice_mut(0, BUFFER), now)
+            } else {
+                routes.turn(mut s.poller, event, now)
+            }
+        }
+        next = std.num.min(s.expire(now), routes.expire(mut s.poller, now))
+    }
+}
