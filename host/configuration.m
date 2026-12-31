@@ -72,9 +72,8 @@ bool sl_network(VZVirtualMachineConfiguration *config, const uint8_t *text, size
 }
 
 void sl_linux(VZVirtualMachineConfiguration *config, const uint8_t *kernel, size_t kernelSize,
-              const uint8_t *initrd, size_t initrdSize, const uint8_t *commandLine, size_t commandLineSize) {
+              const uint8_t *commandLine, size_t commandLineSize) {
     VZLinuxBootLoader *loader = [[VZLinuxBootLoader alloc] initWithKernelURL:file(kernel, kernelSize)];
-    loader.initialRamdiskURL = file(initrd, initrdSize);
     loader.commandLine = sl_text(commandLine, commandLineSize);
     config.bootLoader = loader;
     config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];

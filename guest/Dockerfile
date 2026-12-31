@@ -38,9 +38,8 @@ COPY inittab rosetta.json /etc/
 COPY --chmod=755 boot shutdown lease idle /sbin/
 
 FROM base AS builder
-RUN apk add --no-cache busybox-static e2fsprogs e2fsprogs-extra cpio gzip
+RUN apk add --no-cache e2fsprogs e2fsprogs-extra
 COPY --from=system / /system/
-COPY --chmod=755 init /early/init
 COPY assemble /assemble
 RUN sh /assemble
 

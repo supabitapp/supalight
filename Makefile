@@ -20,7 +20,7 @@ guest: .build/guest/.ready
 	mkdir -p $(@D)
 	docker buildx build --platform linux/arm64 --build-context stream=stream --build-context blood=.build/stream/linux \
 		--output type=local,dest=$(@D)/../export guest
-	cd $(@D) && mv ../export/Image ../export/initrd ../export/system.ext4 .
+	cd $(@D) && mv ../export/Image ../export/system.ext4 .
 	touch $@
 
 test: host
@@ -121,8 +121,8 @@ bundle: .build/$(BUNDLE).tar.gz
 	rm -rf .build/$(BUNDLE) .build/$(BUNDLE).check
 	mkdir -p .build/$(BUNDLE)/guest .build/$(BUNDLE).check
 	cp .build/supalight .build/supalight-vm .build/$(BUNDLE)/
-	cp .build/guest/Image .build/guest/initrd .build/guest/system.ext4 .build/$(BUNDLE)/guest/
-	cd .build/$(BUNDLE) && shasum -a 256 supalight supalight-vm guest/Image guest/initrd guest/system.ext4 > SHA256SUMS
+	cp .build/guest/Image .build/guest/system.ext4 .build/$(BUNDLE)/guest/
+	cd .build/$(BUNDLE) && shasum -a 256 supalight supalight-vm guest/Image guest/system.ext4 > SHA256SUMS
 	tar -C .build -czf $@.tmp $(BUNDLE)
 	tar -C .build/$(BUNDLE).check -xzf $@.tmp
 	cd .build/$(BUNDLE).check/$(BUNDLE) && shasum -a 256 -c SHA256SUMS && codesign --verify --strict supalight-vm

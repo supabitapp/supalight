@@ -241,7 +241,7 @@ Every build boots the same kernel. The [guest build](guest/Dockerfile) compiles 
 | BTF | Missing. The kernel has no debug information, so `/sys/kernel/btf` does not exist. |
 | Module signing | The build signs nothing and the kernel has no signing key. It loads unsigned modules and marks itself tainted. |
 
-The kernel also omits 32-bit ARM programs and KVM. The block and ext4 drivers are built in, so the initrd carries no modules. External modules need a build that matches this release and its symbol versions.
+The kernel also omits 32-bit ARM programs and KVM. The block and ext4 drivers are built in, so the kernel mounts the system disk itself and boots without an initrd. External modules need a build that matches this release and its symbol versions.
 
 Alpine updates do not update this kernel. For a security fix, change the Linux version and checksum in the guest build, review the new configuration defaults and rerun `make smoke`. The build fails if the resolved configuration drops a line of the requested one, and it prints the resolved configuration's SHA-256.
 

@@ -1,14 +1,9 @@
 set -eu
 cp /usr/sbin/dumpe2fs /system/usr/sbin/
-mkdir -p /out /early/bin /early/dev /early/proc /early/sys /early/root
-cp /bin/busybox.static /early/bin/busybox
-for applet in sh mount umount seq sleep switch_root; do
-    ln -s busybox "/early/bin/$applet"
-done
+mkdir -p /out
 mv /system/boot/Image /out/Image
 test "$(od -An -tx1 -j56 -N4 /out/Image | tr -d ' ')" = 41524d64
 rm -rf /system/boot
-(cd /early && find . | cpio -o -H newc | gzip -1 >/out/initrd)
 ln -sf /run/resolv.conf /system/etc/resolv.conf
 mkdir -p /system/var/lib /system/run /system/sys /system/proc /system/dev /system/rosetta /system/mnt/share
 truncate -s 384M /out/system.ext4

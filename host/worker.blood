@@ -13,7 +13,7 @@ priv struct Class { priv raw: u64 }
 priv struct Configuration { priv raw: u64 }
 
 priv const ROSETTA_INSTALLED: i64 = 2
-priv const BOOT: str = "console=hvc0 loglevel=4 panic=-1 swiotlb=512 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1"
+priv const BOOT: str = "console=hvc0 root=/dev/vda ro rootfstype=ext4 rootwait loglevel=4 panic=-1 swiotlb=512 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1"
 
 priv extern service Virtualization {
     fn pool() -> Pool = "objc_autoreleasePoolPush"
@@ -31,7 +31,7 @@ priv extern service Virtualization {
     fn add_disk(config: Configuration, image: [u8], writable: bool, full_sync: bool) -> bool = "sl_disk"
     fn random_address(mut text: [u8]) -> u64 = "sl_address"
     fn add_network(config: Configuration, address: [u8]) -> bool = "sl_network"
-    fn boot_linux(config: Configuration, kernel: [u8], initrd: [u8], command_line: [u8]) = "sl_linux"
+    fn boot_linux(config: Configuration, kernel: [u8], command_line: [u8]) = "sl_linux"
     fn validate(config: Configuration) -> bool = "sl_validate"
 }
 
@@ -102,7 +102,7 @@ priv fn configure(config: Configuration, settings: Settings, guest: str) -> bool
         std.sys.Stdio.eprintln("VM configuration: Invalid MAC address in $path")
         return false
     }
-    Virtualization.boot_linux(config, "$guest/Image", "$guest/initrd", command_line(settings, rosetta))
+    Virtualization.boot_linux(config, "$guest/Image", command_line(settings, rosetta))
     Virtualization.validate(config)
 }
 
