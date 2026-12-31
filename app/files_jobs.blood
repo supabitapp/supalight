@@ -1,7 +1,7 @@
 namespace supalight.app
 
 priv const FILE_LIST: str = r#"cd -- "$1" || exit 1
-set -- * .*
+set -- * .[!.]* ..?*
 for f do
   if [ -L "$f" ]; then
     if [ -d "$f" ]; then k=D; elif [ -f "$f" ]; then k=F; else k=o; fi
@@ -9,7 +9,6 @@ for f do
   elif [ -f "$f" ]; then k=f
   elif [ -e "$f" ]; then k=o
   else continue; fi
-  case $f in .|..) continue;; esac
   printf '%s%s\0' "$k" "$f"
 done
 printf '\0'

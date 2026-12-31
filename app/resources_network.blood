@@ -51,7 +51,7 @@ pub struct Network {
     links: Option<NetworkLinks> = .None
 }
 
-@derive(Copy) pub enum NetworkHold { BuiltIn, Managed, Deleting, Connected, Project { count: u64 }, Free }
+pub enum NetworkHold { BuiltIn, Managed, Deleting, Connected, Stopped { name: str }, Project { count: u64 }, Free }
 
 pub fn Network.removable(n: Network) -> bool { n.scope == "local" && n.name != "bridge" && n.name != "none" && n.name != "host" }
 
@@ -104,7 +104,6 @@ fn receive_networks(mut s: State, body: [u8]) {
     s.networks = move list
     if !std.slice.any(s.networks, { n => n.id == s.network_id }) {
         s.network_id = ""
-        s.members.clear()
     }
 }
 
@@ -121,7 +120,6 @@ fn receive_network_links(mut s: State, id: str, body: [u8]) {
         }
     }
     members.sort_by({ (a: NetworkMember, b: NetworkMember) -> std.Ordering => a.name.cmp(b.name) })
-    if s.network_id == id { s.members = if members.is_empty() { ["No containers connected"] } else { ["${m.name}  ${m.address}" for m in members] } }
     let .Some(at) = std.slice.find_index(s.networks, { n => n.id == id }) else { return }
     s.networks[at].links = .Some(NetworkLinks { at: s.now, members: move members })
 }
@@ -131,17 +129,27 @@ fn State.connected(s: State, n: Network) -> Vec<NetworkMember> {
     [m.clone() for m in links.members if std.slice.any(s.containers, { c => c.id == m.id && c.running() })]
 }
 
+priv fn Container.attached(c: Container, n: Network) -> bool {
+    let .Some(settings) = c.memberships else { return false }
+    let .Some(networks) = settings.networks else { return false }
+    let .Some(endpoint) = networks.get_view(n.name) else { return false }
+    match endpoint { .Some(link) => link.id == "" || link.id == n.id, .None => true }
+}
+
 fn State.network_hold(s: State, n: Network) -> NetworkHold {
     if !n.removable() { return if n.scope == "local" { .BuiltIn } else { .Managed } }
     if s.busy(n.id) { return .Deleting }
     if !s.connected(n).is_empty() { return .Connected }
+    for c in s.containers {
+        if c.attached(n) { return if c.running() { .Connected } else { .Stopped { name: c.name() } } }
+    }
     let count: u64 = 0
     if n.project != "" { for c in s.containers { if c.project() == n.project { count += 1 } } }
     if count > 0 { .Project { count } } else { .Free }
 }
 
 priv fn NetworkHold.label(hold: NetworkHold) -> str {
-    match hold { .BuiltIn => "Built in", .Managed => "Managed", .Deleting => "Deleting…", .Connected | .Project { .. } => "In use", .Free => "" }
+    match hold { .BuiltIn => "Built in", .Managed => "Managed", .Deleting => "Deleting…", .Connected | .Stopped { .. } | .Project { .. } => "In use", .Free => "" }
 }
 
 priv fn NetworkHold.reason(hold: NetworkHold, n: Network) -> str {
@@ -150,6 +158,7 @@ priv fn NetworkHold.reason(hold: NetworkHold, n: Network) -> str {
         .Managed => "A swarm manages this network. Change it with the Docker command line."
         .Deleting => "Deleting this network…"
         .Connected => "To delete this network, disconnect or delete its containers first."
+        .Stopped { name } => "$name needs this network to start again."
         .Project { count } => "To delete this network, delete the ${counted(count, "container")} in ${n.project} first. Stopped containers need it to start again."
         .Free => "Stopped containers that use this network cannot start after you delete it."
     }

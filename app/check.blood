@@ -80,6 +80,11 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         until(mut s, mut child, "engine started and containers listed") { s => s.loaded }?
         let .Some(web) = named(s, "shop-web-1") else { fail Unmet { step: "find shop-web-1", problem: "missing" } }
         until(mut s, mut child, "compose project running") { s => is_running(s, "shop-web-1") && is_running(s, "shop-db-1") }?
+        let listing = std.sys.command("/usr/bin/env")
+        listing.args = ["docker"]
+        listing.args.append_cloned(supalight.app.file_args("shop-db-1", .Shell, .List { path: "/data" }, 0, ""))
+        let entries = supalight.app.file_entries(std.sys.Process.run(listing)?.stdout)
+        assert std.slice.any(entries, { e => e.name == ".example" && e.size == .Some(7) && e.modified > 0 })
         supalight.app.update(mut s, .Project { name: "shop", logs: true }, mut child)
         until(mut s, mut child, "combined logs include both services") { s =>
             std.slice.any(s.logs, { line => line.contains("Database ready") }) && std.slice.any(s.logs, { line => line.contains("GET / 200") })
@@ -149,10 +154,15 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         supalight.app.update(mut s, .Dismiss, mut child)
         supalight.app.update(mut s, .Show { section: .Networks }, mut child)
         until(mut s, mut child, "network list loaded") { s => std.slice.any(s.networks, { n => n.name == "shop_default" }) }?
+        let .Some(job_net) = std.slice.find_index(s.networks, { n => n.name == "job-net" }) else { fail Unmet { step: "find job-net", problem: "missing" } }
+        supalight.app.update(mut s, .Ask { target: .Network { id: s.networks[job_net].id.clone(), name: "job-net" } }, mut child)
+        assert s.asking.is_none()
         let network = ""
         for n in s.networks { if n.name == "shop_default" { network = n.id.clone() } }
         supalight.app.update(mut s, .InspectNetwork { id: move network }, mut child)
-        until(mut s, mut child, "network members loaded") { s => std.slice.any(s.members, { text => text.contains("shop-web-1") }) }?
+        until(mut s, mut child, "network members loaded") { s =>
+            std.slice.any(s.networks, { n => n.id == s.network_id && n.links is .Some(links) && std.slice.any(links.members, { m => m.name == "shop-web-1" && m.address != "" }) })
+        }?
         supalight.app.update(mut s, .Input { field: .Network, text: "app-check" }, mut child)
         supalight.app.update(mut s, .AddNetwork, mut child)
         until(mut s, mut child, "created bridge") { s => std.slice.any(s.networks, { n => n.name == "app-check" }) }?

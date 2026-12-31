@@ -32,12 +32,12 @@ The Files tab also works with stopped containers and images without a shell. In 
 These controls are available when you [build from source](development.md#build). The 0.2.0 download includes the five container tabs above.
 
 - **Containers** → click a Compose project name. Start or stop its services, open a container, or choose **Combined logs** to follow messages from multiple services in time order. Each line identifies its source.
-- **Images** → click an image to see its configuration and layers. **History** shows the build steps. **Run** creates a container using the image’s default command. Leave the name blank for an automatic name. To publish a TCP port on this Mac only, enter the Mac port and the port the server listens on inside the container.
+- **Images** → click an image to see its configuration and layers. **History** shows the build steps. **Run** creates a container using the image’s default command. Leave the name blank for an automatic name. To publish a TCP port on this Mac only, choose a Mac port from 1024 to 65535 and enter the port the server listens on inside the container.
 - **Volumes** → open a volume, then choose **Browse files**. You can preview text files up to 1 MB and download individual files, even if no container uses the volume. Supalight mounts the volume read-only in a temporary container without network access.
-- **Networks** (**⌘4**) → expand a network to see connected containers and their addresses. Create a bridge by name or remove an unused network. Docker keeps the built-in networks.
+- **Networks** (**⌘4**) → expand a network to see connected containers and their addresses. Create a bridge by name or remove an unused network. Supalight keeps built-in networks and networks that stopped containers need to start again.
 - **Disk usage** (**⌘5**) → compare image layers, containers, volumes and build cache. Confirm each cleanup separately. Removing dangling images leaves tagged images in place. Clearing unused build cache can slow the next build. Neither action removes volumes.
 
-The menu bar shows the running container count. Use its menu to open Supalight or start and stop the engine. Stopping the engine interrupts running containers.
+While Supalight is open, its menu bar icon shows the running container count. Use its menu to open Supalight or start and stop the engine. Stopping the engine interrupts running containers.
 
 ## Docker CLI and context
 
@@ -115,7 +115,7 @@ The VM returns memory and unused disk space to macOS on sleep or shutdown. Image
 
 ## Settings
 
-In a build from source, press **⌘,** to save CPU, memory and disk sync preferences for both the app and the CLI. Run `supalight settings` to see which values will apply, or `supalight settings reset` to clear saved preferences. Environment variables take precedence.
+In a build from source, press **⌘,** to save CPU, memory and disk sync preferences for both the app and the CLI. The data disk section shows space in use and the maximum size. It does not resize the disk. Run `supalight settings` to see which values will apply, or `supalight settings reset` to clear saved preferences. Environment variables take precedence.
 
 Running and sleeping instances keep their startup values. Stop and start the engine to apply a change. For example, to set a 4 GiB memory limit for one start, run
 

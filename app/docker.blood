@@ -20,6 +20,12 @@ pub struct Labels {
 }
 
 @derive(std.Json)
+pub struct NetworkRef { @std.Json(rename: "NetworkID") id: str = "" }
+
+@derive(std.Json)
+pub struct Memberships { @std.Json(rename: "Networks") networks: Option<Map<str, Option<NetworkRef>>> = .None }
+
+@derive(std.Json)
 pub struct Container {
     @std.Json(rename: "Id") id: str
     @std.Json(rename: "Names") names: Option<Vec<str>> = .None
@@ -30,6 +36,7 @@ pub struct Container {
     @std.Json(rename: "Ports") ports: Option<Vec<Port>> = .None
     @std.Json(rename: "Mounts") mounts: Option<Vec<Mount>> = .None
     @std.Json(rename: "Labels") labels: Option<Labels> = .None
+    @std.Json(rename: "NetworkSettings") memberships: Option<Memberships> = .None
 }
 
 @derive(std.Json)

@@ -66,3 +66,13 @@ test "a late resource failure cannot replace the current screen or its error" {
     assert !s.receive(.ProjectLogs { project: "shop", id: "removed" }, refused)
     assert s.logs.is_empty() && s.problem == "existing"
 }
+
+test "a network gaining a member cancels a pending deletion" {
+    let s = preview.sample(false)
+    s.section = .Networks
+    s.receive(.Networks, preview.answer(r#"[{"Id":"test","Name":"test","Scope":"local","Driver":"bridge"}]"#))
+    s.network_id = "test"
+    s.asking = .Some(.Network { id: "test", name: "test" })
+    assert s.receive(.NetworkInfo { id: "test" }, preview.answer(r#"{"Containers":{"api":{"Name":"shop-api-1"}}}"#))
+    assert s.asking.is_none()
+}

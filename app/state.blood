@@ -107,7 +107,6 @@ pub struct State {
     network_name: str = ""
     network_id: str = ""
     networks: Vec<Network> = []
-    members: Vec<str> = []
     disk: Option<DiskSummary> = .None
     cleanup: str = ""
     preferences: Preferences = Preferences {}
@@ -166,12 +165,12 @@ pub fn State.asks(s: State, purpose: Purpose) -> bool { std.slice.any(s.calls, {
 
 pub fn State.busy(s: State, id: str) -> bool { std.slice.any(s.calls, { c => c.purpose is .Change { id: changing, .. } && changing == id }) }
 
-priv fn State.has(s: State, target: Target) -> bool {
+fn State.has(s: State, target: Target) -> bool {
     match target {
         .Containers { ids, .. } => std.slice.all(ids, { id => std.slice.any(s.containers, { c => c.id == id }) })
         .Image { id, .. } => std.slice.any(s.images, { i => i.id == id })
         .Prune { .. } => s.section == .Storage
-        .Network { id, .. } => std.slice.any(s.networks, { n => n.id == id && n.removable() })
+        .Network { id, .. } => std.slice.any(s.networks, { n => n.id == id && s.network_hold(n) is .Free })
         .Volume { name, made } => std.slice.any(s.volumes, { v => v.name == name && v.created == made })
     }
 }
@@ -257,7 +256,7 @@ pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
         }
         .Change { .. } => {}
     }
-    if purpose.lists() && s.asking is .Some(target) && !s.has(target) { s.asking = .None }
+    if (purpose.lists() || purpose is .NetworkInfo { .. }) && s.asking is .Some(target) && !s.has(target) { s.asking = .None }
     reply.status < 400
 }
 

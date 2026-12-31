@@ -27,13 +27,14 @@ services:
     stop_grace_period: 0s
   db:
     image: alpine:3.23
-    command: sh -c 'echo "Database ready"; exec sleep 100000'
+    command: sh -c 'echo sample >/data/.example; echo "Database ready"; exec sleep 100000'
     stop_grace_period: 0s
     volumes: ["orders:/data"]
 volumes: { orders: {} }
 YAML
 docker compose -f "$project/compose.yaml" up -d --quiet-pull
-docker run --name one-off alpine:3.23 true
+docker network create job-net >/dev/null
+docker run --network job-net --name one-off alpine:3.23 true
 docker volume create scratch >/dev/null
 docker run --rm -v scratch:/data alpine:3.23 sh -c 'mkdir /data/folder; echo sample >/data/folder/test.txt'
 fixture=$(docker create python:3.14-alpine python -m http.server 8000)

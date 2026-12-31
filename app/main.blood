@@ -151,7 +151,6 @@ priv fn settle(mut s: State, mut child: Option<std.sys.IoChild>) needs { std.os.
             s.volumes.clear()
             s.networks.clear()
             s.network_id = ""
-            s.members.clear()
             s.disk = .None
             s.cleanup = ""
             s.reset_detail(.None, .Logs)
@@ -202,14 +201,13 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
         .Input { field: .Network, text } => s.network_name = move text
         .ReloadResources => reload_resources(mut s)
         .AddNetwork => {
-            if valid_name(s.network_name) {
+            if s.network_name != "" && s.network_issue() == "" {
                 let name = s.network_name.clone()
                 order(mut s, .AddNetwork { name: move name })
             }
         }
         .InspectNetwork { id } => {
             s.network_id = if s.network_id == id { "" } else { id.clone() }
-            s.members.clear()
             if s.network_id != "" { order(mut s, .NetworkInfo { id: move id }) }
         }
         .Input { field, text } => {
@@ -262,7 +260,10 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
             let verb = match act { .Start => "start", .Stop => "stop", .Restart => "restart" }
             for id in ids { change(mut s, id, "POST", "/containers/$id/$verb") }
         }
-        .Ask { target } => s.asking = .Some(move target)
+        .Ask { target } => {
+            if target is .Network { .. } && !s.has(target) { return }
+            s.asking = .Some(move target)
+        }
         .Delete => {
             s.problem = ""
             match std.mem.replace(mut s.asking, .None) {
@@ -325,10 +326,11 @@ priv fn setup() -> str needs { std.sys.Process } {
     let .Some(path) = move script else { return "The app is incomplete. Install it again." }
     let command = std.sys.command(path)
     command.args = ["offer"]
-    let output: Option<std.sys.Output> = try std.sys.Process.run(command)
+    let output: Option<std.sys.Output> = try std.sys.Process.run_status(command)
     if output is .Some(result) {
         if result.status == .Code(0) { return "" }
-        return std.text.from_utf8_lossy(result.stderr).trim()
+        let reason = std.text.from_utf8_lossy(result.stderr).trim()
+        if reason != "" { return reason }
     }
     "Could not install the command-line tools. Reopen Supalight to try again."
 }

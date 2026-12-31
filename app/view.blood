@@ -189,7 +189,7 @@ fn confirm(s: State, l: Look, mut v: ui.View<Msg>) {
         .Containers { .. } => "Data outside volumes is lost."
         .Image { .. } => "You can pull or build it again."
         .Volume { .. } => "Everything stored in it is lost."
-        .Network { .. } => "Docker refuses to delete a network with connected containers."
+        .Network { .. } => "Stopped containers that use this network may fail to start."
         .Prune { cache } => if cache { "Unused build cache will be removed. Future builds may take longer." } else { "Only untagged images unused by containers will be removed. Volumes stay intact." }
     }
     ui.kit.dialog(mut v, "confirm", true, "Delete $what?", l.theme, .Dismiss) { mut v =>

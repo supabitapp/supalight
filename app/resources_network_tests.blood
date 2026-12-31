@@ -66,6 +66,16 @@ test "containers that stopped since the check are no longer connected" {
     assert desk.says("networks/zebra/details/reason").contains("Stopped containers")
 }
 
+test "a stopped container can still need a user network without a live endpoint" {
+    let s = network_state()
+    s.receive(.Containers, preview.answer(r#"[{"Id":"job","Names":["/worker"],"State":"exited","NetworkSettings":{"Networks":{"zebra":{"NetworkID":""}}}}]"#))
+    assert resource_desk(s).place("networks/zebra/row/delete").is_none()
+    s.network_id = "zebra"
+    assert resource_desk(s).says("networks/zebra/details/reason").contains("worker needs")
+    s.receive(.Containers, preview.answer(r#"[{"Id":"job","State":"exited","NetworkSettings":{"Networks":{"zebra":{"NetworkID":"other"}}}}]"#))
+    assert resource_desk(s).place("networks/zebra/row/delete").is_some()
+}
+
 test "membership tells loading, failure and an older check apart" {
     let s = network_state()
     s.network_id = "zebra"
@@ -86,7 +96,7 @@ test "an unreadable list keeps the known networks and a deleted one closes" {
     s.receive(.Networks, preview.answer("not json"))
     assert s.problem.contains("networks") && s.networks.len() == 5 && s.network_id == "zebra"
     s.receive(.Networks, preview.answer(r#"[{"Name":"zebra","Id":"another","Scope":"local"}]"#))
-    assert s.network_id == "" && s.members.is_empty()
+    assert s.network_id == "" && s.networks[0].links.is_none()
     s.networks.clear()
     let sent = resource_press(s, "empty/action")
     assert sent.len() == 1 && sent[0] is .ReloadResources
