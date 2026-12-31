@@ -40,9 +40,9 @@ priv fn screen(name: str, dark: bool) -> supalight.app.State {
     if name == "empty" { s.containers.clear() }
     if name == "stopped" { s.engine = .Stopped }
     if name == "failed" { s.engine = .Failed { reason: "Host callback port 3000 is not valid. Fix SUPALIGHT_HOST_PORTS and start again." } }
-    if name == "starting" { s.engine = .Starting; s.waiting = true; s.loaded = false }
+    if name == "starting" { s.engine = .Starting; s.loaded = false }
     if name == "problem" { s.problem = "conflict: unable to delete postgres:18 (must be forced) - container 3 is using its referenced image" }
-    if name == "confirm" { s.asking = .Some(supalight.app.Target { kind: .Container, ids: ["1", "2", "3"], name: "shop" }) }
+    if name == "confirm" { s.asking = .Some(.Containers { ids: ["1", "2", "3"], name: "shop" }) }
     if name == "logs" {
         s.open = .Some("1")
         s.logs_rev = 1

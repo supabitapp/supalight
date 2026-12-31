@@ -6,7 +6,7 @@ priv fn turn(mut s: supalight.app.State, mut child: Option<std.sys.IoChild>) nee
     let ready: Vec<i32> = []
     for c in s.calls { ready.push(c.fd) }
     for fd in ready { supalight.app.update(mut s, .Ready { fd }, mut child) }
-    if s.waiting { supalight.app.update(mut s, .Tick, mut child) }
+    if s.waiting() { supalight.app.update(mut s, .Tick, mut child) }
 }
 
 priv fn until(mut s: supalight.app.State, mut child: Option<std.sys.IoChild>, step: str, met: |supalight.app.State| -> bool) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.desktop.Host } fails { Unmet } {
@@ -33,7 +33,7 @@ priv fn named(s: supalight.app.State, name: str) -> Option<supalight.app.Contain
 priv fn scratch(s: supalight.app.State) -> supalight.app.Target {
     let made = ""
     for v in s.volumes { if v.name == "scratch" { made = v.created.clone() } }
-    supalight.app.Target { kind: .Volume, ids: ["scratch"], name: "scratch", made }
+    .Volume { name: "scratch", made }
 }
 
 priv fn is_running(s: supalight.app.State, name: str) -> bool { match named(s, name) { .Some(c) => c.running(), .None => false } }
@@ -61,7 +61,7 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         until(mut s, mut child, "images listed") { s => s.images.len() >= 3 }?
         let used = ""
         for i in s.images { if i.name() == "alpine:3.23" { used = i.id.clone() } }
-        supalight.app.update(mut s, .Ask { target: supalight.app.Target { kind: .Image, ids: [used.clone()], name: "alpine:3.23" } }, mut child)
+        supalight.app.update(mut s, .Ask { target: .Image { id: used.clone(), name: "alpine:3.23" } }, mut child)
         supalight.app.update(mut s, .Delete, mut child)
         until(mut s, mut child, "deleting an image in use is refused") { s => s.problem.contains("container") }?
         supalight.app.update(mut s, .Dismiss, mut child)
@@ -80,7 +80,7 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         until(mut s, mut child, "volume deleted") { s => s.volumes.len() == 1 }?
         supalight.app.update(mut s, .Show { section: .Containers }, mut child)
         let .Some(job) = named(s, "one-off") else { fail Unmet { step: "find one-off", problem: "missing" } }
-        supalight.app.update(mut s, .Ask { target: supalight.app.Target { kind: .Container, ids: [job.id.clone()], name: "one-off" } }, mut child)
+        supalight.app.update(mut s, .Ask { target: .Containers { ids: [job.id.clone()], name: "one-off" } }, mut child)
         supalight.app.update(mut s, .Delete, mut child)
         until(mut s, mut child, "container deleted") { s => named(s, "one-off").is_none() }?
         assert s.problem == ""
@@ -91,7 +91,7 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         supalight.app.update(mut s, .Power, mut child)
         until(mut s, mut child, "engine stopped again") { s => s.engine is .Stopped }?
         s.home = "/dev/null/nowhere"
-        supalight.app.begin(mut s, mut child)
+        supalight.app.update(mut s, .Power, mut child)
         until(mut s, mut child, "a refused start says why") { s => s.engine is .Failed { reason } && reason != "" }?
         0
     }
