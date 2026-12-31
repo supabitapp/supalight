@@ -1,0 +1,138 @@
+namespace supalight.app
+
+priv const NETWORKS: str = r#"[
+{"Name":"host","Id":"host","Scope":"local","Driver":"host","IPAM":{"Config":null},"Labels":{}},
+{"Name":"zebra","Id":"zebra","Scope":"local","Driver":"bridge","IPAM":{"Config":[{"Subnet":"172.20.0.0/16","Gateway":"172.20.0.1"}]},"Labels":null},
+{"Name":"bridge","Id":"bridge","Scope":"local","Driver":"bridge","IPAM":{"Config":[{"Subnet":"172.17.0.0/16","Gateway":"172.17.0.1"}]}},
+{"Name":"ingress","Id":"ingress","Scope":"swarm","Driver":"overlay"},
+{"Name":"wiki_default","Id":"wiki","Scope":"local","Driver":"bridge","Labels":{"com.docker.compose.project":"wiki"}}
+]"#
+
+priv const LINKED: str = r#"{"Containers":{"redis":{"Name":"redis-cache","IPv4Address":"172.20.0.3/16"},"api":{"Name":"shop-api-1","IPv4Address":"","IPv6Address":"fd00:1234:5678:9abc:def0:1234:5678:2/112"}}}"#
+
+priv fn network_state() -> State {
+    let s = preview.sample(true)
+    s.section = .Networks
+    s.receive(.Networks, preview.answer(NETWORKS))
+    s
+}
+
+priv fn opened_network(id: str, body: str) -> State {
+    let s = network_state()
+    s.network_id = id.clone()
+    s.receive(.NetworkInfo { id: id.clone() }, preview.answer(body))
+    s
+}
+
+test "networks you made come first and the search narrows them" {
+    let s = network_state()
+    assert [n.name.clone() for n in s.networks] == ["wiki_default", "zebra", "bridge", "host", "ingress"]
+    s.listing.search = .Some(ListSearch { section: .Networks, query: "172.20" })
+    let desk = resource_desk(s)
+    assert desk.place("networks/zebra").is_some() && desk.place("networks/bridge").is_none()
+    assert desk.says("heading/note").contains("1 of 5")
+}
+
+test "only a network that nothing needs offers deletion" {
+    let s = network_state()
+    let desk = resource_desk(s)
+    let sent = resource_press(s, "networks/zebra/row/delete")
+    assert sent.len() == 1 && sent[0] is .Ask { target } && target is .Network { id, name } && id == "zebra" && name == "zebra"
+    for held in ["bridge", "host", "ingress", "wiki"] { assert desk.place("networks/$held/row/delete").is_none() }
+    s.containers.retain({ c => c.project() != "wiki" })
+    assert resource_desk(s).place("networks/wiki/row/delete").is_some()
+    s.calls.push(waiting_on(.Change { id: "zebra", method: "DELETE", path: "/networks/zebra" }))
+    assert resource_desk(s).place("networks/zebra/row/delete").is_none()
+}
+
+test "a connected network explains why it stays" {
+    let s = opened_network("zebra", LINKED)
+    let desk = resource_desk(s)
+    assert desk.place("networks/zebra/row/delete").is_none()
+    assert desk.says("networks/zebra/details/reason").contains("disconnect or delete its containers")
+    assert desk.says("networks/zebra/details/member-redis/address").contains("172.20.0.3,")
+    assert desk.says("networks/zebra/row").contains("expanded")
+    let copied = resource_press(s, "networks/zebra/details/member-api/copy")
+    assert copied.len() == 1 && copied[0] is .Copy { text } && text == "fd00:1234:5678:9abc:def0:1234:5678:2"
+}
+
+test "containers that stopped since the check are no longer connected" {
+    let s = opened_network("zebra", LINKED)
+    s.receive(.Containers, preview.answer(r#"[{"Id":"redis","State":"exited"}]"#))
+    let desk = resource_desk(s)
+    assert desk.place("networks/zebra/details/member-redis").is_none() && desk.place("networks/zebra/details/member-api").is_none()
+    assert desk.says("networks/zebra/details/state").contains("No running container")
+    assert desk.place("networks/zebra/row/delete").is_some()
+    assert desk.says("networks/zebra/details/reason").contains("Stopped containers")
+}
+
+test "membership tells loading, failure and an older check apart" {
+    let s = network_state()
+    s.network_id = "zebra"
+    s.calls.push(waiting_on(.NetworkInfo { id: "zebra" }))
+    assert resource_desk(s).says("networks/zebra/details/state").contains("Loading")
+    s.calls.clear()
+    s.receive(.NetworkInfo { id: "zebra" }, refusal("network zebra not found"))
+    assert s.problem == "network zebra not found"
+    assert resource_desk(s).says("networks/zebra/details/state").contains("Could not load")
+    s.receive(.NetworkInfo { id: "zebra" }, preview.answer(LINKED))
+    s.now += 180
+    s.receive(.Networks, preview.answer(NETWORKS))
+    assert resource_desk(s).says("networks/zebra/details/members/at").contains("3 minutes ago")
+}
+
+test "an unreadable list keeps the known networks and a deleted one closes" {
+    let s = opened_network("zebra", LINKED)
+    s.receive(.Networks, preview.answer("not json"))
+    assert s.problem.contains("networks") && s.networks.len() == 5 && s.network_id == "zebra"
+    s.receive(.Networks, preview.answer(r#"[{"Name":"zebra","Id":"another","Scope":"local"}]"#))
+    assert s.network_id == "" && s.members.is_empty()
+    s.networks.clear()
+    let sent = resource_press(s, "empty/action")
+    assert sent.len() == 1 && sent[0] is .ReloadResources
+}
+
+test "a retry in the background does not hide the failure" {
+    let s = preview.sample(true)
+    s.section = .Networks
+    s.calls.push(waiting_on(.Networks))
+    assert resource_desk(s).says("empty/title").contains("Loading")
+    s.receive(.Networks, refusal("daemon is busy"))
+    assert resource_desk(s).says("empty/title").contains("not available")
+    s.receive(.Networks, preview.answer(NETWORKS))
+    s.network_id = "zebra"
+    s.calls.push(waiting_on(.NetworkInfo { id: "zebra" }))
+    assert resource_desk(s).says("networks/zebra/details/state").contains("Could not load")
+}
+
+test "a network name is checked before it is created" {
+    let s = network_state()
+    for (name, reason) in [("-front", "Start with a letter"), ("default", "reserves"), ("zebra", "already exists")] {
+        s.network_name = name.clone()
+        let desk = resource_desk(s)
+        assert desk.says("form/hint").contains(reason) && resource_press(s, "form/fields/create").is_empty()
+        assert resource_enter(s, "form/fields/name").is_empty()
+    }
+    s.network_name = "backend"
+    let sent = resource_press(s, "form/fields/create")
+    assert sent.len() == 1 && sent[0] is .AddNetwork
+    let typed = resource_enter(s, "form/fields/name")
+    assert typed.len() == 1 && typed[0] is .AddNetwork
+    s.calls.push(waiting_on(.AddNetwork { name: "backend" }))
+    let creating = resource_desk(s)
+    assert creating.says("form/hint").contains("Creating backend") && resource_press(s, "form/fields/create").is_empty()
+    s.receive(.AddNetwork { name: "backend" }, refusal("no free subnet"))
+    assert s.network_name == "backend" && s.problem == "no free subnet"
+    s.receive(.AddNetwork { name: "backend" }, preview.answer(r#"{"Id":"new"}"#))
+    assert s.network_name == ""
+}
+
+test "long names and addresses stay on one line in the smallest window" {
+    let s = opened_network("zebra", LINKED)
+    let desk = resource_desk(s, 620.0, 360.0)
+    for id in ["redis", "api"] {
+        let .Some(row) = desk.place("networks/zebra/details/member-$id") else { assert false; return }
+        let .Some(copy) = desk.place("networks/zebra/details/member-$id/copy") else { assert false; return }
+        assert row.h == ACTION && copy.x + copy.w <= 620.0
+    }
+}

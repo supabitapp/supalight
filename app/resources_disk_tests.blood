@@ -1,0 +1,122 @@
+namespace supalight.app
+
+priv const ENGINE_DISK: str = r#"{"LayersSize":23513570,
+"Images":[{"Containers":0,"RepoTags":null,"SharedSize":13500429,"Size":23511063},{"Containers":2,"RepoTags":["alpine:3.23"],"SharedSize":13500429,"Size":13502081}],
+"Containers":[{"SizeRw":4096,"State":"created"},{"SizeRw":2011136,"State":"running"},{"State":"running"}],
+"Volumes":[{"Name":"orders","UsageData":{"RefCount":1,"Size":4000000}},{"Name":"scratch","UsageData":{"RefCount":0,"Size":0}}],
+"BuildCache":[{"InUse":false,"Shared":true,"Size":10011123},{"InUse":false,"Shared":false,"Size":8192},{"InUse":true,"Shared":false,"Size":4096},{"InUse":false,"Shared":false,"Size":6011676}],
+"ImageUsage":{"ActiveCount":1,"Reclaimable":10010634,"TotalCount":2,"TotalSize":23513570},
+"ContainerUsage":{"ActiveCount":2,"Reclaimable":4096,"TotalCount":3,"TotalSize":2015232},
+"VolumeUsage":{"ActiveCount":1,"TotalCount":2,"TotalSize":4000000},
+"BuildCacheUsage":{"Reclaimable":6019868,"TotalCount":4,"TotalSize":16035087}}"#
+
+priv fn disk_state(body: str) -> State {
+    let s = preview.sample(true)
+    s.section = .Storage
+    s.receive(.Disk, preview.answer(body))
+    s
+}
+
+priv fn disk_of(body: str) -> DiskSummary { disk_state(body).disk ?? DiskSummary {} }
+
+test "layers shared with images are counted once" {
+    let d = disk_of(ENGINE_DISK)
+    assert d.images == 23513570 && d.containers == 2015232 && d.volumes == 4000000
+    assert d.cache == 6023964 && d.cache_tally.idle == 6019868
+    assert d.total() == 35552766 && !d.partial()
+    assert d.dangling is .Some(t) && t.count == 1 && t.idle == 10010634
+}
+
+test "sizes that Docker could not measure make the total a lower bound" {
+    let s = disk_state(r#"{"LayersSize":1000,"Containers":[{"SizeRw":-1}],"Volumes":[{"UsageData":{"Size":-1,"RefCount":-1}},{},{"UsageData":null},{"UsageData":{"Size":500}}],"BuildCache":[{"Size":-20}],"ContainerUsage":{"Reclaimable":-7}}"#)
+    let d = s.disk ?? DiskSummary {}
+    assert d.total() == 1500 && d.partial()
+    assert d.volume_tally.unmeasured == 3 && d.container_tally.idle == 0
+    let desk = resource_desk(s)
+    assert desk.says("disk/summary/total/size").contains("At least 1.5 kB")
+    assert desk.says("disk/parts/Containers/size").contains("Unknown")
+    assert desk.says("disk/parts/Volumes/size").contains("500 B+")
+    assert desk.says("disk/parts/Volumes/words/note").contains("3 not measured")
+}
+
+test "a reply with only the newer totals is not shown as empty" {
+    let d = disk_of(r#"{"ImageUsage":{"TotalSize":900,"Reclaimable":300,"TotalCount":2},"ContainerUsage":{"TotalSize":80,"TotalCount":1},"VolumeUsage":{"TotalSize":40,"TotalCount":1},"BuildCacheUsage":{"TotalSize":500,"Reclaimable":200,"TotalCount":4}}"#)
+    assert d.images == 900 && d.image_tally.idle == 300 && d.image_tally.count == 2
+    assert d.containers == 80 && d.volumes == 40 && d.cache == 200 && d.dangling.is_none()
+}
+
+test "a failed measurement keeps the last one with its age" {
+    let s = disk_state(ENGINE_DISK)
+    s.now += 300
+    s.receive(.Disk, refusal("disk is busy"))
+    assert s.problem == "disk is busy" && s.disk is .Some(d) && d.images == 23513570
+    s.receive(.Disk, preview.answer("{}"))
+    s.receive(.Disk, preview.answer("not json"))
+    assert s.problem.contains("disk usage") && s.disk is .Some(d) && d.images == 23513570
+    assert resource_desk(s).says("heading/note").contains("5 minutes ago")
+    s.calls.push(waiting_on(.Disk))
+    assert resource_desk(s).says("heading/note").contains("Measuring again")
+}
+
+test "without a measurement the screen says so and can measure again" {
+    let s = disk_state("not json")
+    let failed = resource_desk(s)
+    assert failed.says("empty/title").contains("not available")
+    let sent = resource_press(s, "empty/action")
+    assert sent.len() == 1 && sent[0] is .ReloadResources
+    s.calls.push(waiting_on(.Disk))
+    let loading = resource_desk(s)
+    assert loading.says("empty/title").contains("Measuring") && loading.place("empty/action").is_none()
+}
+
+test "every used part has a visible segment inside the smallest window" {
+    let s = disk_state(r#"{"LayersSize":900000000000,"Containers":[{"SizeRw":1}],"BuildCache":[{"Size":1}]}"#)
+    let desk = resource_desk(s, 620.0, 360.0)
+    let .Some(bar) = desk.place("disk/summary/bar") else { assert false; return }
+    let edge = bar.x
+    for label in ["Images", "Containers", "Build cache"] {
+        let .Some(part) = desk.place("disk/summary/bar/$label") else { assert false; return }
+        assert part.w >= 3.0 && part.x >= edge
+        edge = part.x + part.w
+    }
+    assert edge <= bar.x + bar.w + 0.5 && bar.x + bar.w <= 620.0
+    assert desk.place("disk/summary/bar/Volumes").is_none()
+    assert desk.says("disk/summary/bar").contains("Containers <1%")
+    assert resource_desk(disk_state(r#"{"Images":[],"ImageUsage":{}}"#)).says("disk/summary/bar").contains("No disk space used")
+}
+
+test "cleanup always asks first and is off when there is nothing to clean" {
+    let s = disk_state(ENGINE_DISK)
+    for cache in [false, true] {
+        let sent = resource_press(s, if cache { "disk/cleanup/cache/clean" } else { "disk/cleanup/images/clean" })
+        assert sent.len() == 1 && sent[0] is .Ask { target } && target is .Prune { cache: asked } && asked == cache
+    }
+    let running = s.clone()
+    running.calls.push(waiting_on(.Prune { cache: true }))
+    let clean = disk_state(r#"{"LayersSize":10,"Images":[{"RepoTags":["a:1"],"Size":10}],"BuildCache":[{"Size":10,"InUse":true}]}"#)
+    for quiet in [running, clean] {
+        for row in ["images", "cache"] { assert resource_press(quiet, "disk/cleanup/$row/clean").is_empty() }
+    }
+}
+
+test "images can still be cleaned when Docker lists none to judge by" {
+    let s = disk_state(r#"{"ImageUsage":{"TotalSize":900,"TotalCount":2}}"#)
+    assert resource_press(s, "disk/cleanup/images/clean").len() == 1
+}
+
+test "a cleanup reports what it reclaimed" {
+    let s = disk_state(ENGINE_DISK)
+    s.receive(.Prune { cache: true }, preview.answer(r#"{"CachesDeleted":["a"],"SpaceReclaimed":16035087}"#))
+    assert resource_desk(s).says("disk/cleanup/heading/result").contains("16 MB from the build cache")
+    for nothing in [r#"{"ImagesDeleted":null,"SpaceReclaimed":0}"#, r#"{"SpaceReclaimed":-4}"#] {
+        s.receive(.Prune { cache: false }, preview.answer(nothing))
+        assert s.cleanup.contains("No space")
+    }
+}
+
+test "a part opens the list it measures" {
+    let s = disk_state(ENGINE_DISK)
+    let sent = resource_press(s, "disk/parts/Volumes")
+    assert sent.len() == 1 && sent[0] is .Show { section } && section == .Volumes
+    assert resource_press(s, "disk/parts/Build cache").is_empty()
+}

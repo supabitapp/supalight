@@ -1,142 +1,18 @@
 namespace supalight.app
 
-@derive(std.Json)
-pub struct Network {
-    @std.Json(rename: "Id") id: str
-    @std.Json(rename: "Name") name: str
-    @std.Json(rename: "Driver") driver: str = ""
-    @std.Json(rename: "Scope") scope: str = ""
-    @std.Json(rename: "Internal") internal: bool = false
-}
-
-@derive(std.Json)
-struct NetworkEntry {
-    @std.Json(rename: "Name") name: str = ""
-    @std.Json(rename: "IPv4Address") address: str = ""
-}
-
-@derive(std.Json)
-struct NetworkDetail { @std.Json(rename: "Containers") members: Option<Map<str, NetworkEntry>> = .None }
-
-@derive(std.Json, Copy)
-struct DiskImage { @std.Json(rename: "Size") size: i64 = 0 }
-
-@derive(std.Json, Copy)
-struct DiskContainer { @std.Json(rename: "SizeRw") size: i64 = 0 }
-
-@derive(std.Json, Copy)
-struct VolumeUsage { @std.Json(rename: "Size") size: i64 = 0 }
-
-@derive(std.Json, Copy)
-struct DiskVolume { @std.Json(rename: "UsageData") usage: Option<VolumeUsage> = .None }
-
-@derive(std.Json, Copy)
-struct CacheItem {
-    @std.Json(rename: "Size") size: i64 = 0
-    @std.Json(rename: "Shared") shared: bool = false
-    @std.Json(rename: "InUse") used: bool = false
-}
-
-@derive(std.Json)
-struct DiskReport {
-    @std.Json(rename: "LayersSize") layers: i64 = 0
-    @std.Json(rename: "Images") images: Option<Vec<DiskImage>> = .None
-    @std.Json(rename: "Containers") containers: Option<Vec<DiskContainer>> = .None
-    @std.Json(rename: "Volumes") volumes: Option<Vec<DiskVolume>> = .None
-    @std.Json(rename: "BuildCache") cache: Option<Vec<CacheItem>> = .None
-}
-
-@derive(Copy) pub struct DiskSummary {
-    images: i64 = 0
-    containers: i64 = 0
-    volumes: i64 = 0
-    cache: i64 = 0
-    unused_cache: i64 = 0
-    unknown: bool = false
-}
-
-fn usage(body: [u8]) -> Option<DiskSummary> {
-    let .Ok(report) = try std.json.decode_bytes<DiskReport>(body) else { return .None }
-    let out = DiskSummary { images: report.layers }
-    if report.containers is .Some(items) { for c in items { out.containers += std.num.max(0, c.size) } }
-    if report.volumes is .Some(items) {
-        for v in items {
-            if v.usage is .Some(u) && u.size >= 0 { out.volumes += u.size } else { out.unknown = true }
-        }
-    }
-    if report.cache is .Some(items) {
-        for entry in items {
-            if entry.shared { continue }
-            out.cache += std.num.max(0, entry.size)
-            if !entry.used { out.unused_cache += std.num.max(0, entry.size) }
-        }
-    }
-    .Some(move out)
-}
-
-pub fn Network.removable(n: Network) -> bool { n.scope == "local" && n.name != "bridge" && n.name != "none" && n.name != "host" }
-
-fn resource_header(l: Look, mut v: ui.View<Msg>, title: str, move reload: Msg) {
-    v.row("heading", ui.Box { align: .Center, h: .Fixed { pt: 52.0 }, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
-        words(mut v, "name", title, 16.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
-        icon_button(l, mut v, "refresh", "Refresh $title", "arrow.clockwise", move reload)
+fn resource_header(l: Look, mut v: ui.View<Msg>, title: str, move reload: Msg, note: str = "", search: Option<ListSearch> = .None) {
+    v.row("heading", ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 52.0 }, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        words(mut v, "title", title, 16.0, ui.FACE_SEMIBOLD, l.t.text, .Hug)
+        v.describe_heading()
+        words(mut v, "note", note, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
+        if search is .Some(wanted) { list_search_field(wanted, l, mut v, "Search ${std.text.ascii_lower_str(title)}") }
+        icon_button(l, mut v, "refresh", "Refresh ${std.text.ascii_lower_str(title)}", "arrow.clockwise", move reload)
     }
 }
 
-fn networks_view(s: State, l: Look, mut v: ui.View<Msg>) {
-    resource_header(l, mut v, "Networks", .ReloadResources)
-    v.scroll("networks", ui.Box { gap: 12.0, pad: ui.Insets.xy(PAD, 6.0), ..ui.Box.fill() }) { mut v =>
-        resource_field(l, mut v, .Network, "Bridge name", s.network_name, "New network")
-        if valid_name(s.network_name) {
-            ui.kit.button(mut v, "create", "Create network", ui.kit.ButtonStyle { kind: .Secondary }, l.theme, .AddNetwork)
-        } else if s.network_name != "" {
-            words(mut v, "hint", "Start with a letter or number. Use letters, numbers, dots, hyphens or underscores.", 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-        }
-        for n in s.networks {
-            ui.kit.divider_h(mut v, "rule-${n.id}", l.theme)
-            let selected = s.network_id == n.id
-            v.row(n.id, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                icon_button(l, mut v, "show", "Show connected containers", if selected { "chevron.down" } else { "chevron.right" }, .InspectNetwork { id: n.id.clone() })
-                let label = clipped(mut v, n.name, ui.Font.sized(13.0, ui.FACE_MEDIUM), v.width() - SIDEBAR - 225.0)
-                words(mut v, "name", label, 13.0, ui.FACE_MEDIUM, l.t.text, .Fill)
-                words(mut v, "driver", if n.internal { "${n.driver} · internal" } else { n.driver }, 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
-                icon_button(l, mut v, "copy", "Copy network ID", "doc.on.doc", .Copy { text: n.id.clone() })
-                if n.removable() {
-                    icon_button(l, mut v, "delete", "Delete network", "trash", .Ask { target: .Network { id: n.id.clone(), name: n.name.clone() } })
-                } else { v.spacer("gap", .Fixed { pt: ACTION }, .Fixed { pt: ACTION }) }
-            }
-            if selected {
-                for line in s.members { words(mut v, line, line, 12.0, ui.FACE_MONO, l.t.muted, .Fill) }
-            }
-        }
-    }
-}
+fn counted(n: u64, thing: str) -> str { if n == 1 { "1 $thing" } else { "$n ${thing}s" } }
 
-fn storage_view(s: State, l: Look, mut v: ui.View<Msg>) {
-    resource_header(l, mut v, "Disk usage", .ReloadResources)
-    let .Some(d) = s.disk else {
-        return empty(l, mut v, if s.asks(.Disk) { "Measuring disk usage…" } else { "Disk usage unavailable" }, "Large volumes may take a while to measure.", "")
-    }
-    v.scroll("disk", ui.Box { gap: 10.0, pad: ui.Insets.xy(PAD, 6.0), ..ui.Box.fill() }) { mut v =>
-        resource_line(l, mut v, "Image layers", bytes(d.images))
-        resource_line(l, mut v, "Containers", bytes(d.containers))
-        resource_line(l, mut v, "Volumes", if d.unknown { "At least ${bytes(d.volumes)}" } else { bytes(d.volumes) })
-        resource_line(l, mut v, "Build cache", bytes(d.cache))
-        ui.kit.divider_h(mut v, "rule", l.theme)
-        words(mut v, "summary", "Container sizes exclude volumes. Build cache excludes layers shared with images.", 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-        if s.cleanup != "" { words(mut v, "result", s.cleanup, 12.0, ui.FACE_MEDIUM, l.t.text, .Fill) }
-        if !s.asks(.Prune { cache: true }) && !s.asks(.Prune { cache: false }) {
-            ui.kit.button(mut v, "images", "Remove dangling images…", ui.kit.ButtonStyle { kind: .Secondary }, l.theme, .Ask { target: .Prune { cache: false } })
-            ui.kit.button(mut v, "cache", "Clean build cache…", ui.kit.ButtonStyle { kind: .Secondary }, l.theme, .Ask { target: .Prune { cache: true } })
-        }
-    }
-}
-
-@derive(std.Json)
-struct NewNetwork { @std.Json(rename: "Name") name: str }
-
-@derive(std.Json, Copy)
-struct Pruned { @std.Json(rename: "SpaceReclaimed") space: i64 = 0 }
+fn since(at: i64, now: i64) -> str { std.text.ascii_lower_str(age(at, now)) }
 
 fn reload_resources(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     match s.section {
@@ -145,40 +21,23 @@ fn reload_resources(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Cloc
             let id = s.network_id.clone()
             if id != "" { let _ = call(mut s, .NetworkInfo { id: move id }) }
         }
-        .Storage => { let _ = call(mut s, .Disk) }
+        .Storage => {
+            s.cleanup = ""
+            let _ = call(mut s, .Disk)
+        }
         _ => {}
     }
 }
 
 fn receive_resources(mut s: State, purpose: Purpose, reply: Reply) {
     match purpose {
-        .Disk => {
-            s.disk = usage(reply.body)
-            if s.disk.is_none() { s.problem = "Could not read disk usage." }
+        .Disk => match disk_summary(reply.body) {
+            .Some(found) => s.disk = .Some(DiskSummary { at: s.now, ..found })
+            .None => s.problem = "Could not read disk usage."
         }
-        .Prune { .. } => {
-            let report: Option<Pruned> = try std.json.decode_bytes<Pruned>(reply.body)
-            s.cleanup = match report { .Some(p) => "Reclaimed ${bytes(p.space)}.", .None => "Cleanup finished." }
-        }
-        .Networks => {
-            let found: Option<Vec<Network>> = try std.json.decode_bytes<Vec<Network>>(reply.body)
-            if move found is .Some(items) {
-                items.sort_by({ (a: Network, b: Network) -> std.Ordering => a.name.cmp(b.name) })
-                s.networks = move items
-            } else { s.problem = "Could not read networks." }
-        }
-        .NetworkInfo { id } if s.network_id == id => {
-            let found: Option<NetworkDetail> = try std.json.decode_bytes<NetworkDetail>(reply.body)
-            let .Some(detail) = found else { s.problem = "Could not read network details."; return }
-            s.members.clear()
-            if detail.members is .Some(members) {
-                for key in members.keys() {
-                    if members.get_view(key) is .Some(m) { s.members.push("${m.name}  ${m.address}") }
-                }
-            }
-            s.members.sort()
-            if s.members.is_empty() { s.members.push("No containers connected") }
-        }
+        .Prune { cache } => s.cleanup = cleanup_result(reply.body, cache)
+        .Networks => receive_networks(mut s, reply.body)
+        .NetworkInfo { id } => receive_network_links(mut s, id, reply.body)
         .AddNetwork { name } if s.network_name == name => s.network_name = ""
         _ => {}
     }
