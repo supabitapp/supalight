@@ -1,0 +1,89 @@
+namespace supalight.app
+
+priv const LIST_ID_PREFIX: u64 = 4
+priv const LIST_SEARCH_WIDTH: f32 = 200.0
+priv const LIST_TYPED: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_/:@"
+
+pub struct ListSearch { section: Section, query: str = "", typing: bool = false }
+
+pub fn State.list_search(s: State) -> ListSearch {
+    match s.listing.search { .Some(search) if search.section == s.section => search.clone(), _ => ListSearch { section: s.section } }
+}
+
+fn list_terms(query: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for term in std.text.ascii_lower_str(query).split(" ") { if term != "" { found.push(term.clone()) } }
+    found
+}
+
+priv fn list_holds(text: str, term: str) -> bool { std.text.ascii_lower_str(text).contains(term) }
+
+priv fn list_id_matches(id: str, term: str) -> bool { term.len() >= LIST_ID_PREFIX && (id.starts_with(term) || id.starts_with("sha256:$term")) }
+
+pub fn Container.matches(c: Container, terms: [str]) -> bool {
+    std.slice.all(terms) { term =>
+        list_holds(c.title(), term) || list_holds(c.name(), term) || list_holds(c.project(), term) || list_holds(c.image, term) || list_id_matches(c.id, term)
+            || std.slice.any(c.published(), { address => port(address).contains(term) || address == term })
+    }
+}
+
+pub fn Image.matches(i: Image, terms: [str]) -> bool {
+    std.slice.all(terms) { term =>
+        list_id_matches(i.id, term) || (i.tags is .Some(tags) && std.slice.any(tags, { tag => tag != "<none>:<none>" && list_holds(tag, term) }))
+    }
+}
+
+pub fn Volume.matches(volume: Volume, terms: [str]) -> bool { std.slice.all(terms, { term => list_holds(volume.name, term) }) }
+
+fn list_search_keys(search: ListSearch, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .ListAction { action: .Find })
+    if search.typing || search.query != "" { v.key(ui.KeyIn.Escape, ui.Mods {}, .ListAction { action: .EndSearch }) }
+    if !search.typing { return }
+    for shift in [false, true] {
+        let mods = ui.Mods { shift }
+        for i in 0..LIST_TYPED.len() {
+            let ch = LIST_TYPED.byte(i).to_u32()
+            v.key(ui.KeyIn.Char { ch }, mods, .ListAction { action: .Type { ch } })
+        }
+        v.key(ui.KeyIn.Space, mods, .ListAction { action: .Type { ch: ' ' } })
+        v.key(ui.KeyIn.Backspace, mods, .ListAction { action: .Erase })
+        v.key(ui.KeyIn.Tab, mods, .ListAction { action: .StopTyping })
+        v.key(ui.KeyIn.Enter, mods, .ListAction { action: .StopTyping })
+    }
+}
+
+fn list_search_field(search: ListSearch, l: Look, mut v: ui.View<Msg>, label: str) {
+    let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let st = v.style(ui.Style {
+        radius: 7.0
+        pad: ui.Insets { left: 8.0 }
+        bg: .Some(l.t.surface)
+        border_w: 1.0
+        border: .Some(if search.typing { l.t.muted } else { l.t.border })
+    })
+    v.row("search", ui.Box { style: st, w: .Fixed { pt: LIST_SEARCH_WIDTH }, h: .Fixed { pt: ACTION }, gap: 6.0, align: .Center }) { mut v =>
+        v.system_symbol("glass", "magnifyingglass", 14.0, 11.0, 1, ui.IconTint.Color { color: l.t.muted })
+        v.decorative()
+        v.stack("text", ui.Box.fill()) { mut v =>
+            let ink = v.style(ui.Style { font, pad: ui.Insets.zero(), bg: .Some(ui.Color.clear()), color: .Some(if search.query == "" { l.t.muted } else { l.t.text }) })
+            v.field("field", label, search.query, ui.FieldSpec { h: .Fill, style: ink }) { move query => .ListAction { action: .Filter { query: move query } } }
+            v.on_key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .ListAction { action: .StopTyping })
+            v.on_input_masked(ui.InputMask.of(.Focus)) { move _e => .Send(.ListAction { action: .StopTyping }) }
+            if search.typing {
+                let at = std.num.min(v.measure_text(search.query, font), LIST_SEARCH_WIDTH - 60.0)
+                v.row("caret", ui.Box { align: .Center, pad: ui.Insets { left: at }, ..ui.Box.fill() }) { mut v =>
+                    let bar = v.style(ui.Style { bg: .Some(l.t.text) })
+                    v.rect("bar", ui.Box { style: bar, ..ui.Box.fixed(1.0, 14.0) })
+                }
+                v.decorative()
+            }
+        }
+        if search.query != "" { icon_button(l, mut v, "clear", "Clear search", "xmark.circle.fill", .ListAction { action: .EndSearch }) }
+    }
+}
+
+fn no_list_matches(search: ListSearch, l: Look, mut v: ui.View<Msg>, title: str, fields: str) {
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let query = clipped(mut v, search.query.trim(), font, 160.0)
+    empty(l, mut v, title, "“$query” is not in any $fields.", "")
+}

@@ -1,18 +1,56 @@
 namespace supalight.app
 
-@derive(Copy) pub struct ListState {}
-@derive(Copy) pub enum ListMsg { Clear }
+pub struct ListState { search: Option<ListSearch> = .None, menu: Option<ListMenu> = .None }
 
-fn update_list(mut s: State, move _action: ListMsg) { s.listing = ListState {} }
+pub enum ListMsg {
+    Find
+    Filter { query: str }
+    Type { ch: u32 }
+    Erase
+    StopTyping
+    EndSearch
+    OpenMenu { on: Subject, at: Option<MenuAnchor>, keyed: bool }
+    Highlight { label: Option<str> }
+    Step { back: bool }
+    Pick { label: str }
+    CloseMenu
+}
 
-fn list_overlay(_s: State, _l: Look, mut _v: ui.View<Msg>) {}
+fn update_list(mut s: State, move action: ListMsg) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+    let search = s.list_search()
+    match move action {
+        .Find => s.listing.search = .Some(ListSearch { typing: true, ..search })
+        .Filter { query } => s.listing.search = .Some(ListSearch { section: s.section, query: move query })
+        .Type { ch } => s.listing.search = .Some(ListSearch { query: "${search.query}${std.text.from_scalar(ch)}", ..search })
+        .Erase => {
+            let end = search.query.floor_char_boundary(std.num.max(search.query.len(), 1) - 1)
+            s.listing.search = .Some(ListSearch { query: search.query[0..end].clone(), ..search })
+        }
+        .StopTyping => s.listing.search = .Some(ListSearch { typing: false, ..search })
+        .EndSearch => s.listing.search = .None
+        .OpenMenu { on, at, keyed } => {
+            s.listing.menu = .Some(ListMenu { on: move on, at })
+            if keyed { step_menu(mut s, false) }
+        }
+        .Highlight { label } => {
+            if std.mem.replace(mut s.listing.menu, .None) is .Some(menu) { s.listing.menu = .Some(ListMenu { chosen: move label, ..menu }) }
+        }
+        .Step { back } => step_menu(mut s, back)
+        .Pick { label } => pick_from_menu(mut s, label)
+        .CloseMenu => s.listing.menu = .None
+    }
+}
 
-priv fn list(l: Look, mut v: ui.View<Msg>, title: str, note: str, rows: (mut ui.View<Msg>) -> ()) {
+priv fn list(search: ListSearch, l: Look, mut v: ui.View<Msg>, title: str, note: str, fields: str, found: bool, rows: (mut ui.View<Msg>) -> ()) {
     v.row("heading", ui.Box { h: .Fixed { pt: 52.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
         words(mut v, "title", title, 16.0, ui.FACE_SEMIBOLD, l.t.text, .Hug)
         v.describe_heading()
         words(mut v, "note", note, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
+        if search.query != "" { v.describe_live_polite() }
+        list_search_field(search, l, mut v, "Search ${std.text.ascii_lower_str(title)}")
     }
+    list_search_keys(search, mut v)
+    if !found { return no_list_matches(search, l, mut v, "No matching ${std.text.ascii_lower_str(title)}", fields) }
     v.scroll("list", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 }, ..ui.Box.fill() }, rows)
 }
 
@@ -59,7 +97,7 @@ priv fn links(l: Look, mut v: ui.View<Msg>, addresses: Vec<str>) {
 
 fn container(s: State, l: Look, mut v: ui.View<Msg>, c: Container, alone: bool) {
     let title = c.title()
-    let room = v.width() - SIDEBAR - if alone { 210.0 } else { 150.0 }
+    let room = v.width() - SIDEBAR - if alone { 210.0 } else { 182.0 }
     let ports: Vec<str> = []
     for address in c.published() {
         let width = v.measure_text(port(address), ui.Font.sized(12.0, ui.FACE_REGULAR)) + 16.0
@@ -74,74 +112,121 @@ fn container(s: State, l: Look, mut v: ui.View<Msg>, c: Container, alone: bool) 
         if alone && c.running() { icon_button(l, mut v, "restart", "Restart $title", "arrow.clockwise", .Do { act: .Restart, ids: [c.id.clone()] }) }
         switch(s, l, mut v, c.running(), [c.id.clone()], title)
         trash(l, mut v, .Containers { ids: [c.id.clone()], name: title.clone() })
+        if !alone { menu_button(l, mut v, title, .Container { id: c.id.clone() }) }
     }
+}
+
+priv fn row_style(s: State, l: Look, mut v: ui.View<Msg>, on: Subject, hovers: bool) -> ui.StyleId {
+    let lit = ui.Color.over_srgb(l.t.bg, l.t.text, 0.05)
+    let plain = if s.menu_is_on(on) { lit } else { ui.Color.clear() }
+    v.style(ui.Style { radius: 8.0, pad: ROW_PAD, bg: .Some(plain), hover_bg: .Some(if hovers { lit } else { plain }) })
 }
 
 fn container_list(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.containers.is_empty() { return empty(l, mut v, "No containers yet", "Containers you run with Docker appear here.", "") }
-    list(l, mut v, "Containers", "${s.running()} running") { mut v =>
-        let st = v.style(ui.Style { radius: 8.0, pad: ROW_PAD, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.over_srgb(l.t.bg, l.t.text, 0.05)) })
-        let project = ""
-        for c in s.containers {
-            let own = c.project()
-            if own != project {
-                if project != "" { v.spacer("after-$project", .Fill, .Fixed { pt: 12.0 }) }
-                if own != "" { project_row(s, l, mut v, own) }
-                project = own
+    let search = s.list_search()
+    let wanted = list_terms(search.query)
+    let shown: Vec<bool> = []
+    let count: u64 = 0
+    for c in s.containers {
+        shown.push(c.matches(wanted))
+        if shown[shown.len() - 1] { count += 1 }
+    }
+    let note = if wanted.is_empty() { "${s.running()} running" } else { "$count of ${s.containers.len()}" }
+    list(search, l, mut v, "Containers", note, "name, project, image, port or ID", count > 0) { mut v =>
+        let start: u64 = 0
+        let before = false
+        while start < s.containers.len() {
+            let project = s.containers[start].project()
+            let end = start
+            let matching: u64 = 0
+            while end < s.containers.len() && s.containers[end].project() == project {
+                if shown[end] { matching += 1 }
+                end += 1
             }
-            v.row(c.id, ui.Box { style: st, h: .Fixed { pt: 50.0 }, gap: 12.0, align: .Center }) { mut v =>
-                v.on_click(.Open { id: c.id.clone() })
-                v.describe_click_label("Open ${c.title()}")
-                container(s, l, mut v, c, false)
+            if matching > 0 {
+                if before { v.spacer("before-$project", .Fill, .Fixed { pt: 12.0 }) }
+                before = true
+                if project != "" { project_row(s, l, mut v, project, s.containers[start..end], matching) }
+                for i in start..end { if shown[i] { container_row(s, l, mut v, s.containers[i]) } }
             }
+            start = end
         }
     }
 }
 
-priv fn project_row(s: State, l: Look, mut v: ui.View<Msg>, project: str) {
-    let ids: Vec<str> = []
-    let on = false
-    for c in s.containers {
-        if c.project() == project {
-            ids.push(c.id.clone())
-            if c.running() { on = true }
-        }
+priv fn container_row(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
+    let on: Subject = .Container { id: c.id.clone() }
+    v.row(c.id, ui.Box { style: row_style(s, l, mut v, on, true), h: .Fixed { pt: 50.0 }, gap: 12.0, align: .Center }) { mut v =>
+        v.on_click(.Open { id: c.id.clone() })
+        v.describe_click_label("Open ${c.title()}")
+        container(s, l, mut v, c, false)
     }
+    context_menu(mut v, on, false)
+}
+
+priv fn project_row(s: State, l: Look, mut v: ui.View<Msg>, project: str, members: [Container], matching: u64) {
     let room = v.width() - SIDEBAR - 150.0
     let name = clipped(mut v, project, ui.Font.sized(12.0, ui.FACE_MEDIUM), room)
     v.row("group-$project", ui.Box { h: .Fixed { pt: 36.0 }, gap: 4.0, align: .Center, pad: ROW_PAD }) { mut v =>
         words(mut v, "name", name, 12.0, ui.FACE_MEDIUM, l.t.muted, .Fill)
-        switch(s, l, mut v, on, ids.clone(), project)
+        if matching < members.len() {
+            words(mut v, "partial", "$matching of ${members.len()}", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
+            return
+        }
+        let ids: Vec<str> = []
+        for c in members { ids.push(c.id.clone()) }
+        switch(s, l, mut v, std.slice.any(members, { c => c.running() }), ids.clone(), project)
         trash(l, mut v, .Containers { ids: ids.clone(), name: project.clone() })
+        v.spacer("menu", .Fixed { pt: ACTION }, .Fixed { pt: ACTION })
     }
 }
 
-priv fn stored(l: Look, mut v: ui.View<Msg>, key: str, name: str, note: str, used: bool, move target: Target) {
-    let room = v.width() - SIDEBAR - 150.0
-    v.row(key, ui.Box { h: .Fixed { pt: if note == "" { 42.0 } else { 50.0 } }, gap: 12.0, align: .Center, pad: ROW_PAD }) { mut v =>
+priv fn stored(s: State, l: Look, mut v: ui.View<Msg>, key: str, name: str, note: str, used: bool, on: Subject, move target: Target) {
+    let room = v.width() - SIDEBAR - 182.0
+    v.row(key, ui.Box { style: row_style(s, l, mut v, on, false), h: .Fixed { pt: if note == "" { 42.0 } else { 50.0 } }, gap: 12.0, align: .Center }) { mut v =>
         name_and_note(l, mut v, name, note, room)
         if used { words(mut v, "use", "In use", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
-        trash(l, mut v, move target)
+        v.row("actions", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            trash(l, mut v, move target)
+            menu_button(l, mut v, name, on)
+        }
     }
+    context_menu(mut v, on, true)
 }
 
 fn image_list(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.images.is_empty() { return empty(l, mut v, "No images yet", "Images you pull or build with Docker appear here.", "") }
+    let search = s.list_search()
+    let wanted = list_terms(search.query)
     let total: i64 = 0
-    for i in s.images { total += i.size }
-    list(l, mut v, "Images", bytes(total)) { mut v =>
-        for i in s.images {
+    let shown: Vec<u64> = []
+    for n in 0..s.images.len() {
+        total += s.images[n].size
+        if s.images[n].matches(wanted) { shown.push(n) }
+    }
+    let note = if wanted.is_empty() { bytes(total) } else { "${shown.len()} of ${s.images.len()}" }
+    list(search, l, mut v, "Images", note, "tag or ID", !shown.is_empty()) { mut v =>
+        for n in shown {
+            let i: view Image = s.images[n]
             let name = i.name()
-            stored(l, mut v, i.id, name, "${bytes(i.size)}  ·  ${age(i.created, s.now)}", s.uses_image(i.id), .Image { id: i.id.clone(), name: name.clone() })
+            stored(s, l, mut v, i.id, name, "${bytes(i.size)}  ·  ${age(i.created, s.now)}", s.uses_image(i.id), .Image { id: i.id.clone() }, .Image { id: i.id.clone(), name: name.clone() })
         }
     }
 }
 
 fn volume_list(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.volumes.is_empty() { return empty(l, mut v, "No volumes yet", "Volumes keep a container’s data after you delete it.", "") }
-    list(l, mut v, "Volumes", "${s.volumes.len()}") { mut v =>
-        for volume in s.volumes {
-            stored(l, mut v, volume.name, volume.name, "", s.uses_volume(volume.name), .Volume { name: volume.name.clone(), made: volume.created.clone() })
+    let search = s.list_search()
+    let wanted = list_terms(search.query)
+    let shown: Vec<u64> = []
+    for n in 0..s.volumes.len() { if s.volumes[n].matches(wanted) { shown.push(n) } }
+    let note = if wanted.is_empty() { "${s.volumes.len()}" } else { "${shown.len()} of ${s.volumes.len()}" }
+    list(search, l, mut v, "Volumes", note, "name", !shown.is_empty()) { mut v =>
+        for n in shown {
+            let volume: view Volume = s.volumes[n]
+            let made = volume.created
+            stored(s, l, mut v, volume.name, volume.name, "", s.uses_volume(volume.name), .Volume { name: volume.name.clone(), made: made.clone() }, .Volume { name: volume.name.clone(), made: made.clone() })
         }
     }
 }
