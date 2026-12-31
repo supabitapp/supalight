@@ -1,0 +1,202 @@
+namespace supalight.app
+
+priv const FILE_BLOCK: u64 = 512
+priv const FILE_EXTRA: u64 = 1048576
+
+@derive(Copy, Eq) pub enum FileKind { Folder, File, FolderLink, FileLink, Link, Other }
+
+@derive(Copy, Eq) pub struct FileOwner { mode: u64 = 0o644, uid: u64 = 0, gid: u64 = 0 }
+
+pub struct FileHead { name: str, kind: FileKind, size: u64, modified: i64, owner: FileOwner }
+
+pub struct FileTar {
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    body: u64 = 0
+    pad: u64 = 0
+    name: Option<str> = .None
+    size: Option<u64> = .None
+    uid: Option<u64> = .None
+    gid: Option<u64> = .None
+    broken: bool = false
+}
+
+priv fn file_field(block: [u8], from: u64, len: u64) -> [u8] from { block } {
+    let end = from
+    while end < from + len && block[end] != 0 { end += 1 }
+    block[from..end]
+}
+
+priv fn file_number(block: [u8], from: u64, len: u64) -> u64 {
+    let n: u64 = 0
+    if block[from] >= 128 {
+        for i in from + len - 8..from + len { n = (n << 8) | block[i].to_u64() }
+        return n & 0x7fffffffffffffff
+    }
+    for i in from..from + len { if block[i] >= '0' && block[i] <= '7' { n = (n << 3) | (block[i] - '0').to_u64() } }
+    n
+}
+
+priv fn file_blank(block: [u8]) -> bool { std.slice.all(block, { b => b == 0 }) }
+
+fn FileTar.feed(mut t: FileTar, bytes: [u8]) {
+    let from: u64 = 0
+    if t.held.len() == t.at {
+        t.held.clear()
+        t.at = 0
+        let skipped = std.num.min(t.body + t.pad, bytes.len())
+        let body = std.num.min(t.body, skipped)
+        t.body -= body
+        t.pad -= skipped - body
+        from = skipped
+    }
+    t.held.push_bytes(bytes[from..bytes.len()])
+}
+
+fn FileTar.keep(mut t: FileTar, bytes: [u8]) {
+    if t.held.len() == t.at {
+        t.held.clear()
+        t.at = 0
+    }
+    t.held.push_bytes(bytes)
+}
+
+fn FileTar.take_body(mut t: FileTar, mut into: std.bytes.Bytes) {
+    let n = std.num.min(t.body, t.held.len() - t.at)
+    into.push_bytes(t.held.view_of()[t.at..t.at + n])
+    t.at += n
+    t.body -= n
+}
+
+priv fn FileTar.extend(mut t: FileTar, records: [u8]) {
+    let at: u64 = 0
+    while at < records.len() {
+        let length: u64 = 0
+        let key = at
+        while key < records.len() && records[key] >= '0' && records[key] <= '9' && length < FILE_EXTRA {
+            length = length * 10 + (records[key] - '0').to_u64()
+            key += 1
+        }
+        let end = at + length
+        if end > records.len() || length < 5 || key + 1 >= end { return }
+        let pair = std.text.from_utf8_lossy(records[key + 1..end - 1])
+        let split = try pair.find("=")
+        if split is .Ok(eq) {
+            let value = pair[eq + 1..pair.len()].clone()
+            let number: Option<u64> = try std.num.parse_u64(value)
+            match pair[0..eq] {
+                "path" => t.name = .Some(move value)
+                "size" => t.size = number
+                "uid" => t.uid = number
+                "gid" => t.gid = number
+                _ => {}
+            }
+        }
+        at = end
+    }
+}
+
+fn FileTar.next(mut t: FileTar) -> Option<FileHead> {
+    loop {
+        let skipped = std.num.min(t.body + t.pad, t.held.len() - t.at)
+        let body = std.num.min(t.body, skipped)
+        t.body -= body
+        t.pad -= skipped - body
+        t.at += skipped
+        if t.broken || t.body + t.pad > 0 || t.held.len() - t.at < FILE_BLOCK { return .None }
+        let block = t.held.view_of()[t.at..t.at + FILE_BLOCK].to_vec()
+        if file_blank(block) {
+            t.at += FILE_BLOCK
+            continue
+        }
+        let size = file_number(block, 124, 12)
+        let tag = block[156]
+        if tag == 'x' || tag == 'g' || tag == 'L' || tag == 'K' {
+            if size > FILE_EXTRA {
+                t.broken = true
+                return .None
+            }
+            let whole = FILE_BLOCK + file_padded(size)
+            if t.held.len() - t.at < whole { return .None }
+            let extra = t.held.view_of()[t.at + FILE_BLOCK..t.at + FILE_BLOCK + size].to_vec()
+            if tag == 'x' { t.extend(extra) }
+            if tag == 'L' { t.name = .Some(std.text.from_utf8_lossy(file_field(extra, 0, size))) }
+            t.at += whole
+            continue
+        }
+        let name = std.text.from_utf8_lossy(file_field(block, 0, 100))
+        let prefix = std.text.from_utf8_lossy(file_field(block, 345, 155))
+        let kind: FileKind = match tag {
+            '5' => .Folder
+            '2' => .Link
+            '0' | 0 | '7' | '1' => .File
+            _ => .Other
+        }
+        let real = std.mem.replace(mut t.size, .None) ?? size
+        let uid = std.mem.replace(mut t.uid, .None)
+        let gid = std.mem.replace(mut t.gid, .None)
+        t.at += FILE_BLOCK
+        if kind == .File && tag != '1' {
+            t.body = real
+            t.pad = file_padded(real) - real
+        }
+        return .Some(FileHead {
+            name: std.mem.replace(mut t.name, .None) ?? if prefix == "" { move name } else { "$prefix/$name" }
+            kind
+            size: real
+            modified: file_number(block, 136, 12).to_i64()
+            owner: FileOwner { mode: file_number(block, 100, 8) & 0o7777, uid: uid ?? file_number(block, 108, 8), gid: gid ?? file_number(block, 116, 8) }
+        })
+    }
+}
+
+priv fn file_padded(size: u64) -> u64 { (size + FILE_BLOCK - 1) / FILE_BLOCK * FILE_BLOCK }
+
+priv fn file_octal(mut block: Vec<u8>, from: u64, len: u64, value: u64) {
+    let left = value
+    let at = from + len - 1
+    while at > from {
+        at -= 1
+        block[at] = '0' + (left & 7).to_u8()
+        left = left >> 3
+    }
+}
+
+priv fn file_block(name: str, tag: u8, size: u64, modified: i64, owner: FileOwner) -> Vec<u8> {
+    let block: Vec<u8> = Vec.filled<u8>(FILE_BLOCK, 0)
+    let bytes: [u8] = name
+    for i in 0..std.num.min(bytes.len(), 100) { block[i] = bytes[i] }
+    file_octal(mut block, 100, 8, owner.mode)
+    file_octal(mut block, 108, 8, owner.uid)
+    file_octal(mut block, 116, 8, owner.gid)
+    file_octal(mut block, 124, 12, size)
+    file_octal(mut block, 136, 12, std.num.max(modified, 0).to_u64())
+    for i in 148..156u64 { block[i] = ' ' }
+    block[156] = tag
+    let magic: [u8] = "ustar\u{0}00"
+    for i in 0..magic.len() { block[257 + i] = magic[i] }
+    let sum: u64 = 0
+    for b in block { sum += b.to_u64() }
+    file_octal(mut block, 148, 7, sum)
+    block[154] = 0
+    block
+}
+
+priv fn file_record(key: str, value: str) -> str {
+    let rest = key.len() + value.len() + 3
+    let length = rest + 1
+    while "$length".len() + rest != length { length = "$length".len() + rest }
+    "$length $key=$value\n"
+}
+
+fn file_pack(name: str, data: [u8], modified: i64, owner: FileOwner) -> Vec<u8> {
+    let extra = "${file_record("path", name)}${file_record("uid", "${owner.uid}")}${file_record("gid", "${owner.gid}")}"
+    let out = file_block("extra", 'x', extra.len(), modified, owner)
+    out.push_bytes(extra)
+    while out.len() % FILE_BLOCK != 0 { out.push(0) }
+    out.push_bytes(file_block("file", '0', data.len(), modified, owner))
+    out.push_bytes(data)
+    while out.len() % FILE_BLOCK != 0 { out.push(0) }
+    for _ in 0..FILE_BLOCK * 2 { out.push(0) }
+    out
+}

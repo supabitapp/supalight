@@ -1,0 +1,591 @@
+namespace supalight.app
+
+priv const FILE_LIST: str = r#"cd -- "$1" || exit 1
+set -- * .*
+for f do
+  if [ -L "$f" ]; then
+    if [ -d "$f" ]; then k=D; elif [ -f "$f" ]; then k=F; else k=o; fi
+  elif [ -d "$f" ]; then k=d
+  elif [ -f "$f" ]; then k=f
+  elif [ -e "$f" ]; then k=o
+  else continue; fi
+  case $f in .|..) continue;; esac
+  printf '%s%s\0' "$k" "$f"
+done
+printf '\0'
+stat -c '%s %Y %n' -- "$@" 2>/dev/null
+exit 0"#
+
+priv const FILE_READ: str = r#"[ -e "$1" ] || exit 2
+[ -f "$1" ] || exit 3
+exec cat -- "$1""#
+
+priv const FILE_WRITE: str = r#"[ ! -e "$1" ] || [ -f "$1" ] || exit 3
+t=$1.$$.part
+trap 'rm -f -- "$t"' EXIT
+(umask 077; cat > "$t") || exit 1
+[ "$(wc -c < "$t")" -eq "$3" ] || exit 4
+if [ -e "$1" ] || [ -L "$1" ]; then cat -- "$t" > "$1"; else chmod "$2" "$t" && mv -f -- "$t" "$1"; fi"#
+
+priv const FILE_SEND: str = r#"f=$1; shift; exec "$@" < "$f""#
+
+priv const FILE_LISTING: u64 = 4194304
+priv const FILE_PATIENCE: u64 = 60000000000
+priv const FILE_BUDGET: u64 = 8000000
+priv const FILE_LULL: u64 = 1000000
+priv const FILE_SLOW: u64 = 300000000
+
+@derive(Copy, Eq) enum FileRoute { Shell, Archive }
+
+enum FileWork {
+    List { path: str }
+    Read { path: str, link: bool }
+    Check { save: FileSave }
+    Write { save: FileSave, owner: FileOwner, checked: FileRoute }
+    Send { folder: str, files: Vec<str>, at: u64 }
+    Fetch { path: str, pack: bool, stage: str, to: str }
+    Place { stage: str, to: str }
+}
+
+struct FileJob {
+    id: str
+    name: str
+    route: FileRoute
+    work: FileWork
+    child: std.sys.IoChild
+    input: Vec<u8>
+    sent: u64
+    out: std.bytes.Bytes
+    tar: FileTar
+    heads: Vec<FileHead>
+    ended: bool
+    began: u64
+}
+
+struct FileResult { id: str, name: str, route: FileRoute, work: FileWork, out: std.bytes.Bytes, heads: Vec<FileHead>, code: Option<u8>, reason: str, spilled: bool }
+
+struct FileDraft { name: str, folder: str, doc: FileDoc }
+
+struct FileJobs {
+    browse: Option<FileJob> = .None
+    transfer: Option<FileJob> = .None
+    bare: str = ""
+    drafts: Vec<FileDraft> = []
+}
+
+fn file_reason(text: str) -> str {
+    let last = ""
+    for line in text.trim().split("\n") { if line.trim() != "" { last = line.trim() } }
+    if last.starts_with("Error response from daemon: ") {
+        let said = last[28..last.len()].clone()
+        let tail = try said.find(" in container ")
+        return if tail is .Ok(at) { said[0..at].clone() } else { said }
+    }
+    if !last.starts_with("sh: ") && !last.starts_with("mv: ") { return last }
+    let parts = last.split(": ")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn file_cause(code: Option<u8>, reason: str) -> str {
+    match code {
+        .Some(2) => "It no longer exists"
+        .Some(3) => "It is not a regular file"
+        .Some(4) => "The data was cut short, so nothing was replaced"
+        _ => reason.clone()
+    }
+}
+
+fn file_sentence(what: str, reason: str) -> str {
+    if reason == "" { return "$what." }
+    let first = std.text.next_grapheme(reason, 0)
+    let end = if reason.ends_with(".") { "" } else { "." }
+    "$what. ${std.text.ascii_upper_str(reason[0..first].clone())}${reason[first..reason.len()]}$end"
+}
+
+fn file_args(id: str, route: FileRoute, work: FileWork, size: u64, mode: str) -> Vec<str> {
+    match work {
+        .List { path } => if route == .Shell { file_read_args(id, FILE_LIST, path) } else { ["cp", "$id:${if path == "/" { "" } else { path.clone() }}/.", "-"] }
+        .Read { path, .. } | .Check { save: FileSave { path, .. } } => if route == .Shell { file_read_args(id, FILE_READ, path) } else { ["cp", "-L", "$id:$path", "-"] }
+        .Write { save, .. } => if route == .Shell { file_write_args(id, save.path, size, mode) } else { ["cp", "-a", "-", "$id:${file_parent(save.path)}"] }
+        .Send { folder, files, at } => {
+            let to = file_join(folder, file_name(files[at]))
+            if route == .Shell { file_write_args(id, to, size, mode) } else { ["cp", "-L", files[at].clone(), "$id:$to"] }
+        }
+        .Fetch { path, pack, stage, .. } => {
+            if pack { ["cp", "-L", "$id:$path", "-"] } else if route == .Shell { file_read_args(id, FILE_READ, path) } else { ["cp", "-L", "$id:$path", "$stage/data"] }
+        }
+        .Place { .. } => []
+    }
+}
+
+priv fn file_read_args(id: str, script: str, path: str) -> Vec<str> { ["exec", "-u", "0", id.clone(), "sh", "-c", script.clone(), "sh", path.clone()] }
+
+priv fn file_write_args(id: str, path: str, size: u64, mode: str) -> Vec<str> {
+    ["exec", "-i", "-u", "0", id.clone(), "sh", "-c", FILE_WRITE.clone(), "sh", path.clone(), mode.clone(), "$size"]
+}
+
+fn file_child(name: str) -> str {
+    let from: u64 = if name.starts_with("./") { 2 } else { 0 }
+    let to = if name.len() > from && name.ends_with("/") { name.len() - 1 } else { name.len() }
+    let base = name[from..to].clone()
+    if base == "." || base.contains("/") { "" } else { base }
+}
+
+fn file_entries(out: [u8]) -> Vec<FileEntry> {
+    let entries: Vec<FileEntry> = []
+    let at: u64 = 0
+    while at < out.len() && out[at] != 0 {
+        let end = std.bytes.find(out, at, out.len(), "\u{0}")
+        let raw = out[at + 1..end]
+        let kind: FileKind = match out[at] { 'd' => .Folder, 'f' => .File, 'D' => .FolderLink, 'F' => .FileLink, _ => .Other }
+        let name = std.text.from_utf8_lossy(raw)
+        entries.push(FileEntry { kind: if std.bytes.is_valid_utf8(raw) { kind } else { .Other }, name: move name })
+        at = std.num.min(end + 1, out.len())
+    }
+    at += 1
+    for e in mut entries {
+        let first = std.bytes.find(out, at, out.len(), " ")
+        if first >= out.len() { break }
+        let second = std.bytes.find(out, first + 1, out.len(), " ")
+        let end = second + 1 + e.name.len()
+        if end >= out.len() || out[end] != '\n' || std.text.from_utf8_lossy(out[second + 1..end]) != e.name { continue }
+        let size: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(out[at..first]))
+        let modified: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(out[first + 1..second]))
+        if e.kind == .File { e.size = size }
+        e.modified = (modified ?? 0).to_i64()
+        at = end + 1
+    }
+    entries
+}
+
+priv fn file_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn file_compare(a: str, b: str) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let order = file_lower(a.byte(i)).cmp(file_lower(b.byte(i)))
+        if order != .Equal { return order }
+    }
+    if a.len() == b.len() { a.cmp(b) } else { a.len().cmp(b.len()) }
+}
+
+fn file_sorted(move entries: Vec<FileEntry>) -> Vec<FileEntry> {
+    let out = move entries
+    out.sort_by({ (a: FileEntry, b: FileEntry) -> std.Ordering =>
+        let grouped = (a.kind != .Folder && a.kind != .FolderLink).cmp(b.kind != .Folder && b.kind != .FolderLink)
+        if grouped != .Equal { return grouped }
+        file_compare(a.name, b.name)
+    })
+    out
+}
+
+priv struct FileRefused { reason: str }
+
+priv fn file_stage() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let stage = std.path.join(base, "supalight-download-${std.time.wall_ns()}")
+    std.sys.Fs.create_dir_mode(stage, 0o700)?
+    stage
+}
+
+priv fn file_start(home: str, id: str, name: str, route: FileRoute, move work: FileWork) -> FileJob needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { FileRefused } {
+    let input: Vec<u8> = []
+    let size: u64 = 0
+    let mode = "644"
+    let stdout: std.sys.Stream = .Capture
+    let local = ""
+    try {
+        match work {
+            .Write { save, owner, .. } => {
+                size = save.data.len()
+                input = if route == .Shell { save.data.clone() } else { file_pack(file_name(save.path), save.data, std.time.wall_ns() / 1000000000, owner) }
+                stdout = .Null
+            }
+            .Send { files, at, .. } => {
+                let file = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(files[at]))?
+                if !(file.kind is .File) { fail FileRefused { reason: "Only files can be uploaded. Archive the folder first" } }
+                size = file.len
+                if (file.mode & 0o100) != 0 { mode = "755" }
+                if route == .Shell { local = files[at].clone() }
+                stdout = .Null
+            }
+            .Fetch { stage, pack, .. } => stdout = if pack || route == .Shell { .File { path: "$stage/data" } } else { .Null }
+            .Place { .. } => stdout = .Null
+            .List { .. } | .Read { .. } | .Check { .. } => {}
+        }
+        let docker = resource("bin/docker")?
+        let args: Vec<str> = ["--host", "unix://$home/docker.sock"]
+        for arg in file_args(id, route, work, size, mode) { args.push(arg.clone()) }
+        let command = std.sys.command(docker)
+        if local != "" {
+            command.program = "/bin/sh"
+            let sent: Vec<str> = ["-c", FILE_SEND.clone(), "sh", move local, move docker]
+            for arg in args { sent.push(arg.clone()) }
+            args = move sent
+        }
+        if work is .Place { stage, to } {
+            command.program = "/bin/mv"
+            args = ["-fh", "$stage/data", to.clone()]
+        }
+        command.args = move args
+        command.env = .Some(["HOME=/var/empty", "DOCKER_CONFIG=/var/empty", "PATH=/usr/bin:/bin"])
+        let piped = work is .Write { .. }
+        let ended = !(stdout is .Capture)
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: if piped { .Pipe } else { .Null }, stdout: move stdout, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+        if piped && input.is_empty() { child.close_stdin() }
+        FileJob { id: id.clone(), name: name.clone(), route, work: move work, child: move child, input: move input, sent: 0, out: std.bytes.Bytes.new(), tar: FileTar {}, heads: [], ended, began: std.sys.Clock.now() }
+    } catch {
+        std.sys.IoError { kind, .. } => fail FileRefused { reason: kind.message() }
+        std.NotFound {} => fail FileRefused { reason: "The app is incomplete. Install it again" }
+        FileRefused { reason } => fail FileRefused { reason: move reason }
+    }
+}
+
+priv fn FileJob.absorb(mut j: FileJob, bytes: [u8]) {
+    if j.route == .Shell { return j.out.push_bytes(bytes) }
+    if j.work is .List { .. } {
+        j.tar.feed(bytes)
+        while j.tar.next() is .Some(head) { if file_child(head.name) != "" { j.heads.push(move head) } }
+        return
+    }
+    j.tar.keep(bytes)
+    if j.heads.is_empty() && j.tar.next() is .Some(head) { j.heads.push(move head) }
+    if !j.heads.is_empty() { j.tar.take_body(mut j.out) }
+}
+
+priv fn FileJob.spilled(j: FileJob) -> bool {
+    let limit = match j.work { .Read { .. } => FILE_LIMIT, .Check { save } => save.before.len(), _ => FILE_LISTING }
+    if j.route == .Archive && !(j.work is .List { .. }) && !j.heads.is_empty() { return j.heads[0].kind != .File || j.heads[0].size > limit }
+    j.out.len() > limit
+}
+
+priv fn FileJob.pump(mut j: FileJob, until: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    while j.sent < j.input.len() {
+        let wrote = try j.child.write_some(j.input[j.sent..j.input.len()])
+        match wrote {
+            .Ok(n) => j.sent += n
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                j.sent = j.input.len()
+            }
+        }
+        if j.sent == j.input.len() { j.child.close_stdin() }
+    }
+    let chunk = std.bytes.Bytes.new()
+    while !j.ended && std.sys.Clock.now() < until {
+        chunk.clear()
+        let got = try j.child.read_stdout_within(mut chunk, if j.heads.is_empty() { 0 } else { FILE_LULL })
+        match got {
+            .Ok(0) => j.ended = true
+            .Ok(_) => {
+                j.absorb(chunk)
+                if j.spilled() { return true }
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut { return false }
+                j.ended = true
+            }
+        }
+    }
+    j.ended && (j.child.try_wait() ?? .None).is_some()
+}
+
+priv fn FileJob.finish(move j: FileJob) -> FileResult needs { std.sys.Process } {
+    let spilled = j.spilled()
+    let FileJob { id, name, route, work, child, out, heads, .. } = move j
+    let result = FileResult { id: move id, name: move name, route, work: move work, out: move out, heads: move heads, code: .None, reason: "", spilled }
+    if spilled {
+        child.abort()
+        return result
+    }
+    let output: Option<std.sys.Output> = try child.close()
+    if move output is .Some(o) {
+        if o.status is .Code { code } { result.code = .Some(code) }
+        result.reason = file_reason(o.stderr)
+    }
+    result
+}
+
+priv fn file_drop(move job: Option<FileJob>) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(j) = move job else { return }
+    let FileJob { work, child, .. } = move j
+    child.abort()
+    if work is .Fetch { stage, .. } | .Place { stage, .. } { let _ = file_clear(stage) }
+}
+
+priv fn file_clear(stage: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove_tree(stage)).is_ok() }
+
+priv fn FileResult.bare(r: FileResult) -> bool { r.route == .Shell && (r.code == .Some(126) || r.code == .Some(127)) }
+
+priv fn file_route(s: State, jobs: FileJobs, id: str) -> FileRoute {
+    for c in s.containers { if c.id == id && c.state == "running" && jobs.bare != id { return .Shell } }
+    .Archive
+}
+
+priv fn file_say(mut s: State, id: str, name: str, move notice: FileNotice) {
+    if s.files.id == id && s.tab == .Files {
+        s.files.notice = move notice
+        return
+    }
+    match notice {
+        .Failed { text } => s.problem = "$name: $text"
+        .Changed => s.problem = "$name: A file you saved had changed in the container, so it was not replaced."
+        _ => {}
+    }
+}
+
+fn file_browsed(mut s: State, mut jobs: FileJobs, move r: FileResult) {
+    if s.files.id != r.id { return }
+    if r.bare() {
+        jobs.bare = r.id.clone()
+        s.files.next = .Some(match r.work { .Read { path, link } => .Read { path: path.clone(), link }, .List { path } => .List { path: path.clone() }, _ => return })
+        return
+    }
+    let ok = r.code == .Some(0)
+    match r.work {
+        .List { path } => {
+            if !ok {
+                s.files.notice = .Failed { text: if r.spilled { "This folder has too many files to show." } else { file_sentence("Could not open $path", r.reason) } }
+                return
+            }
+            let entries = if r.route == .Shell { file_entries(r.out) } else { [FileEntry { name: file_child(h.name), kind: if h.name.contains("\u{fffd}") { .Other } else { h.kind }, size: if h.kind == .File { .Some(h.size) } else { .None }, modified: h.modified } for h in r.heads] }
+            if s.files.path != path { s.files.rows = FILE_ROWS }
+            s.files.entries = file_sorted(move entries)
+            s.files.path = path.clone()
+            s.files.listed = true
+            s.files.rev += 1
+        }
+        .Read { path, link } => {
+            if r.route == .Archive && !r.heads.is_empty() && r.heads[0].kind == .Folder {
+                s.files.next = .Some(.List { path: path.clone() })
+                return
+            }
+            let odd = r.code == .Some(3) || (!r.heads.is_empty() && r.heads[0].kind != .File)
+            let blocked: Option<FileBlock> = if odd { .Some(.Special) } else if r.spilled { .Some(.Large) } else { .None }
+            if blocked is .None && !ok {
+                s.files.notice = .Failed { text: file_sentence("Could not open ${file_name(path)}", file_cause(r.code, r.reason)) }
+                return
+            }
+            let doc: Option<FileDoc> = if blocked is .None { file_decode(path, link, r.out) } else { .None }
+            if move doc is .Some(d) {
+                s.files.doc = move d
+                s.files.pane = .Text
+            } else {
+                s.files.doc = FileDoc { path: path.clone(), link }
+                s.files.pane = .Blocked { why: blocked ?? .Binary }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn file_stored(mut s: State, mut jobs: FileJobs, id: str, name: str, save: FileSave) {
+    if s.files.id == id && s.files.pane == .Text && s.files.doc.path == save.path {
+        s.files.doc.saved = save.text.clone()
+        s.files.doc.stored = !s.files.doc.dirty()
+        if save.leave && !s.files.dirty() { file_close(mut s) }
+        return
+    }
+    let .Some(at) = std.slice.find_index(jobs.drafts, { d => d.name == name && d.doc.path == save.path }) else { return }
+    jobs.drafts[at].doc.saved = save.text.clone()
+    jobs.drafts.retain({ d => d.doc.dirty() })
+}
+
+fn file_verdict(r: FileResult, save: FileSave) -> FileNotice {
+    if r.route == .Archive && save.link { return .Failed { text: "Start the container to save through a link." } }
+    let gone = r.code == .Some(2) || r.code == .Some(3) || r.reason.starts_with("Could not find the file")
+    if r.code is .None && !r.spilled || !gone && r.code is .Some(code) && code != 0 {
+        return .Failed { text: file_sentence("Could not save ${file_name(save.path)}", r.reason) }
+    }
+    let same = !gone && !r.spilled && std.bytes.eq(r.out, save.before)
+    if same || save.force { .None } else { .Changed }
+}
+
+priv fn file_moved(mut s: State, mut jobs: FileJobs, move r: FileResult) -> Option<FileWork> needs { std.sys.Fs } {
+    let FileResult { id, name, route, work, code, reason, .. } = r
+    let ok = code == .Some(0)
+    if r.bare() {
+        jobs.bare = id.clone()
+        if work is .Send { .. } | .Check { .. } | .Write { .. } { return .Some(work.clone()) }
+    }
+    match work {
+        .Check { save } => {
+            let verdict = file_verdict(r, save)
+            if verdict is .None { return .Some(.Write { save: save.clone(), owner: if r.heads.is_empty() { FileOwner {} } else { r.heads[0].owner }, checked: route }) }
+            file_say(mut s, id, name, move verdict)
+        }
+        .Write { save, .. } => {
+            if ok { file_stored(mut s, mut jobs, id, name, save) } else {
+                file_say(mut s, id, name, .Failed { text: file_sentence("Could not save ${file_name(save.path)}", file_cause(code, reason)) })
+            }
+        }
+        .Send { folder, files, at } => {
+            if ok && at + 1 < files.len() { return .Some(.Send { folder: folder.clone(), files: files.clone(), at: at + 1 }) }
+            let file = file_name(files[at])
+            file_say(mut s, id, name, if ok {
+                .Done { text: if files.len() == 1 { "Uploaded $file." } else { "Uploaded ${files.len()} files." }, reveal: "" }
+            } else {
+                .Failed { text: file_sentence("Could not upload $file", file_cause(code, reason)) }
+            })
+            file_relist(mut s, id, folder)
+        }
+        .Fetch { path, stage, to, .. } => {
+            let kept = try std.sys.Fs.lstat("$stage/data")
+            if ok && kept is .Ok(file) && file.kind is .File { return .Some(.Place { stage: stage.clone(), to: to.clone() }) }
+            let _ = file_clear(stage)
+            file_say(mut s, id, name, .Failed { text: file_sentence("Could not download ${file_name(path)}", file_cause(if ok { .Some(3) } else { code }, reason)) })
+        }
+        .Place { stage, to } => {
+            let _ = file_clear(stage)
+            file_say(mut s, id, name, if ok { .Done { text: "Downloaded ${file_name(to)}.", reveal: to.clone() } } else { .Failed { text: file_sentence("Could not write ${file_name(to)}", reason) } })
+        }
+        .List { .. } | .Read { .. } => {}
+    }
+    .None
+}
+
+priv fn file_relist(mut s: State, id: str, folder: str) {
+    if s.files.id == id && s.files.pane == .Folder && s.files.path == folder && s.files.next.is_none() { s.files.next = .Some(.List { path: folder.clone() }) }
+}
+
+fn file_adopt(mut s: State, jobs: FileJobs) -> bool {
+    if s.tab != .Files { return false }
+    let id = ""
+    let name = ""
+    if s.opened() is .Some(c) && c.id != s.files.id {
+        id = c.id.clone()
+        name = c.name()
+    }
+    if id == "" { return false }
+    let fresh = FileState { id: move id, name: name.clone(), leaving: s.files.leaving }
+    if std.slice.find_index(jobs.drafts, { d => d.name == name }) is .Some(at) {
+        fresh.path = jobs.drafts[at].folder.clone()
+        fresh.pane = .Text
+        fresh.doc = FileDoc { focused: false, dragging: false, composing: "", ..jobs.drafts[at].doc.clone() }
+    }
+    fresh.next = .Some(.List { path: fresh.path.clone() })
+    s.files = move fresh
+    true
+}
+
+fn file_keep(mut s: State, mut jobs: FileJobs) {
+    if s.files.id != "" {
+        let kept = std.slice.find_index(jobs.drafts, { d => d.name == s.files.name })
+        if !s.files.dirty() {
+            jobs.drafts.retain({ d => d.name != s.files.name })
+        } else {
+            let known = if kept is .Some(at) { jobs.drafts[at].doc.text.text == s.files.doc.text.text && jobs.drafts[at].doc.saved == s.files.doc.saved } else { false }
+            if !known {
+                jobs.drafts.retain({ d => d.name != s.files.name })
+                jobs.drafts.push(FileDraft { name: s.files.name.clone(), folder: s.files.path.clone(), doc: s.files.doc.clone() })
+            }
+        }
+    }
+    if s.problem == "" { s.files.leaving = false }
+    s.files.unsaved = ""
+    s.files.keeper = ""
+    for d in jobs.drafts {
+        if s.files.keeper != "" { break }
+        s.files.unsaved = file_name(d.doc.path)
+        for c in s.containers { if c.name() == d.name { s.files.keeper = c.id.clone() } }
+    }
+}
+
+fn file_label(work: FileWork) -> str {
+    match work {
+        .Check { save } | .Write { save, .. } => "Saving ${file_name(save.path)}…"
+        .Send { files, at, .. } => if files.len() == 1 { "Uploading ${file_name(files[0])}…" } else { "Uploading ${file_name(files[at])} (${at + 1} of ${files.len()})…" }
+        .Fetch { path, .. } => "Downloading ${file_name(path)}…"
+        .Place { to, .. } => "Downloading ${file_name(to)}…"
+        .List { .. } | .Read { .. } => ""
+    }
+}
+
+priv fn file_launch(mut s: State, mut jobs: FileJobs, id: str, name: str, move work: FileWork) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let route = file_route(s, jobs, id)
+    if work is .Write { save, checked, .. } && checked != route { return file_launch(mut s, mut jobs, id, name, .Check { save: save.clone() }) }
+    let lists = work is .List { .. } | .Read { .. }
+    let stage = if work is .Fetch { stage, .. } | .Place { stage, .. } { stage.clone() } else { "" }
+    let folder = if work is .Send { folder, .. } { folder.clone() } else { "" }
+    let what = if lists { "Could not read the container’s files" } else { "Could not finish the transfer" }
+    let started = try file_start(s.home, id, name, route, move work)
+    match move started {
+        .Ok(job) => if lists { file_drop(std.mem.replace(mut jobs.browse, .Some(move job))) } else { file_drop(std.mem.replace(mut jobs.transfer, .Some(move job))) }
+        .Err(e) => {
+            if stage != "" { let _ = file_clear(stage) }
+            file_say(mut s, id, name, .Failed { text: file_sentence(what, e.reason) })
+            file_relist(mut s, id, folder)
+        }
+    }
+}
+
+priv fn file_order(mut s: State, mut jobs: FileJobs, move order: FileOrder) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if jobs.transfer.is_some() { return }
+    s.files.leaving = false
+    let id = s.files.id.clone()
+    let name = s.files.name.clone()
+    let work: FileWork = match move order {
+        .Save { save } => .Check { save: move save }
+        .Upload { folder, files } => .Send { folder: move folder, files: move files, at: 0 }
+        .Download { path, pack, to } => {
+            let staged = try file_stage()
+            let .Ok(stage) = staged else { return file_say(mut s, id, name, .Failed { text: "Could not make a temporary folder for the download." }) }
+            .Fetch { path: move path, pack, stage, to: move to }
+        }
+    }
+    file_launch(mut s, mut jobs, id, name, move work)
+}
+
+fn drive_files(mut s: State, mut jobs: FileJobs) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let now = std.sys.Clock.now()
+    let changed = file_adopt(mut s, jobs)
+    let label = s.files.transfer.clone()
+    let was = s.files.slow
+    if std.mem.replace(mut jobs.browse, .None) is .Some(job) {
+        let late = now - job.began > FILE_PATIENCE
+        if job.id != s.files.id || s.files.next.is_some() || late {
+            file_drop(.Some(move job))
+            if late && s.files.next.is_none() { s.files.notice = .Failed { text: "The container took too long to answer. Try again." } }
+        } else if job.pump(now + FILE_BUDGET) {
+            file_browsed(mut s, mut jobs, job.finish())
+            changed = true
+        } else {
+            s.files.slow = now - job.began > FILE_SLOW
+            file_drop(std.mem.replace(mut jobs.browse, .Some(move job)))
+        }
+    }
+    if std.mem.replace(mut jobs.transfer, .None) is .Some(job) {
+        if s.files.stopping && !(job.work is .Check { .. } | .Write { .. }) {
+            let id = job.id.clone()
+            let folder = if job.work is .Send { folder, .. } { folder.clone() } else { "" }
+            file_drop(.Some(move job))
+            file_relist(mut s, id, folder)
+            changed = true
+        } else if job.pump(now + FILE_BUDGET) {
+            let id = job.id.clone()
+            let name = job.name.clone()
+            if file_moved(mut s, mut jobs, job.finish()) is .Some(work) { file_launch(mut s, mut jobs, id, name, move work) }
+            changed = true
+        } else {
+            file_drop(std.mem.replace(mut jobs.transfer, .Some(move job)))
+        }
+    }
+    s.files.stopping = false
+    file_keep(mut s, mut jobs)
+    if std.mem.replace(mut s.files.order, .None) is .Some(order) { file_order(mut s, mut jobs, move order) }
+    if std.mem.replace(mut s.files.next, .None) is .Some(next) {
+        let id = s.files.id.clone()
+        let name = s.files.name.clone()
+        file_launch(mut s, mut jobs, id, name, match move next { .List { path } => .List { path: move path }, .Read { path, link } => .Read { path: move path, link } })
+        changed = true
+    }
+    if jobs.browse.is_none() { s.files.slow = false }
+    s.files.transfer = if jobs.transfer is .Some(job) { file_label(job.work) } else { "" }
+    s.files.working = jobs.browse.is_some() || jobs.transfer.is_some()
+    changed || s.files.transfer != label || s.files.slow != was
+}
+
+fn close_files(move jobs: FileJobs) needs { std.sys.Process, std.sys.Fs } {
+    let FileJobs { browse, transfer, .. } = move jobs
+    file_drop(move browse)
+    file_drop(move transfer)
+}

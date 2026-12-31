@@ -1,18 +1,395 @@
 namespace supalight.app
 
-const FILES_AVAILABLE: bool = false
+const FILES_AVAILABLE: bool = true
+const FILE_LIMIT: u64 = 1048576
+const FILE_ROWS: u64 = 2000
+const FILE_LINE: f32 = 17.0
+const FILE_PAD: f32 = 8.0
 
-@derive(Copy) pub struct FileState {}
-@derive(Copy) pub enum FileMsg { Clear }
+pub struct FileEntry { name: str, kind: FileKind, size: Option<u64> = .None, modified: i64 = 0 }
 
-fn update_files(mut s: State, move _action: FileMsg) { s.files = FileState {} }
+@derive(Copy) pub struct FileView { w: f32 = 0.0, h: f32 = 0.0, cell: f32 = 7.0, gutter: f32 = 0.0 }
 
-fn files_panel(_s: State, _l: Look, mut _v: ui.View<Msg>, _c: Container) {}
+pub struct FileDoc {
+    path: str = ""
+    link: bool = false
+    text: FileText = FileText {}
+    saved: str = ""
+    crlf: bool = false
+    mark: bool = false
+    stored: bool = false
+    down: f32 = 0.0
+    across: f32 = 0.0
+    focused: bool = false
+    dragging: bool = false
+    composing: str = ""
+}
 
-@derive(Copy) struct FileJobs {}
+@derive(Copy, Eq) pub enum FileBlock { Large, Binary, Special }
 
-fn watch_files(_s: State, mut _shell: ui.app.Shell<ui.app.Main, Msg>) {}
+@derive(Copy, Eq) pub enum FilePane { Folder, Text, Blocked { why: FileBlock } }
 
-fn drive_files(mut _s: State, mut _jobs: FileJobs) -> bool { false }
+pub enum FileNotice {
+    None
+    Failed { text: str }
+    Done { text: str, reveal: str }
+    Leave
+    Reload
+    Changed
+    Replace { files: Vec<str> }
+}
 
-fn close_files(move _jobs: FileJobs) {}
+pub enum FileRequest { List { path: str }, Read { path: str, link: bool } }
+
+pub struct FileSave { path: str, link: bool, data: Vec<u8>, before: Vec<u8>, text: str, force: bool, leave: bool }
+
+pub enum FileOrder {
+    Save { save: FileSave }
+    Upload { folder: str, files: Vec<str> }
+    Download { path: str, pack: bool, to: str }
+}
+
+pub struct FileState {
+    id: str = ""
+    name: str = ""
+    path: str = "/"
+    listed: bool = false
+    entries: Vec<FileEntry> = []
+    rows: u64 = FILE_ROWS
+    rev: u64 = 0
+    pane: FilePane = .Folder
+    doc: FileDoc = FileDoc {}
+    notice: FileNotice = .None
+    next: Option<FileRequest> = .None
+    order: Option<FileOrder> = .None
+    slow: bool = false
+    working: bool = false
+    transfer: str = ""
+    stopping: bool = false
+    unsaved: str = ""
+    keeper: str = ""
+    leaving: bool = false
+}
+
+pub enum FileInput {
+    Point { row: u64, col: f32, clicks: u32, extend: bool }
+    Drag { row: u64, col: f32 }
+    Release
+    Wheel { dx: f32, dy: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Text { text: str }
+    Compose { text: str }
+    Focus { on: bool }
+}
+
+pub enum FileMsg {
+    Tick
+    Go { path: str }
+    More
+    Open { path: str, link: bool }
+    Close
+    Input { input: FileInput, view: FileView }
+    Save { leave: bool, force: bool }
+    Reload
+    Discard
+    Dismiss
+    Upload
+    Replace
+    Download { path: str, pack: bool }
+    Stop
+    Reveal
+    Quit
+}
+
+pub fn file_join(folder: str, name: str) -> str { if folder == "/" { "/$name" } else { "$folder/$name" } }
+
+pub fn file_parent(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    if at <= 1 { "/" } else { path[0..at - 1].clone() }
+}
+
+pub fn file_name(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..path.len()].clone()
+}
+
+pub fn file_decode(path: str, link: bool, raw: [u8]) -> Option<FileDoc> {
+    if std.bytes.find_byte_opt(raw, 0) is .Some(_) { return .None }
+    let .Ok(whole) = try std.text.from_utf8_slice(raw) else { return .None }
+    let mark = whole.starts_with("\u{feff}")
+    let text = if mark { whole[3..whole.len()].clone() } else { move whole }
+    let unix = text.replace("\r\n", "\n")
+    let crlf = unix.len() < text.len() && unix.replace("\n", "\r\n") == text
+    let shown = if crlf { move unix } else { move text }
+    .Some(FileDoc { path: path.clone(), link, saved: shown.clone(), text: FileText.from_text(move shown), crlf, mark })
+}
+
+fn FileDoc.encode(d: FileDoc, text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if d.mark { out.push_bytes("\u{feff}") }
+    if d.crlf { out.push_bytes(text.replace("\n", "\r\n")) } else { out.push_bytes(text) }
+    out
+}
+
+fn FileDoc.dirty(d: FileDoc) -> bool { d.text.text != d.saved }
+
+fn FileState.dirty(f: FileState) -> bool { f.pane == .Text && f.doc.dirty() }
+
+priv fn FileDoc.rows(view: FileView) -> i64 { std.num.max((view.h / FILE_LINE).to_i64() - 1, 1) }
+
+priv fn FileDoc.scroll(mut d: FileDoc, down: f32, across: f32, view: FileView) {
+    let tall = d.text.starts.len().to_f32() * FILE_LINE + FILE_PAD * 2.0
+    let wide = (d.text.widest() + 4).to_f32() * view.cell + view.gutter
+    d.down = std.num.clamp(down, 0.0, std.num.max(tall - view.h, 0.0))
+    d.across = std.num.clamp(across, 0.0, std.num.max(wide - view.w, 0.0))
+}
+
+priv fn FileDoc.follow(mut d: FileDoc, view: FileView) {
+    let row = d.text.line_of(d.text.caret).to_f32() * FILE_LINE
+    let col = d.text.col(d.text.caret).to_f32() * view.cell
+    let room = std.num.max(view.w - view.gutter - view.cell * 2.0, view.cell)
+    let tall = std.num.max(view.h - FILE_LINE - FILE_PAD * 2.0, 0.0)
+    let down = std.num.clamp(d.down, row - tall, row)
+    let across = std.num.clamp(d.across, col - room, col)
+    d.scroll(down, across, view)
+}
+
+fn file_handles(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !(ui.edit_key(key, mods) is .Pass) { return true }
+    if mods.ctrl { return false }
+    match key {
+        .Up | .Down | .PageUp | .PageDown => true
+        .Enter | .Space => !mods.cmd
+        .Tab => !mods.cmd && !mods.shift && !mods.opt
+        _ => false
+    }
+}
+
+priv fn FileDoc.press(mut d: FileDoc, key: ui.KeyIn, mods: ui.Mods, view: FileView) {
+    let page = FileDoc.rows(view)
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => return d.text.shift(FileHop { unit, right }, extend)
+        .Delete { unit, right } => return d.text.erase(FileHop { unit, right })
+        .SelectAll => {
+            let end = d.text.text.len()
+            return d.text.select(0, end)
+        }
+        .Undo => return d.text.revert()
+        .Redo => return d.text.repeat()
+        .Copy | .Cut | .Paste => return
+        .Pass => {}
+    }
+    match key {
+        .Up if mods.cmd => d.text.point(0, mods.shift)
+        .Down if mods.cmd => {
+            let end = d.text.text.len()
+            d.text.point(end, mods.shift)
+        }
+        .Up => d.text.climb(-1, mods.shift)
+        .Down => d.text.climb(1, mods.shift)
+        .PageUp => d.text.climb(-page, mods.shift)
+        .PageDown => d.text.climb(page, mods.shift)
+        .Enter => d.text.enter()
+        .Space => d.text.insert(" ", true)
+        .Tab => d.text.indent()
+        _ => {}
+    }
+}
+
+fn FileDoc.apply(mut d: FileDoc, input: FileInput, view: FileView) {
+    match input {
+        .Point { row, col, clicks, extend } => {
+            let at = d.text.place(row, col)
+            d.dragging = true
+            if clicks == 2 { d.text.select_word(at) } else if clicks == 3 { d.text.select_line(at) } else { d.text.point(at, extend) }
+        }
+        .Drag { row, col } => {
+            let at = d.text.place(row, col)
+            d.text.point(at, true)
+            d.follow(view)
+        }
+        .Release => d.dragging = false
+        .Wheel { dx, dy } => {
+            let down = d.down + dy
+            let across = d.across + dx
+            d.scroll(down, across, view)
+        }
+        .Key { key, mods } => {
+            d.press(key, mods, view)
+            d.follow(view)
+        }
+        .Text { text } => {
+            d.composing = ""
+            d.text.insert(text, true)
+            d.follow(view)
+        }
+        .Compose { text } => d.composing = text.clone()
+        .Focus { on } => {
+            d.focused = on
+            if !on {
+                d.dragging = false
+                d.composing = ""
+            }
+        }
+    }
+}
+
+priv fn file_clipboard() -> Option<str> needs { std.sys.Process } {
+    let paste = std.sys.command("/usr/bin/pbpaste")
+    paste.env = .Some(["LC_ALL=en_US.UTF-8"])
+    paste.timeout_ns = 2000000000
+    let output: Option<std.sys.Output> = try std.sys.Process.run(paste)
+    match output { .Some(o) if o.status == .Code(0) => .Some(o.stdout.replace("\r\n", "\n").replace("\r", "\n").replace("\u{0}", "")), _ => .None }
+}
+
+priv fn file_input(mut s: State, input: FileInput, view: FileView) needs { std.sys.Process } {
+    if s.files.pane != .Text { return }
+    let edit: ui.EditKey = if input is .Key { key, mods } { ui.edit_key(key, mods) } else { .Pass }
+    let was = s.files.doc.text.text.len()
+    if edit is .Copy | .Cut {
+        let text = s.files.doc.text.selected()
+        if text != "" { s.clipboard = .Some(move text) }
+    }
+    if edit is .Cut { s.files.doc.text.insert("", false) }
+    if edit is .Paste && file_clipboard() is .Some(text) && text != "" {
+        if was + text.len() > FILE_LIMIT {
+            s.files.notice = .Failed { text: "That is too much text to paste here. Upload it as a file instead." }
+        } else {
+            s.files.doc.text.insert(text, false)
+        }
+    }
+    s.files.doc.apply(input, view)
+    if s.files.doc.dirty() {
+        s.files.doc.stored = false
+        s.files.leaving = false
+    }
+}
+
+priv fn file_close(mut s: State) {
+    s.files.pane = .Folder
+    s.files.notice = .None
+    s.files.next = .Some(.List { path: s.files.path.clone() })
+}
+
+priv fn file_upload(mut s: State, move files: Vec<str>, sure: bool) {
+    for file in files {
+        let name = file_name(file)
+        for e in s.files.entries {
+            if e.name != name { continue }
+            if e.kind != .File && e.kind != .FileLink {
+                s.files.notice = .Failed { text: "“$name” already exists here and is not a file." }
+                return
+            }
+            if !sure {
+                s.files.notice = .Replace { files: move files }
+                return
+            }
+        }
+    }
+    s.files.notice = .None
+    s.files.order = .Some(.Upload { folder: s.files.path.clone(), files: move files })
+}
+
+priv fn file_busy(s: State) -> bool { s.files.transfer != "" || s.files.order.is_some() }
+
+priv fn file_save(mut s: State, leave: bool, force: bool) {
+    if file_busy(s) { return }
+    s.files.notice = .None
+    if !s.files.dirty() {
+        if leave { file_close(mut s) }
+        return
+    }
+    let save = FileSave {
+        path: s.files.doc.path.clone()
+        link: s.files.doc.link
+        data: s.files.doc.encode(s.files.doc.text.text)
+        before: s.files.doc.encode(s.files.doc.saved)
+        text: s.files.doc.text.text.clone()
+        force
+        leave
+    }
+    s.files.order = .Some(.Save { save: move save })
+}
+
+fn update_files(mut s: State, move action: FileMsg) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+    match move action {
+        .Tick => {}
+        .Go { path } => {
+            s.files.notice = .None
+            s.files.next = .Some(.List { path: move path })
+        }
+        .More => {
+            s.files.rows += FILE_ROWS
+            s.files.rev += 1
+        }
+        .Open { path, link } => {
+            s.files.notice = .None
+            s.files.next = .Some(.Read { path: move path, link })
+        }
+        .Close => {
+            if s.files.notice is .Leave { s.files.notice = .None } else if s.files.dirty() { s.files.notice = .Leave } else { file_close(mut s) }
+        }
+        .Input { input, view } => file_input(mut s, input, view)
+        .Save { leave, force } => file_save(mut s, leave, force)
+        .Reload => {
+            if s.files.dirty() && !(s.files.notice is .Reload | .Changed) {
+                s.files.notice = .Reload
+                return
+            }
+            s.files.notice = .None
+            s.files.next = .Some(if s.files.pane == .Folder { .List { path: s.files.path.clone() } } else { .Read { path: s.files.doc.path.clone(), link: s.files.doc.link } })
+        }
+        .Discard => file_close(mut s)
+        .Dismiss => s.files.notice = .None
+        .Upload => {
+            if file_busy(s) { return }
+            try {
+                let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Upload to ${s.files.path}"), prompt: .Some("Upload"), allows_multiple: true })?
+                if move picked is .Some(files) && !files.is_empty() { file_upload(mut s, move files, false) }
+            } catch { e => s.files.notice = .Failed { text: "Could not open the file dialog: $e" } }
+        }
+        .Replace => {
+            if std.mem.replace(mut s.files.notice, .None) is .Replace { files } { file_upload(mut s, files.clone(), true) }
+        }
+        .Download { path, pack } => {
+            if file_busy(s) { return }
+            let name = file_name(path)
+            try {
+                let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Download $name"), prompt: .Some("Download"), default_name: .Some(if pack { "$name.tar" } else { name.clone() }) })?
+                if move picked is .Some(to) {
+                    s.files.notice = .None
+                    s.files.order = .Some(.Download { path: move path, pack, to: move to })
+                }
+            } catch { e => s.files.notice = .Failed { text: "Could not open the file dialog: $e" } }
+        }
+        .Stop => s.files.stopping = true
+        .Reveal => {
+            if s.files.notice is .Done { reveal, .. } && reveal != "" {
+                let path = reveal.clone()
+                ui.desktop.reveal_file(path) catch { e => s.files.notice = .Failed { text: "Could not show the file: $e" } }
+            }
+        }
+        .Quit => {
+            let text = if s.files.unsaved != "" { "Unsaved edits to ${s.files.unsaved} will be lost. Quit again to discard them." } else { "${s.files.transfer} Quit again to stop." }
+            let keeper = s.files.keeper.clone()
+            let drafted = s.files.unsaved != ""
+            if keeper != "" && s.open != .Some(keeper.clone()) {
+                s.section = .Containers
+                show(mut s, .Some(keeper.clone()))
+            }
+            if drafted && keeper != "" { s.tab = .Files }
+            s.files.leaving = true
+            s.problem = move text
+        }
+    }
+}
+
+fn watch_files(s: State, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
+    if s.files.working { shell.every("files", std.time.millis(16), .FileAction { action: .Tick }) }
+    if (s.files.unsaved != "" || s.files.transfer != "") && !s.files.leaving {
+        shell.on_close(.FileAction { action: .Quit })
+        shell.on_quit(.FileAction { action: .Quit })
+    }
+}

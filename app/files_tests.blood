@@ -1,0 +1,309 @@
+namespace supalight.app
+
+priv const FACE: FileView = FileView { w: 420.0, h: 200.0, cell: 7.0, gutter: 42.0 }
+
+priv fn browsing() -> State {
+    let s = preview.sample(true)
+    s.open = .Some("web")
+    s.tab = .Files
+    s.files = FileState { id: "web", name: "shop-web-1", path: "/etc", listed: true, entries: [
+        FileEntry { name: "nginx", kind: .Folder }, FileEntry { name: "hosts", kind: .File, size: .Some(9) }, FileEntry { name: "socket", kind: .Other }
+    ] }
+    s
+}
+
+priv fn editing(text: str) -> State {
+    let s = browsing()
+    s.files.pane = .Text
+    if file_decode("/etc/hosts", false, std.bytes.of_str(text)) is .Some(d) { s.files.doc = d.clone() }
+    s
+}
+
+priv fn result(route: FileRoute, move work: FileWork, code: u8, out: str, reason: str) -> FileResult {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(out)
+    FileResult { id: "web", name: "shop-web-1", route, work: move work, out: move bytes, heads: [], code: .Some(code), reason: reason.clone(), spilled: false }
+}
+
+priv fn write(mut s: State, text: str) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } { update_files(mut s, .Input { input: .Text { text: text.clone() }, view: FACE }) }
+
+test "paths join and climb without leaving the root" {
+    assert file_join("/", "a") == "/a" && file_join("/a", "b c") == "/a/b c"
+    assert file_parent("/a/b") == "/a" && file_parent("/a") == "/" && file_parent("/") == "/"
+    assert file_name("/a/b.txt") == "b.txt"
+}
+
+test "a listing keeps odd names and pairs them with their sizes" {
+    let list = file_entries(std.bytes.of_str("dsub dir\u{0}fnew\nline\u{0}f-x\u{0}Flink\u{0}o\u{1}pipe\u{0}\u{0}4096 10 sub dir\n7 20 new\nline\n5 40 link\n0 50 \u{1}pipe\n4096 1 .\n"))
+    assert [e.name.clone() for e in list] == ["sub dir", "new\nline", "-x", "link", "\u{1}pipe"]
+    assert list[0].kind == .Folder && list[0].size.is_none() && list[0].modified == 10
+    assert list[1].size == .Some(7) && list[1].modified == 20
+    assert list[2].size.is_none() && list[3].kind == .FileLink && list[3].modified == 40 && list[4].kind == .Other
+}
+
+test "folders come first and case does not split names" {
+    let names: [(str, FileKind); 5] = [("b", .File), ("Zed", .FolderLink), ("A", .File), ("a", .File), ("ab", .File)]
+    let list = file_sorted([FileEntry { name: name.clone(), kind } for (name, kind) in names])
+    assert [e.name.clone() for e in list] == ["Zed", "A", "a", "ab", "b"]
+}
+
+test "a very large folder shows its items in steps" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let probe = FileProbe { s: browsing(), sent: [] }
+        probe.s.files.entries = [FileEntry { name: "f$i", kind: .File } for i in 0..FILE_ROWS + 5]
+        let last = ui.key("window").child("root").child("content").child("files").child("in-/etc").child("rows").child("item-f${FILE_ROWS + 4}")
+        let shell = ui.FakeShell {}
+        let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
+        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, show_probe)
+        assert scene.rect_of(last).is_none()
+        update_files(mut probe.s, .More)
+        scene.invalidate()
+        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, show_probe)
+        assert scene.rect_of(last).is_some()
+    }
+}
+
+test "an archive listing keeps only direct children" {
+    assert file_child("./") == "" && file_child("./etc/") == "etc" && file_child("./etc/hosts") == "" && file_child("./.env") == ".env"
+}
+
+test "user paths stay separate arguments" {
+    let path = "/tmp/$$(rm -rf x) 'q'"
+    let args = file_args("web", .Shell, .Read { path: path.clone(), link: false }, 0, "644")
+    assert args[args.len() - 1] == path && args[args.len() - 2] == "sh" && !args[args.len() - 3].contains("rm -rf")
+    assert file_args("web", .Archive, .List { path: "/" }, 0, "644") == ["cp", "web:/.", "-"]
+    assert file_args("web", .Archive, .Read { path: path.clone(), link: false }, 0, "644") == ["cp", "-L", "web:$path", "-"]
+}
+
+test "line endings and a byte order mark survive an edit" {
+    let .Some(d) = file_decode("/a", false, std.bytes.of_str("\u{feff}a\r\nb\r\n")) else { fail std.NotFound {} }
+    assert d.text.text == "a\nb\n" && !d.dirty()
+    assert d.encode("a\nc\n") == std.bytes.of_str("\u{feff}a\r\nc\r\n")
+    let .Some(mixed) = file_decode("/a", false, std.bytes.of_str("a\r\nb\n")) else { fail std.NotFound {} }
+    assert mixed.encode(mixed.text.text) == std.bytes.of_str("a\r\nb\n")
+    assert file_decode("/a", false, [1, 0, 2]).is_none() && file_decode("/a", false, [255, 254]).is_none()
+}
+
+test "leaving an edited file asks first and discarding returns to the folder" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let s = editing("one")
+        write(mut s, "x")
+        assert s.files.dirty()
+        update_files(mut s, .Close)
+        assert s.files.notice is .Leave && s.files.pane == .Text
+        update_files(mut s, .Close)
+        assert s.files.notice is .None && s.files.pane == .Text
+        update_files(mut s, .Close)
+        update_files(mut s, .Discard)
+        assert s.files.pane == .Folder && s.files.next is .Some(.List { path }) && path == "/etc"
+        let clean = editing("one")
+        update_files(mut clean, .Close)
+        assert clean.files.pane == .Folder
+    }
+}
+
+test "undoing back to the saved text needs no save" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let s = editing("one")
+        write(mut s, "x")
+        update_files(mut s, .Input { input: .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, view: FACE })
+        assert !s.files.dirty()
+        update_files(mut s, .Save { leave: false, force: false })
+        assert s.files.order.is_none()
+    }
+}
+
+test "reloading an edited file asks once" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let s = editing("one")
+        write(mut s, "x")
+        update_files(mut s, .Reload)
+        assert s.files.notice is .Reload && s.files.next.is_none()
+        update_files(mut s, .Reload)
+        assert s.files.next is .Some(.Read { path, .. }) && path == "/etc/hosts"
+    }
+}
+
+test "copying uses the selection and cutting removes it" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let s = editing("one two")
+        update_files(mut s, .Input { input: .Point { row: 0, col: 5.0, clicks: 2, extend: false }, view: FACE })
+        update_files(mut s, .Input { input: .Key { key: .Char { ch: 'x' }, mods: ui.Mods { cmd: true } }, view: FACE })
+        assert s.clipboard == .Some("two") && s.files.doc.text.text == "one "
+    }
+}
+
+test "a save that finds other contents writes nothing" {
+    let save = FileSave { path: "/etc/hosts", link: false, data: std.bytes.of_str("new"), before: std.bytes.of_str("old"), text: "new", force: false, leave: false }
+    assert file_verdict(result(.Shell, .Check { save: save.clone() }, 0, "old", ""), save) is .None
+    assert file_verdict(result(.Shell, .Check { save: save.clone() }, 0, "other", ""), save) is .Changed
+    assert file_verdict(result(.Shell, .Check { save: save.clone() }, 2, "", ""), save) is .Changed
+    assert file_verdict(result(.Shell, .Check { save: save.clone() }, 3, "", ""), save) is .Changed
+    assert file_verdict(result(.Shell, .Check { save: save.clone() }, 1, "", "paused"), save) is .Failed
+    let forced = FileSave { force: true, ..save.clone() }
+    assert file_verdict(result(.Shell, .Check { save: forced.clone() }, 0, "other", ""), forced) is .None
+    let linked = FileSave { link: true, ..save.clone() }
+    assert file_verdict(result(.Archive, .Check { save: linked.clone() }, 0, "old", ""), linked) is .Failed
+}
+
+test "an answer for another container or an older request changes nothing" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let s = browsing()
+        let jobs = FileJobs {}
+        defer close_files(move jobs)
+        let late = result(.Shell, .List { path: "/tmp" }, 0, "fx\u{0}\u{0}", "")
+        late.id = "db"
+        file_browsed(mut s, mut jobs, move late)
+        assert s.files.path == "/etc" && s.files.entries.len() == 3
+        file_browsed(mut s, mut jobs, result(.Shell, .List { path: "/root" }, 1, "", "Permission denied"))
+        assert s.files.path == "/etc" && s.files.notice is .Failed { text } && text == "Could not open /root. Permission denied."
+        file_browsed(mut s, mut jobs, result(.Shell, .List { path: "/tmp" }, 0, "fx\u{0}\u{0}", ""))
+        assert s.files.path == "/tmp" && s.files.entries[0].name == "x"
+    }
+}
+
+test "a container without a shell is read as an archive" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let s = browsing()
+        let jobs = FileJobs {}
+        defer close_files(move jobs)
+        file_browsed(mut s, mut jobs, result(.Shell, .List { path: "/tmp" }, 127, "", "not found"))
+        assert jobs.bare == "web" && s.files.next is .Some(.List { path }) && path == "/tmp"
+    }
+}
+
+test "unsaved edits outlive the panel and return with the container" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let s = editing("one")
+        let jobs = FileJobs {}
+        defer close_files(move jobs)
+        write(mut s, "x")
+        file_keep(mut s, mut jobs)
+        s.open = .None
+        s.files = FileState {}
+        file_keep(mut s, mut jobs)
+        assert s.files.unsaved == "hosts" && s.files.keeper == "web"
+        s.open = .Some("web")
+        assert file_adopt(mut s, jobs) && s.files.dirty() && s.files.doc.text.text == "xone" && s.files.path == "/etc"
+        update_files(mut s, .Discard)
+        file_keep(mut s, mut jobs)
+        assert s.files.unsaved == "" && jobs.drafts.is_empty()
+    }
+}
+
+test "quitting with unsaved edits warns once and shows them" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let s = editing("one")
+        let jobs = FileJobs {}
+        defer close_files(move jobs)
+        write(mut s, "x")
+        file_keep(mut s, mut jobs)
+        update_files(mut s, .Quit)
+        file_keep(mut s, mut jobs)
+        assert s.files.leaving && s.problem.contains("hosts")
+        s.problem = ""
+        file_keep(mut s, mut jobs)
+        assert !s.files.leaving && s.files.unsaved == "hosts"
+    }
+}
+
+test "uploading over a file asks and never replaces a folder" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let s = browsing()
+        file_upload(mut s, ["/Users/me/hosts"], false)
+        assert s.files.notice is .Replace && s.files.order.is_none()
+        update_files(mut s, .Replace)
+        assert s.files.order is .Some(.Upload { folder, files }) && folder == "/etc" && files == ["/Users/me/hosts"]
+        s.files.order = .None
+        file_upload(mut s, ["/Users/me/nginx"], true)
+        assert s.files.notice is .Failed && s.files.order.is_none()
+    }
+}
+
+test "native dialogs start transfers and cancelling them does nothing" {
+    let s = browsing()
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        update_files(mut s, .Upload)
+        update_files(mut s, .Download { path: "/etc/nginx", pack: true })
+        assert s.files.order.is_none()
+        let asked = ui.desktop.MemoryDesktopCtrl.save_calls()
+        assert asked[0].default_name == .Some("nginx.tar")
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/Users/me/hosts"))
+        update_files(mut s, .Download { path: "/etc/hosts", pack: false })
+        assert s.files.order is .Some(.Download { path, pack, to }) && path == "/etc/hosts" && !pack && to == "/Users/me/hosts"
+    }
+}
+
+test "errors read as sentences without shell noise" {
+    assert file_reason("sh: line 1: can't create /x: Read-only file system\n") == "Read-only file system"
+    assert file_reason("Error response from daemon: Could not find the file /x in container abc\n") == "Could not find the file /x"
+    assert file_sentence("Could not save x", "read-only file system") == "Could not save x. Read-only file system."
+}
+
+priv struct FileProbe { s: State, sent: Vec<Msg> }
+
+priv fn show_probe(p: FileProbe, mut v: ui.View<Msg>) { draw(p.s, mut v) }
+
+priv fn note_probe(mut p: FileProbe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    p.sent.push(move msg)
+    move cmds
+}
+
+priv fn activate(s: State, path: [str]) -> Vec<Msg> {
+    let probe = FileProbe { s: s.clone(), sent: [] }
+    let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, show_probe)
+    let id = ui.key("window").child("root").child("content").child("files")
+    for part in path { id = id.child(part) }
+    scene.input_with(mut probe, .Activate { id }, show_probe, note_probe)
+    let FileProbe { sent, .. } = move probe
+    sent
+}
+
+test "rows open folders and files and offer downloads" {
+    let s = browsing()
+    let folder = activate(s, ["in-/etc", "rows", "item-nginx"])
+    assert folder.len() == 1 && folder[0] is .FileAction { action: .Go { path } } && path == "/etc/nginx"
+    let file = activate(s, ["in-/etc", "rows", "item-hosts"])
+    assert file.len() == 1 && file[0] is .FileAction { action: .Open { path, link } } && path == "/etc/hosts" && !link
+    assert activate(s, ["in-/etc", "rows", "item-socket"]).is_empty()
+    let archive = activate(s, ["in-/etc", "rows", "item-nginx", "download"])
+    assert archive.len() == 1 && archive[0] is .FileAction { action: .Download { path, pack } } && path == "/etc/nginx" && pack
+}
+
+test "typing in the editor reaches the document" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let probe = FileProbe { s: editing("one\ntwo"), sent: [] }
+        let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, show_probe)
+        let id = ui.key("window").child("root").child("content").child("files").child("text")
+        let .Some(area) = scene.rect_of(id) else { fail std.NotFound {} }
+        assert area.x + area.w <= 620.5 && area.y + area.h <= 360.5 && area.h > 180.0
+        scene.input_with(mut probe, .Down { x: area.x + 60.0, y: area.y + FILE_PAD + FILE_LINE * 1.5 }, show_probe, note_probe)
+        assert !probe.sent.is_empty()
+        for msg in probe.sent { if msg is .FileAction { action } { update_files(mut probe.s, action.clone()) } }
+        assert probe.s.files.doc.text.line_of(probe.s.files.doc.text.caret) == 1
+        probe.sent.clear()
+        scene.input_with(mut probe, .Key { key: .Backspace, mods: ui.Mods {} }, show_probe, note_probe)
+        assert probe.sent.len() == 1 && probe.sent[0] is .FileAction { action: .Input { input: .Key { key, .. }, .. } } && key == .Backspace
+    }
+}
+
+test "the wheel scrolls within the text and typing brings the caret back" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let text = ""
+        for i in 0..100u64 { text.push("line $i\n") }
+        let probe = FileProbe { s: editing(text), sent: [] }
+        let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, show_probe)
+        scene.input_with(mut probe, .Wheel { x: 400.0, y: 250.0, dy: 99999.0 }, show_probe, note_probe)
+        for msg in probe.sent { if msg is .FileAction { action } { update_files(mut probe.s, action.clone()) } }
+        let bottom = probe.s.files.doc.down
+        assert bottom > 1000.0 && bottom < 101.0 * FILE_LINE
+        write(mut probe.s, "x")
+        assert probe.s.files.doc.down == 0.0
+    }
+}
