@@ -359,6 +359,17 @@ priv fn retired(command: str, option: Option<str>, cache_images: bool, swap: boo
     .None
 }
 
+priv const CONTEXT: str = "ce5a0a07a07d0f066952f5d71025a0e0a359d1946fc591b42402d051efaa5fbf"
+
+priv fn add_context(config: str, host: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let directory = "$config/contexts/meta/$CONTEXT"
+    if std.sys.Fs.exists("$directory/meta.json")? { return false }
+    std.sys.Fs.make_dir_all(directory)?
+    std.sys.write_text("$directory/meta.json", "{\"Name\":\"supalight\",\"Metadata\":{\"Description\":\"Supalight\"},\"Endpoints\":{\"docker\":{\"Host\":\"$host\",\"SkipTLSVerify\":false}}}")?
+    let chosen = (std.sys.Fs.read_text("$config/config.json") ?? "").contains("\"currentContext\"")
+    !chosen && !std.sys.Fs.exists("/var/run/docker.sock")?
+}
+
 priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
     let host = "unix://$home/docker.sock"
     if !home.starts_with("/") || home.len() > 90 {
@@ -470,6 +481,22 @@ priv fn cli(home: str, command: str) -> u8 needs { std.os.Libc, std.sys.Env, std
         std.sys.Stdio.eprintln("Docker is unavailable. Check $home/machine.log")
         return 1
     }
+    if std.sys.Env.var_non_empty("HOME") is .Some(user) && home == std.path.join(user, ".supalight") {
+        let first = add_context(std.sys.Env.var_non_empty("DOCKER_CONFIG") ?? std.path.join(user, ".docker"), host) catch {
+            e => {
+                std.sys.Stdio.eprintln("Docker context not added. ${e.path}: ${e.kind.message()}")
+                false
+            },
+        }
+        if first {
+            let select = std.sys.command("/bin/sh")
+            select.args = ["-c", "PATH=$$PATH:/opt/homebrew/bin:/usr/local/bin docker context use supalight"]
+            let selected: Option<std.sys.Output> = try std.sys.Process.run(select)
+            if !(selected is .Some(output) && output.status == .Code(0)) {
+                std.sys.Stdio.eprintln("To make Supalight your default, run docker context use supalight")
+            }
+        }
+    }
     std.sys.Stdio.write_out("Supalight ready. DOCKER_HOST=$host\n")?
     0
 }
@@ -493,6 +520,24 @@ test "the persistent disk is created only once" {
         std.sys.write_text("/state/data.raw", "existing")?
         disk("/state")?
         assert std.sys.Fs.read_text("/state/data.raw")? == "existing"
+    }
+}
+
+test "the context is added once and chosen only when no other engine is set up" {
+    provide { std.sys.MemFs } {
+        let host = "unix:///home/.supalight/docker.sock"
+        assert add_context("/home/.docker", host)?
+        let entry = "/home/.docker/contexts/meta/$CONTEXT/meta.json"
+        assert std.sys.Fs.read_text(entry)?.contains("\"Host\":\"$host\"")
+        std.sys.write_text(entry, "edited")?
+        assert !add_context("/home/.docker", host)?
+        assert std.sys.Fs.read_text(entry)? == "edited"
+        std.sys.Fs.make_dir_all("/other/.docker")?
+        std.sys.write_text("/other/.docker/config.json", "{\"currentContext\":\"other\"}")?
+        assert !add_context("/other/.docker", host)?
+        std.sys.Fs.make_dir_all("/var/run")?
+        std.sys.write_text("/var/run/docker.sock", "")?
+        assert !add_context("/third/.docker", host)?
     }
 }
 

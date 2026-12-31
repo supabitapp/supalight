@@ -1,6 +1,6 @@
 # Supalight
 
-Run Docker Engine in a small Linux VM on Apple silicon. Supalight serves a private Docker socket, keeps images and volumes on disk, and releases the VM's memory when idle. It leaves your Docker context alone.
+Run Docker Engine in a small Linux VM on Apple silicon. Supalight serves a private Docker socket, keeps images and volumes on disk, and releases the VM's memory when idle. It adds a `supalight` Docker context and leaves your current one selected.
 
 ## Try it
 
@@ -9,12 +9,12 @@ Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com
 ```sh
 make
 .build/supalight start
-docker --host "$(.build/supalight socket)" run --rm alpine:3.23 uname -m
+docker --context supalight run --rm alpine:3.23 uname -m
 .build/supalight status
 .build/supalight stop
 ```
 
-The container should print `aarch64`. For multiple Docker commands in one shell, start Supalight, unset `DOCKER_CONTEXT`, then run `export DOCKER_HOST=$(.build/supalight socket)`. Use `unset DOCKER_HOST` when finished.
+The container should print `aarch64`. The first `start` adds a Docker context named `supalight` for the instance in `~/.supalight`. If no other Docker engine is set up, it also selects that context, so plain `docker` commands work. Otherwise run `docker context use supalight` to switch. For an instance with its own `SUPALIGHT_HOME`, unset `DOCKER_CONTEXT` and run `export DOCKER_HOST=$(.build/supalight socket)`.
 
 `.build/supalight start` waits for Docker to answer. The `socket` command prints the socket address without starting the VM. Every Docker client uses that one socket. If you used the jobs API, `supalight run` or `SUPALIGHT_SWAP_MIB`, see [Breaking changes](#breaking-changes).
 
