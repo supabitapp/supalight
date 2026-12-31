@@ -4,27 +4,21 @@ set -euo pipefail
 umask 077
 PATH=/usr/bin:/bin
 resources=$(cd "$(dirname "$0")" && pwd -P)
-if [[ $resources == */AppTranslocation/* ]]; then
-    echo "Move Supalight to Applications and reopen it to install the command-line tools." >&2
+installed=/Applications/Supalight.app/Contents/Resources
+if [[ $resources != "$installed" && ! -w $resources ]]; then
+    echo "Move Supalight to Applications and open it there to install the command-line tools." >&2
     exit 1
 fi
 
-system_setup() {
-    local action=$1 choice=$HOME/.supalight/system-setup
-    if [[ $resources != /Applications/Supalight.app/Contents/Resources ]]; then
-        if [[ $action == offer ]]; then return 0; fi
-        echo "Move Supalight to Applications to set up system links." >&2
-        exit 1
-    fi
-    if [[ $action == offer && -e $choice ]]; then return 0; fi
-    mkdir -p "$HOME/.supalight"
-    touch "$choice"
-    osascript "$resources/authorize.applescript" "$action" "$HOME" "$(<"$resources/system-links")"
-}
-
 case ${1:-user} in
-    install|remove) system_setup "$1"; exit ;;
-    user|offer) ;;
+    install|remove)
+        if [[ $resources != "$installed" ]]; then
+            echo "Move Supalight to Applications to set up system links." >&2
+            exit 1
+        fi
+        exec osascript "$resources/authorize.applescript" "$1" "$HOME" "$(<"$resources/system-links")"
+        ;;
+    user) ;;
     *) exit 2 ;;
 esac
 
@@ -32,50 +26,45 @@ bin=$HOME/.supalight/bin
 plugins=${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins
 mkdir -p "$HOME/.supalight" "$plugins"
 
-case "$(readlink "$bin" || true)" in
-    "$resources/bin") ;;
-    */Supalight.app/Contents/Resources/bin) ln -sfn "$resources/bin" "$bin" ;;
-    *)
-        if [[ -e $bin || -L $bin ]]; then
-            echo "Move $bin aside and reopen Supalight to install the command-line tools." >&2
-            exit 1
-        fi
-        ln -s "$resources/bin" "$bin"
-        ;;
-esac
+if [[ -e $bin && ! -L $bin ]]; then
+    echo "Move $bin aside and reopen Supalight to install the command-line tools." >&2
+    exit 1
+fi
+if [[ ! -e $bin || $resources == "$installed" ]]; then ln -sfn "$resources/bin" "$bin"; fi
 
 for plugin in docker-compose docker-buildx; do
     dest=$plugins/$plugin
-    if [[ -e $dest || -L $dest ]]; then continue; fi
-    if [[ -x /usr/local/lib/docker/cli-plugins/$plugin || -x /usr/local/libexec/docker/cli-plugins/$plugin ]]; then continue; fi
-    ln -s "$bin/$plugin" "$dest"
+    if [[ -e $dest || -x /usr/local/lib/docker/cli-plugins/$plugin || -x /usr/local/libexec/docker/cli-plugins/$plugin ]]; then continue; fi
+    ln -sfn "$bin/$plugin" "$dest"
 done
 
-line='case ":$PATH:" in *":$HOME/.supalight/bin:"*) ;; *) export PATH="$PATH:$HOME/.supalight/bin" ;; esac'
-case "${SHELL:-/bin/zsh}" in
-    */fish)
-        profile=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/supalight.fish
-        mkdir -p "$(dirname "$profile")"
-        line='fish_add_path --append --path "$HOME/.supalight/bin"'
-        ;;
-    */bash)
-        profile=$HOME/.bash_profile
-        if [[ ! -e $profile ]]; then
-            if [[ -e $HOME/.bash_login ]]; then profile=$HOME/.bash_login
-            elif [[ -e $HOME/.profile ]]; then profile=$HOME/.profile
+add_path() {
+    local profile line='case ":$PATH:" in *":$HOME/.supalight/bin:"*) ;; *) export PATH="$PATH:$HOME/.supalight/bin" ;; esac'
+    case "${SHELL:-/bin/zsh}" in
+        */fish)
+            profile=${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/supalight.fish
+            line='fish_add_path --append --path "$HOME/.supalight/bin"'
+            mkdir -p "$(dirname "$profile")" || return 1
+            ;;
+        */bash)
+            profile=$HOME/.bash_profile
+            if [[ ! -e $profile ]]; then
+                if [[ -e $HOME/.bash_login ]]; then profile=$HOME/.bash_login
+                elif [[ -e $HOME/.profile ]]; then profile=$HOME/.profile
+                fi
             fi
-        fi
-        ;;
-    */zsh) profile=${ZDOTDIR:-$HOME}/.zshrc ;;
-    *) echo 'Add ~/.supalight/bin to PATH in your shell profile.' >&2; exit 1 ;;
-esac
+            ;;
+        */zsh) profile=${ZDOTDIR:-$HOME}/.zshrc ;;
+        *) return 1 ;;
+    esac
+    if [[ -e $profile && ! -f $profile ]]; then return 1; fi
+    if [[ -f $profile ]] && grep -Fqx "$line" "$profile"; then return 0; fi
+    printf '\n%s\n' "$line" >> "$profile"
+}
 
-if [[ -e $profile && ! -f $profile ]]; then
-    echo "Cannot update $profile. Add ~/.supalight/bin to PATH." >&2
+hinted=$HOME/.supalight/path-hint
+if ! add_path 2>/dev/null && [[ ! -e $hinted && ! -x /usr/local/bin/supalight ]]; then
+    touch "$hinted"
+    echo "Add ~/.supalight/bin to your PATH to use docker and supalight in a terminal." >&2
     exit 1
 fi
-if [[ ! -f $profile ]] || ! grep -Fqx "$line" "$profile"; then
-    printf '\n%s\n' "$line" >> "$profile"
-fi
-
-if [[ ${1:-user} == offer ]]; then system_setup offer; fi

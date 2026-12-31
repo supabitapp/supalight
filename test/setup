@@ -25,15 +25,40 @@ cmp "$HOME/.zshrc" "$tmp/profile"
 
 export HOME=$tmp/existing SHELL=/bin/bash DOCKER_CONFIG="$tmp/custom config"
 mkdir -p "$HOME/bin" "$DOCKER_CONFIG/cli-plugins" "$HOME/.supalight"
-ln -s /bin/false "$HOME/bin/docker"
-ln -s /bin/false "$DOCKER_CONFIG/cli-plugins/docker-compose"
-ln -s /old/Supalight.app/Contents/Resources/bin "$HOME/.supalight/bin"
+ln -s /usr/bin/false "$HOME/bin/docker"
+ln -s /usr/bin/false "$DOCKER_CONFIG/cli-plugins/docker-compose"
+ln -s /removed/docker-buildx "$DOCKER_CONFIG/cli-plugins/docker-buildx"
+ln -s "/removed/Supalight Preview.app/Contents/Resources/bin" "$HOME/.supalight/bin"
 printf 'export PATH="$HOME/bin:$PATH"' > "$HOME/.profile"
 "$setup"
 [[ ! -e $HOME/.bash_profile ]]
-[[ $(readlink "$DOCKER_CONFIG/cli-plugins/docker-compose") == /bin/false ]]
+[[ $(readlink "$DOCKER_CONFIG/cli-plugins/docker-compose") == /usr/bin/false ]]
+[[ $(readlink "$DOCKER_CONFIG/cli-plugins/docker-buildx") == "$HOME/.supalight/bin/docker-buildx" ]]
 "$HOME/.supalight/bin/docker" buildx version
 /bin/bash -ec '. "$HOME/.profile"; [[ $(command -v docker) == "$HOME/bin/docker" ]]; supalight socket'
+
+other=$tmp/Other.app/Contents/Resources/bin
+mkdir -p "$other"
+ln -sfn "$other" "$HOME/.supalight/bin"
+"$setup"
+[[ $(readlink "$HOME/.supalight/bin") == "$other" ]]
+
+rm "$HOME/.supalight/bin"
+mkdir "$HOME/.supalight/bin"
+if "$setup" 2>"$tmp/error"; then exit 1; fi
+grep -Fq "Move $HOME/.supalight/bin aside" "$tmp/error"
+
+export HOME=$tmp/managed SHELL=/bin/zsh
+unset DOCKER_CONFIG
+mkdir "$HOME"
+touch "$HOME/.zshrc"
+chmod 444 "$HOME/.zshrc"
+if [[ ! -x /usr/local/bin/supalight ]]; then
+    if "$setup" 2>"$tmp/error"; then exit 1; fi
+    [[ $(<"$tmp/error") == "Add ~/.supalight/bin to your PATH"* ]]
+fi
+"$setup"
+"$HOME/.supalight/bin/docker" --version
 
 if [[ -n $fish ]]; then
     export HOME=$tmp/fish SHELL=$fish

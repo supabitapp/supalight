@@ -12,9 +12,9 @@ Package {
         Dep { name: "vt", source: .Blood },
     ]
     ffi: Ffi {
-        symbols: ["sl_start_updates", "sl_menubar_*"]
+        symbols: ["sl_start_updates", "sl_menubar_*", "sl_install_*"]
         macos: Link {
-            c_sources: ["updates.m", "menubar.m"]
+            c_sources: ["updates.m", "menubar.m", "install.m"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
             frameworks: ["AppKit"]
         }

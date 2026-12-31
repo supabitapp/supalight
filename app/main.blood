@@ -4,6 +4,11 @@ priv extern service Updates {
     fn start() = "sl_start_updates"
 }
 
+priv extern service Install {
+    fn move_to_applications() -> bool = "sl_install_move"
+    fn offer_links() = "sl_install_offer_links"
+}
+
 const WINDOW: ui.app.WindowKind = ui.app.WindowKind.Standard {
     initial_size: ui.Size { w: 860.0, h: 560.0 }
     min: .Some(ui.Size { w: 620.0, h: 360.0 })
@@ -325,7 +330,6 @@ priv fn setup() -> str needs { std.sys.Process } {
     let script: Option<str> = try resource("setup")
     let .Some(path) = move script else { return "The app is incomplete. Install it again." }
     let command = std.sys.command(path)
-    command.args = ["offer"]
     let output: Option<std.sys.Output> = try std.sys.Process.run_status(command)
     if output is .Some(result) {
         if result.status == .Code(0) { return "" }
@@ -338,12 +342,15 @@ priv fn setup() -> str needs { std.sys.Process } {
 pub fn main() -> u8 fails { std.NotFound } {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, ui.WindowHost, ui.desktop.Host.Live, MenuBarSys } {
         let home = std.sys.Env.var_non_empty("SUPALIGHT_HOME") ?? std.path.join(std.os.env("HOME")?, ".supalight")
+        let personal = std.sys.Env.var_non_empty("SUPALIGHT_HOME").is_none()
+        if personal && (provide { Install } { Install.move_to_applications() }) { return 0 }
+        let problem = if personal { setup() } else { "" }
         let state = State { home, dark: dark() }
         let child: Option<std.sys.IoChild> = .None
-        let problem = if std.sys.Env.var_non_empty("SUPALIGHT_HOME").is_none() { setup() } else { "" }
         begin(mut state, mut child)
         state.problem = move problem
         provide { Updates } { Updates.start() }
+        if personal { provide { Install } { Install.offer_links() } }
         let bar = MenuBar { fd: MenuBarSys.open() }
         let terminals = Terminals.new(resource("bin/docker") ?? "", state.home)
         defer close_terminals(move terminals)

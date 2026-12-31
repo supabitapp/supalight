@@ -15,21 +15,21 @@ links() {
     /bin/bash "$resources/system-links" "$1" "$home" "$tmp"
 }
 
-ln -s /bin/false "$bin/docker"
+ln -s /usr/bin/false "$bin/docker"
 touch "$bin/docker-compose"
 ln -s "$tmp/old.sock" "$socket"
 links install
 links install
-[[ $(readlink "$bin/docker") == /bin/false && ! -L $bin/docker-compose ]]
+[[ $(readlink "$bin/docker") == /usr/bin/false && ! -L $bin/docker-compose ]]
 [[ $(readlink "$bin/supalight") == /Applications/Supalight.app/Contents/Resources/bin/supalight ]]
 [[ $(readlink "$socket") == "$home/.supalight/docker.sock" ]]
 [[ $(plutil -extract ProgramArguments.2 raw "$job") == "$home/.supalight/docker.sock" ]]
 [[ $(plutil -extract ProgramArguments.3 raw "$job") == /var/run/docker.sock ]]
 [[ $(stat -f %Lp "$job") == 644 ]]
-ln -sfn /bin/true "$bin/docker-buildx"
+ln -sfn /usr/bin/true "$bin/docker-buildx"
 links remove
 links remove
-[[ ! -L $bin/supalight && ! -f $job && $(readlink "$bin/docker-buildx") == /bin/true ]]
+[[ ! -L $bin/supalight && ! -f $job && $(readlink "$bin/docker-buildx") == /usr/bin/true ]]
 [[ $(readlink "$socket") == "$tmp/old.sock" ]]
 touch "$tmp/old.sock"
 if links install 2>"$tmp/error"; then exit 1; fi

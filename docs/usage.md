@@ -1,8 +1,8 @@
 # Using Supalight
 
-On an Apple silicon Mac with macOS 15 or later, [build the app](./development.md#build) or unzip an arm64 build from [Releases](https://github.com/supabitapp/supalight/releases).
+On an Apple silicon Mac with macOS 15 or later, [build the app](./development.md#build) or download an arm64 build from [Releases](https://github.com/supabitapp/supalight/releases).
 
-1. Move `Supalight.app` to Applications and open it.
+1. Drag Supalight to Applications and open it there. If you open it from the disk image or Downloads, it offers to move itself.
 2. Choose **Skip** to run without administrator access or **Install** to add [system links](#system-links).
 3. Once the engine starts, run `docker version` in a new terminal. Look for both Client and Server.
 
@@ -41,7 +41,7 @@ While Supalight is open, its menu bar icon shows the running container count. Us
 
 ## Docker CLI and context
 
-Supalight includes the Docker CLI, Compose, Buildx and the macOS Keychain helper. It appends `~/.supalight/bin` to `PATH` for zsh, bash and fish. Add it manually for other shells. Missing plugin links go in `~/.docker/cli-plugins` by default.
+Supalight includes the Docker CLI, Compose, Buildx and the macOS Keychain helper. It appends `~/.supalight/bin` to `PATH` for zsh, bash and fish. For another shell or a read-only profile, it asks once that you add the folder yourself. Missing plugin links go in `~/.docker/cli-plugins` by default.
 
 Starting the engine selects the `supalight` Docker context. Stopping restores your previous context unless you switched away. Sleep keeps the context selected. If Docker connects elsewhere, check `docker context ls` and any `DOCKER_HOST` or `DOCKER_CONTEXT` overrides.
 

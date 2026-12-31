@@ -64,7 +64,7 @@ fi
 
 mkdir -p "$bin"
 for name in "${commands[@]}"; do
-    if [[ ! -e $bin/$name && ! -L $bin/$name ]]; then ln -sh "$tools/$name" "$bin/$name"; fi
+    if [[ ! -e $bin/$name ]]; then ln -sfh "$tools/$name" "$bin/$name"; fi
 done
 
 chmod 644 "$temp"
