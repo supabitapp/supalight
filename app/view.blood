@@ -4,6 +4,7 @@ priv const PAD: f32 = 20.0
 priv const SIDEBAR: f32 = 188.0
 priv const ACTION: f32 = 28.0
 priv const ROW_PAD: ui.Insets = ui.Insets { left: 12.0, right: 8.0 }
+priv const NAME: f32 = 120.0
 
 priv struct Look { t: ui.Theme, theme: ui.tokens.Theme, ok: ui.Color, off: ui.Color, danger: ui.Color }
 
@@ -90,7 +91,7 @@ priv fn nav(s: State, l: Look, mut v: ui.View<Msg>, section: Section, label: str
     v.row(label, ui.Box { style: st, h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
         v.on_click(.Show { section })
         v.system_symbol("icon", symbol, 18.0, 13.0, 1, ui.IconTint.Color { color: ink })
-        words(mut v, "label", label, 13.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, ink, .Fill)
+        words(mut v, "label", label, 13.0, ui.FACE_REGULAR, ink, .Fill)
         v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
     }
 }
@@ -170,8 +171,7 @@ priv fn list(l: Look, mut v: ui.View<Msg>, title: str, note: str, rows: (mut ui.
     v.scroll("list", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 }, ..ui.Box.fill() }, rows)
 }
 
-priv fn name_and_note(l: Look, mut v: ui.View<Msg>, name: str, note: str, taken: f32) {
-    let room = std.num.max(v.width() - SIDEBAR - taken, 80.0)
+priv fn name_and_note(l: Look, mut v: ui.View<Msg>, name: str, note: str, room: f32) {
     let shown = clipped(mut v, name, ui.Font.sized(13.0, ui.FACE_MEDIUM), room)
     let detail = clipped(mut v, note, ui.Font.sized(12.0, ui.FACE_REGULAR), room)
     v.col("words", ui.Box { gap: 2.0 }) { mut v =>
@@ -212,17 +212,18 @@ priv fn links(l: Look, mut v: ui.View<Msg>, addresses: Vec<str>) {
     }
 }
 
-priv fn links_width(addresses: Vec<str>) -> f32 {
-    let width: f32 = 0.0
-    for address in addresses { width += 20.0 + port(address).len().to_f32() * 8.0 }
-    width
-}
-
 priv fn container(s: State, l: Look, mut v: ui.View<Msg>, c: Container, alone: bool) {
     let title = c.title()
-    let ports = c.published()
+    let room = v.width() - SIDEBAR - if alone { 210.0 } else { 150.0 }
+    let ports: Vec<str> = []
+    for address in c.published() {
+        let width = v.measure_text(port(address), ui.Font.sized(12.0, ui.FACE_REGULAR)) + 16.0
+        if room - width < NAME { break }
+        room -= width
+        ports.push(address.clone())
+    }
     dot(mut v, if c.running() { l.ok } else { l.off })
-    name_and_note(l, mut v, title, "${c.status}  ·  ${c.image}", (if alone { 210.0 } else { 150.0 }) + links_width(ports))
+    name_and_note(l, mut v, title, "${c.status}  ·  ${c.image}", room)
     v.row("actions", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
         links(l, mut v, ports)
         if alone && c.running() { icon_button(l, mut v, "restart", "Restart $title", "arrow.clockwise", .Do { act: .Restart, ids: [c.id.clone()] }) }
@@ -239,7 +240,8 @@ priv fn container_list(s: State, l: Look, mut v: ui.View<Msg>) {
         for c in s.containers {
             let own = c.project()
             if own != project {
-                project_row(s, l, mut v, own)
+                if project != "" { v.spacer("after-$project", .Fill, .Fixed { pt: 12.0 }) }
+                if own != "" { project_row(s, l, mut v, own) }
                 project = own
             }
             v.row(c.id, ui.Box { style: st, h: .Fixed { pt: 50.0 }, gap: 12.0, align: .Center }) { mut v =>
@@ -252,7 +254,6 @@ priv fn container_list(s: State, l: Look, mut v: ui.View<Msg>) {
 }
 
 priv fn project_row(s: State, l: Look, mut v: ui.View<Msg>, project: str) {
-    if project == "" { return v.spacer("ungrouped", .Fill, .Fixed { pt: 12.0 }) }
     let ids: Vec<str> = []
     let on = false
     for c in s.containers {
@@ -261,16 +262,19 @@ priv fn project_row(s: State, l: Look, mut v: ui.View<Msg>, project: str) {
             if c.running() { on = true }
         }
     }
+    let room = v.width() - SIDEBAR - 150.0
+    let name = clipped(mut v, project, ui.Font.sized(12.0, ui.FACE_MEDIUM), room)
     v.row("group-$project", ui.Box { h: .Fixed { pt: 36.0 }, gap: 4.0, align: .Center, pad: ROW_PAD }) { mut v =>
-        words(mut v, "name", project, 12.0, ui.FACE_MEDIUM, l.t.muted, .Fill)
+        words(mut v, "name", name, 12.0, ui.FACE_MEDIUM, l.t.muted, .Fill)
         switch(s, l, mut v, on, ids.clone(), project)
         trash(l, mut v, .Containers { ids: ids.clone(), name: project.clone() })
     }
 }
 
 priv fn stored(l: Look, mut v: ui.View<Msg>, key: str, name: str, note: str, used: bool, move target: Target) {
+    let room = v.width() - SIDEBAR - 150.0
     v.row(key, ui.Box { h: .Fixed { pt: if note == "" { 42.0 } else { 50.0 } }, gap: 12.0, align: .Center, pad: ROW_PAD }) { mut v =>
-        name_and_note(l, mut v, name, note, 150.0)
+        name_and_note(l, mut v, name, note, room)
         if used { words(mut v, "use", "In use", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
         trash(l, mut v, move target)
     }
@@ -289,7 +293,7 @@ priv fn image_list(s: State, l: Look, mut v: ui.View<Msg>) {
 }
 
 priv fn volume_list(s: State, l: Look, mut v: ui.View<Msg>) {
-    if s.volumes.is_empty() { return empty(l, mut v, "No volumes yet", "Volumes keep a container's data after you delete it.", "") }
+    if s.volumes.is_empty() { return empty(l, mut v, "No volumes yet", "Volumes keep a container’s data after you delete it.", "") }
     list(l, mut v, "Volumes", "${s.volumes.len()}") { mut v =>
         for volume in s.volumes {
             stored(l, mut v, volume.name, volume.name, "", s.uses_volume(volume.name), .Volume { name: volume.name.clone(), made: volume.created.clone() })
