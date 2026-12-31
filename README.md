@@ -84,7 +84,7 @@ Docker API connections cross between the Mac and the guest over one framed strea
 
 The guest boots Supalight's [own Linux kernel](#kernel-maintenance). The read-only Alpine system runs Alpine's packaged `dockerd`, containerd shim and runc, unmodified, with [embedded containerd](https://docs.docker.com/engine/daemon/embedded-containerd/) and integrated BuildKit. This experimental Docker feature runs containerd in the daemon process. It keeps the containerd image store and omits the Kubernetes CRI service. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc.
 
-A sparse 24 GiB ext4 disk holds `/var/lib`. New disks use the ext4 journal and support file verity. Supalight disables fast commits on new disks because replaying them after an abrupt VM stop can prevent the disk from mounting.
+A sparse 24 GiB ext4 disk holds `/var/lib`. New disks use the ext4 journal and support file verity. Each time the VM sleeps or stops, the guest discards the disk's free blocks, so `data.raw` returns the space of removed images, containers and volumes to the Mac. Supalight disables fast commits on new disks because replaying them after an abrupt VM stop can prevent the disk from mounting.
 
 Existing disks keep their format. Disks with fast commits enabled remain at risk. Use `.build/supalight stop` for a graceful shutdown and keep backups of important data.
 
@@ -247,7 +247,7 @@ Alpine updates do not update this kernel. For a security fix, change the Linux v
 
 ## Verify
 
-`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, both OCI runtimes, a local image build, disk persistence, Mac edits reaching watchers on a share, sleep and concurrent wake. The share check pulls the Linux ARM64 `node:22.23.3-bookworm-slim` image. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
+`make test` runs Blood tests, checks ownership and types, and runs the linter. `make smoke` needs Python 3.9 or later. It uses a temporary VM to verify concurrent startup, streaming, TCP in both directions, UDP publishing, callback restrictions, both OCI runtimes, a local image build, disk persistence, disk space returning to the Mac, Mac edits reaching watchers on a share, sleep and concurrent wake. The share check pulls the Linux ARM64 `node:22.23.3-bookworm-slim` image. Set `SUPALIGHT_TEST_AMD64=1` to exercise translated Node with and without the cache device.
 
 `make test` also runs `make stream`. It builds the [stream package](stream) as a static library, runs its frame fixtures, and replays 4,152 generated event traces against a scripted peer. The harness checks every payload byte and every buffer address, then compares one digest of all I/O calls, results and state with the value pinned in [the harness](stream/test/check.c). A deliberate protocol change updates the pin for both targets in the same commit. `make stream-linux` builds the package for `aarch64-linux-musl`, then links and runs the harness in an Alpine build stage. `make stream-guest` runs that Linux harness inside a temporary VM. The build fails if the generated [C header](stream/stream_abi.h) differs from the committed copy.
 

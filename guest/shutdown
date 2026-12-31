@@ -74,8 +74,10 @@ else
     if [ "$clean" != 1 ]; then state=failed; fi
 fi
 if [ "$state" = failed ] || mountpoint -q /var/lib/docker; then cleanup_engine; fi
+fstrim /var/lib &
 stop rosettad
 stop udhcpc
+wait
 sync
 umount /var/lib
 trap - EXIT
