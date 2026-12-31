@@ -7,8 +7,8 @@ import time
 from network import docker
 
 SERVER = 'require("node:net").createServer(s => s.on("error", () => {}).pipe(s)).listen(8080, "::", 4096, () => console.log("ready"))'
-CLIENTS = 500
-HELD = 3
+CLIENTS = 100
+HELD = 15
 
 
 def main(image):
