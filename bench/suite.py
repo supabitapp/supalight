@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Derived from kiri-bench 1.1.0, https://github.com/libracoder/kiri-bench, revision a4e471c.
 # Licensed under the Apache License, Version 2.0. See bench/suite.LICENSE.
-# Modified for Supalight: engines are named Unix sockets, bind mounts are checked on the Mac,
-# and the engine's CPU and memory are recorded.
+# Modified for Supalight: it measures the one engine DOCKER_HOST names, checks bind mounts on the Mac,
+# records the engine's CPU and memory, and has no comparison command or tuning options.
 
 import argparse
 import concurrent.futures
@@ -22,15 +22,14 @@ import time
 import uuid
 from pathlib import Path
 
-VERSION = "1.1.0"
-SCHEMA_VERSION = 1
 SUITES = ["lifecycle", "api", "storage", "network", "resources"]
 IMAGE = "alpine"
 IPERF_IMAGE = "networkstatic/iperf3"
 HTTP_IMAGE = "nginx:alpine"
 REMOVALS = {"container": ["rm", "-f"], "volume": ["volume", "rm"], "image": ["rmi", "-f"]}
-WORKLOAD = ["runs", "io_runs", "parallel", "transfer_mb", "storage_mb", "net_seconds", "http_requests", "density"]
-QUICK = {"warmup": 1, "runs": 3, "io_runs": 2, "transfer_mb": 16, "storage_mb": 32, "net_seconds": 2,
+FULL = {"warmup": 3, "runs": 30, "io_runs": 5, "parallel": 4, "transfer_mb": 200, "storage_mb": 1024, "net_seconds": 5,
+        "http_requests": 200, "density": 20}
+QUICK = {**FULL, "warmup": 1, "runs": 3, "io_runs": 2, "transfer_mb": 16, "storage_mb": 32, "net_seconds": 2,
          "http_requests": 10, "density": 3}
 
 
@@ -46,48 +45,33 @@ def stats(values):
     return result
 
 
-def safe_name(value):
-    return "".join(c if c.isalnum() or c in "-_" else "-" for c in value)
-
-
 class Run:
     def __init__(self, args):
         self.args = args
-        self.name, _, url = args.engine.partition("=")
-        if not url.startswith("unix:///"):
-            raise SystemExit("name the engine as NAME=unix:///absolute/path/docker.sock")
-        self.socket = url.removeprefix("unix://")
-        self.env = {key: value for key, value in os.environ.items() if key not in ("DOCKER_CONTEXT", "BUILDX_BUILDER")}
-        self.env["DOCKER_HOST"] = url
-        self.out = Path(args.out).resolve()
+        self.socket = os.environ["DOCKER_HOST"].removeprefix("unix://")
+        self.out = Path(args.out)
         self.id = uuid.uuid4().hex[:12]
         self.resources = []
         self.measurements = []
         self.skipped = []
         self.started = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        (self.out / "raw").mkdir(parents=True, exist_ok=False)
-
-    def write(self, relative, value):
-        (self.out / relative).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        self.out.mkdir(parents=True)
 
     def own(self, kind, name):
-        self.resources.append({"kind": kind, "name": name})
-        self.write("manifest.json", {"engine": self.name, "resources": self.resources})
+        self.resources.append((kind, name))
         return name
 
     def container(self, purpose):
-        return self.own("container", f"bench-{self.id}-{safe_name(purpose)}")
+        return self.own("container", f"bench-{self.id}-{purpose}")
 
     def cleanup(self):
-        for item in reversed(self.resources):
-            self.docker(*REMOVALS[item["kind"]], item["name"], check=False, timeout=30)
-        self.resources.clear()
-        self.write("manifest.json", {"engine": self.name, "resources": []})
+        for kind, name in reversed(self.resources):
+            self.docker(*REMOVALS[kind], name, check=False, timeout=30)
 
     def docker(self, *args, check=True, timeout=120, input_data=None, discard=False):
         command = ["docker", *map(str, args)]
         try:
-            result = subprocess.run(command, input=input_data, env=self.env, timeout=timeout,
+            result = subprocess.run(command, input=input_data, timeout=timeout,
                                     stdout=subprocess.DEVNULL if discard else subprocess.PIPE, stderr=subprocess.PIPE)
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(f"timed out after {timeout}s: {' '.join(command)}") from error
@@ -129,7 +113,6 @@ class Run:
             measurement["value_unit"] = unit
             measurement["value"] = stats([sample["value"] for sample in good if sample["value"] is not None])
         self.measurements.append(measurement)
-        self.write(f"raw/{safe_name(name)}.json", measurement)
         print(f"  {name}: {measurement['status']}", flush=True)
 
     def skip(self, name, reason):
@@ -139,16 +122,14 @@ class Run:
     def summary(self):
         info = json.loads(self.text("info", "--format", "{{json .}}", timeout=30))
         return {
-            "schema_version": SCHEMA_VERSION, "suite_version": VERSION, "run_id": self.id, "engine": self.name,
             "started": self.started, "finished": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "environment": {
                 "system": platform.system(), "release": platform.release(), "machine": platform.machine(),
-                "cpu_count": os.cpu_count(), "load_average": os.getloadavg(), "label": self.args.label,
-                "iperf3": bool(shutil.which("iperf3")), "engine_version": info.get("ServerVersion"),
+                "cpu_count": os.cpu_count(), "load_average": os.getloadavg(), "engine_version": info.get("ServerVersion"),
                 "engine_kernel": info.get("KernelVersion"), "engine_cpus": info.get("NCPU"),
                 "engine_memory_bytes": info.get("MemTotal"), "engine_runtime": info.get("DefaultRuntime"),
             },
-            "options": {key: value for key, value in vars(self.args).items() if key not in ("func", "engine", "out")},
+            "options": {key: value for key, value in vars(self.args).items() if key != "out"},
             "measurements": self.measurements, "skipped": self.skipped,
         }
 
@@ -338,8 +319,6 @@ def resources(run):
         names = [run.container(f"density-{index}-{number}") for number in range(run.args.density)]
         for name in names:
             run.docker("run", "-d", "--name", name, IMAGE, "sleep", "3600")
-        sample = run.text("stats", "--no-stream", "--format", "{{json .}}", *names, timeout=60)
-        run.write(f"raw/density-stats-{index + 1}.json", [json.loads(line) for line in sample.splitlines() if line.strip()])
         run.docker("rm", "-f", *names, timeout=60)
 
     run.measure("resources.density", density, run.args.io_runs, "containers/s", run.args.density)
@@ -351,101 +330,53 @@ RUNNERS = {"lifecycle": lifecycle, "api": direct, "storage": storage, "network":
 def cell(measurement):
     value = measurement.get("value")
     if value:
-        return value["median"], f"{value['median']:.1f} {measurement['value_unit']}"
+        return f"{value['median']:.1f} {measurement['value_unit']}"
     seconds = measurement["seconds"]
-    return (seconds["median"], f"{seconds['median'] * 1000:.1f} ms") if seconds else (None, "failed")
+    return f"{seconds['median'] * 1000:.1f} ms" if seconds else "failed"
 
 
 def report(summary):
     environment = summary["environment"]
     lines = [
-        f"# {summary['engine']}", "",
+        "# Supalight", "",
         f"- Engine: Docker {environment['engine_version']}, kernel {environment['engine_kernel']}, "
         f"{environment['engine_cpus']} CPUs, {environment['engine_memory_bytes'] / 2 ** 30:.1f} GiB, {environment['engine_runtime']}",
         f"- Mac: {environment['system']} {environment['release']} ({environment['machine']}), {environment['cpu_count']} cores, "
         f"load average {environment['load_average'][0]:.1f} at the end",
-        f"- Started: {summary['started']}", f"- Label: {environment['label']}", "",
+        f"- Started: {summary['started']}", "",
         "| Test | Status | Runs | Median | p95 seconds |", "|---|---|---:|---:|---:|",
     ]
     for item in summary["measurements"]:
         seconds = item["seconds"]
-        lines.append(f"| {item['name']} | {item['status']} | {item['runs']} | {cell(item)[1]} | "
+        lines.append(f"| {item['name']} | {item['status']} | {item['runs']} | {cell(item)} | "
                      f"{seconds.get('p95', seconds.get('median', 0)):.4f} |")
     if summary["skipped"]:
         lines += ["", "Skipped:", "", *(f"- {item['name']}: {item['reason']}" for item in summary["skipped"])]
     return "\n".join(lines) + "\n"
 
 
-def measure(args):
+def main():
+    parser = argparse.ArgumentParser(description="Measure the Docker engine at DOCKER_HOST: lifecycle, API, storage, network and density.")
+    parser.add_argument("--out", required=True, help="new directory for report.md and summary.json")
+    parser.add_argument("--suite", default=",".join(SUITES), help=f"comma-separated: {','.join(SUITES)}")
+    parser.add_argument("--quick", action="store_true", help="fewer runs and smaller transfers")
+    args = parser.parse_args()
+    args.suite = args.suite.split(",")
+    unknown = set(args.suite) - set(SUITES)
+    if unknown:
+        raise SystemExit(f"unknown suites: {', '.join(sorted(unknown))}")
+    vars(args).update(QUICK if args.quick else FULL)
     run = Run(args)
     try:
         for suite in args.suite:
             print(f"[{suite}]", flush=True)
             RUNNERS[suite](run)
     finally:
-        if not args.keep:
-            run.cleanup()
+        run.cleanup()
         summary = run.summary()
-        run.write("summary.json", summary)
+        (run.out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         (run.out / "report.md").write_text(report(summary), encoding="utf-8")
-    print(f"Results: {run.out}")
     return 1 if any(item["failures"] for item in run.measurements) else 0
-
-
-def compare(args):
-    summaries = [json.loads(Path(path).read_text(encoding="utf-8")) for path in args.summaries]
-    names = [summary["engine"] for summary in summaries]
-    tables = [{item["name"]: item for item in summary["measurements"]} for summary in summaries]
-    lines = [f"| Test | {' | '.join(names)} | {names[0]} / {names[-1]} |", "|---|" + "---:|" * (len(names) + 1)]
-    for name in tables[0]:
-        cells = [cell(table[name]) if name in table else (None, "missing") for table in tables]
-        first, last = cells[0][0], cells[-1][0]
-        ratio = f"{first / last:.2f}x" if first and last else ""
-        lines.append(f"| {name} | {' | '.join(text for _, text in cells)} | {ratio} |")
-    output = "\n".join(lines) + "\n"
-    if args.out:
-        Path(args.out).write_text(output, encoding="utf-8")
-    print(output, end="")
-    return 0
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Measure a Docker engine's lifecycle, API, storage, network and density.")
-    commands = parser.add_subparsers(dest="action", required=True)
-    run = commands.add_parser("run")
-    run.add_argument("engine", metavar="NAME=unix:///path/to/docker.sock")
-    run.add_argument("--out", required=True, help="new directory for summary.json, report.md and raw samples")
-    run.add_argument("--label", default="unlabeled")
-    run.add_argument("--suite", default=",".join(SUITES), help=f"comma-separated: {','.join(SUITES)}")
-    run.add_argument("--quick", action="store_true")
-    run.add_argument("--warmup", type=int, default=3)
-    run.add_argument("--runs", type=int, default=30)
-    run.add_argument("--io-runs", type=int, default=5)
-    run.add_argument("--parallel", type=int, default=4)
-    run.add_argument("--transfer-mb", type=int, default=200)
-    run.add_argument("--storage-mb", type=int, default=1024)
-    run.add_argument("--net-seconds", type=int, default=5)
-    run.add_argument("--http-requests", type=int, default=200)
-    run.add_argument("--density", type=int, default=20)
-    run.add_argument("--keep", action="store_true", help="keep test resources for debugging")
-    run.set_defaults(func=measure)
-    comparison = commands.add_parser("compare")
-    comparison.add_argument("summaries", nargs="+", metavar="summary.json")
-    comparison.add_argument("--out")
-    comparison.set_defaults(func=compare)
-    args = parser.parse_args()
-    if args.action == "run":
-        args.suite = [suite.strip() for suite in args.suite.split(",") if suite.strip()]
-        unknown = set(args.suite) - set(SUITES)
-        if unknown:
-            raise SystemExit(f"unknown suites: {', '.join(sorted(unknown))}")
-        if args.quick:
-            for name, limit in QUICK.items():
-                setattr(args, name, min(getattr(args, name), limit))
-        for name in WORKLOAD:
-            if getattr(args, name) < 1:
-                raise SystemExit(f"--{name.replace('_', '-')} must be at least 1")
-    return args.func(args)
 
 
 if __name__ == "__main__":

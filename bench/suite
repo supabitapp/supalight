@@ -2,11 +2,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 cli=${SUPALIGHT_BIN:-.build/supalight}
-out=$PWD/.build/bench/$(date -u +%Y%m%dT%H%M%SZ)
+out=.build/bench/$(date -u +%Y%m%dT%H%M%SZ)
 SUPALIGHT_HOME=$(mktemp -d /tmp/supalight.XXXXXX)
 export SUPALIGHT_HOME
 export SUPALIGHT_CPUS="${SUPALIGHT_CPUS:-2}" SUPALIGHT_MEMORY_MIB="${SUPALIGHT_MEMORY_MIB:-8192}"
-unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER SUPALIGHT_HOST_PORTS
+unset DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS_VERIFY BUILDX_BUILDER
+DOCKER_HOST=$("$cli" socket)
+export DOCKER_HOST
 cleanup() {
     if "$cli" stop; then
         rm -rf "$SUPALIGHT_HOME"
@@ -16,8 +18,7 @@ cleanup() {
 }
 trap cleanup EXIT
 "$cli" start
-mkdir -p "$(dirname "$out")"
 status=0
-python3 bench/suite.py run "Supalight=$("$cli" socket)" --out "$out" "$@" || status=$?
+python3 bench/suite.py --out "$out" "$@" || status=$?
 cat "$out/report.md"
 exit "$status"
