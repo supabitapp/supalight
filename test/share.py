@@ -374,12 +374,13 @@ def check_writer(watcher):
     return len(written), events
 
 
-def check_loop(share):
-    busy = share / "busy"
+def check_loop(watcher):
+    busy = watcher.share / "busy"
     replace(busy / "edited.cjs", MODULE % token(0))
     (busy / "loop.cjs").write_text(LOOP)
     (busy / "boots").unlink(missing_ok=True)
-    service = docker("run", "-d", "--platform=linux/arm64", "--network=none", "-v", f"{share}:/share", NODE,
+    watcher.settle()
+    service = docker("run", "-d", "--platform=linux/arm64", "--network=none", "-v", f"{watcher.share}:/share", NODE,
                      "node", "--watch", "/share/busy/loop.cjs")
 
     def boots(expected):
@@ -435,7 +436,7 @@ def main(cli, saves, singles, rounds):
             check_reconnect(watcher)
             for _ in range(rounds):
                 writes, events = check_writer(watcher)
-                check_loop(share)
+                check_loop(watcher)
                 print(f"writing container: {writes} writes, {events} events, no restart loop")
             check_overflow(watcher)
             service = Service(share, reload_names(singles, bursts))

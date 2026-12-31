@@ -17,7 +17,7 @@
 #include <linux/uaccess.h>
 #include "share.h"
 
-enum { SL_SHARE_LOOKUPS = 4096, SL_SHARE_CHANGES = 256, SL_SHARE_LOCAL_BITS = 10 };
+enum { SL_SHARE_LOOKUPS = 4096, SL_SHARE_CHANGES = 256, SL_SHARE_LOCAL_BITS = 12 };
 
 struct change {
     struct path parent;
@@ -56,8 +56,6 @@ static int changed_here(struct fsnotify_group *group, u32 mask, const void *data
     struct inode *inode = fsnotify_data_inode(data, data_type);
 
     if (current == READ_ONCE(applier) || !inode || !S_ISREG(inode->i_mode)) return 0;
-    if (!(mask & FS_EVENT_ON_CHILD) && !READ_ONCE(inode->i_fsnotify_mask) && !(dir && READ_ONCE(dir->i_fsnotify_mask)))
-        return 0;
     spin_lock(&recent);
     locals[hash_long(inode->i_ino, SL_SHARE_LOCAL_BITS)] = (struct local){inode->i_sb, inode->i_ino, jiffies};
     spin_unlock(&recent);
