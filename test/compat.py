@@ -126,7 +126,7 @@ db.commit()
     def test_atomic_save(self):
         source, reader = self.shared_reader()
         previous = "before"
-        for value in ("a longer replacement", "new"):
+        for value in ("a longer replacement", "new", "end"):
             saved = self.project / "saved"
             saved.write_text(value)
             saved.replace(source)

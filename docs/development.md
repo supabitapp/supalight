@@ -43,7 +43,9 @@ UDP ports use `host/datagram.m` and `guest/datagram.blood`.
 
 The worker shares `/Users`, `/Volumes` and `/private` with the guest over virtiofs (`guest/share.h`, `host/configuration.m`). `guest/boot` mounts them at the same paths and binds `/tmp` and `/var/folders` from `/private`.
 
-Linux does not learn about a change made on the Mac. Three pieces close that gap:
+When an editor replaces a file on the Mac, Linux can still have the old file cached under that name. If a read-only open returns `ENOENT` on virtiofs, [the guest kernel patch](../guest/virtiofs-open.patch) expires the cached entry and asks Linux to look up the path again. This works even when no process watches the directory. The patch excludes writes, creation and truncation.
+
+For applications that watch files, three components deliver change notifications:
 
 1. The `refresh.c` module lists the paths that containers watch. `guest/share.blood` sends that list to the worker once a second over port 2381.
 2. The worker follows those directories with the Mac's file event service, and also compares each watched path with its last known state once a second (`host/share.m`). It sends the paths that changed back to the guest.

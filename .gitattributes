@@ -1,1 +1,2 @@
 * text=auto eol=lf
+guest/*.patch whitespace=-space-before-tab

@@ -28,7 +28,7 @@ hooks {
         check = "make test"
       }
       ["guest"] {
-        glob = List("guest/*.c", "guest/*.h", "guest/Kbuild", "guest/kernel.config", "guest/Dockerfile")
+        glob = List("guest/*.c", "guest/*.h", "guest/Kbuild", "guest/kernel.config", "guest/*.patch", "guest/Dockerfile")
         check = "make guest"
       }
     }
