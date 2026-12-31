@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+
+PATH=/usr/bin:/bin
+umask 022
+action=$1
+target=$2/.supalight/docker.sock
+root=${3%/}
+bin=$root/usr/local/bin
+tools=/Applications/Supalight.app/Contents/Resources/bin
+socket=$root/var/run/docker.sock
+backup=$root/var/run/app.supabit.supalight.previous
+label=app.supabit.supalight.socket
+job=$root/Library/LaunchDaemons/$label.plist
+commands=(supalight docker docker-compose docker-buildx docker-credential-osxkeychain)
+
+if [[ -L $root/usr/local || -L $bin ]]; then
+    echo "Cannot install tools through a symbolic link at /usr/local or /usr/local/bin." >&2
+    exit 1
+fi
+if [[ -e $job || -L $job ]]; then
+    if [[ -L $job || $(plutil -extract ProgramArguments.2 raw "$job") != "$target" ]]; then
+        echo "Another account already manages the system Docker socket." >&2
+        exit 1
+    fi
+fi
+
+if [[ $action == remove ]]; then
+    if [[ -f $job ]]; then rm "$job"; fi
+    if [[ $(readlink "$socket" || true) == "$target" ]]; then
+        rm "$socket"
+        if [[ -L $backup ]]; then mv "$backup" "$socket"; fi
+    fi
+    for name in "${commands[@]}"; do
+        if [[ $(readlink "$bin/$name" || true) == "$tools/$name" ]]; then rm "$bin/$name"; fi
+    done
+    exit 0
+fi
+
+[[ $action == install ]]
+temp=$(mktemp "$job.XXXXXXXX")
+trap 'rm -f "$temp"' EXIT
+plutil -create xml1 "$temp"
+plutil -insert Label -string "$label" "$temp"
+plutil -insert RunAtLoad -bool YES "$temp"
+plutil -insert ProgramArguments -array "$temp"
+for arg in /bin/ln -sh "$target" /var/run/docker.sock; do
+    plutil -insert ProgramArguments -string "$arg" -append "$temp"
+done
+if [[ $(readlink "$socket" || true) != "$target" ]]; then
+    if [[ -e $socket && ( ! -L $socket || ! -S $socket ) ]]; then
+        echo "Another service uses /var/run/docker.sock. Stop it and run supalight setup to retry." >&2
+        exit 1
+    fi
+    if [[ -L $socket ]]; then
+        if [[ -e $backup || -L $backup ]]; then
+            echo "The system Docker socket link changed. Its previous target is still saved." >&2
+            exit 1
+        fi
+        mv "$socket" "$backup"
+    fi
+    ln -sh "$target" "$socket"
+fi
+
+mkdir -p "$bin"
+for name in "${commands[@]}"; do
+    if [[ ! -e $bin/$name && ! -L $bin/$name ]]; then ln -sh "$tools/$name" "$bin/$name"; fi
+done
+
+chmod 644 "$temp"
+mv "$temp" "$job"

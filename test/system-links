@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+
+resources=$(cd "$1/Contents/Resources" && pwd -P)
+tmp=$(mktemp -d /tmp/supalight-links.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+bin=$tmp/usr/local/bin
+socket=$tmp/var/run/docker.sock
+job=$tmp/Library/LaunchDaemons/app.supabit.supalight.socket.plist
+home="$tmp/O'Brien & Co"
+mkdir -p "$bin" "$tmp/var/run" "$tmp/Library/LaunchDaemons" "$home/.supalight"
+osacompile -o "$tmp/authorize.scpt" "$resources/authorize.applescript"
+
+links() {
+    /bin/bash "$resources/system-links" "$1" "$home" "$tmp"
+}
+
+ln -s /bin/false "$bin/docker"
+touch "$bin/docker-compose"
+ln -s "$tmp/old.sock" "$socket"
+links install
+links install
+[[ $(readlink "$bin/docker") == /bin/false && ! -L $bin/docker-compose ]]
+[[ $(readlink "$bin/supalight") == /Applications/Supalight.app/Contents/Resources/bin/supalight ]]
+[[ $(readlink "$socket") == "$home/.supalight/docker.sock" ]]
+[[ $(plutil -extract ProgramArguments.2 raw "$job") == "$home/.supalight/docker.sock" ]]
+[[ $(plutil -extract ProgramArguments.3 raw "$job") == /var/run/docker.sock ]]
+[[ $(stat -f %Lp "$job") == 644 ]]
+ln -sfn /bin/true "$bin/docker-buildx"
+links remove
+links remove
+[[ ! -L $bin/supalight && ! -f $job && $(readlink "$bin/docker-buildx") == /bin/true ]]
+[[ $(readlink "$socket") == "$tmp/old.sock" ]]
+touch "$tmp/old.sock"
+if links install 2>"$tmp/error"; then exit 1; fi
+[[ $(readlink "$socket") == "$tmp/old.sock" && ! -e $job ]]
+rm "$socket"
+touch "$socket"
+if links install 2>"$tmp/error"; then exit 1; fi
+[[ -f $socket && ! -L $socket ]]
+rm "$socket" "$tmp/old.sock"
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$tmp/old.sock"
+ln -s "$tmp/old.sock" "$socket"
+links install
+[[ $(readlink "$socket") == "$home/.supalight/docker.sock" ]]
+links remove
+[[ -S $socket && $(readlink "$socket") == "$tmp/old.sock" ]]

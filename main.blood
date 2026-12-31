@@ -67,12 +67,13 @@ priv fn control_lock(home: str, inherited: Option<str>) -> std.os.Fd needs { std
     move fd
 }
 
-priv fn serve(home: str, record: str, move worker: std.sys.Command, move control: std.os.Fd) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } fails { std.sys.IoError } {
+priv fn serve(home: str, record: str, move worker: std.sys.Command, move control: std.os.Fd) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let handoff = Option.Some(move control)
     defer { if move handoff is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
     let lock = std.sys.Fs.open("$home/machine.lock", .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    defer restore_context(home)
     let record_path = "$home/settings"
     std.sys.write_text("$record_path.new", record)?
     std.sys.Fs.rename("$record_path.new", record_path)?
@@ -181,19 +182,6 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
     false
 }
 
-priv const CONTEXT: str = "ce5a0a07a07d0f066952f5d71025a0e0a359d1946fc591b42402d051efaa5fbf"
-
-priv fn add_context(config: str, host: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let directory = "$config/contexts/meta/$CONTEXT"
-    if std.sys.Fs.exists("$directory/meta.json")? { return false }
-    std.sys.Fs.make_dir_all(directory)?
-    std.sys.write_text("$directory/meta.json.new", "{\"Name\":\"supalight\",\"Metadata\":{\"Description\":\"Supalight\"},\"Endpoints\":{\"docker\":{\"Host\":${std.json.encode(host)},\"SkipTLSVerify\":false}}}")?
-    std.sys.Fs.rename("$directory/meta.json.new", "$directory/meta.json")?
-    let chosen = (std.sys.Fs.read_text("$config/config.json") ?? "").contains("\"currentContext\"")
-    let socket = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/var/run/docker.sock"))
-    !chosen && socket is .Err(std.sys.IoError { kind: .NotFound, .. })
-}
-
 priv fn status(home: str, host: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
     let deadline = std.sys.Clock.now() + 5000000000
     loop {
@@ -217,22 +205,6 @@ priv fn status(home: str, host: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.
     1
 }
 
-priv fn offer_context(user: str, host: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let first = add_context(std.sys.Env.var_non_empty("DOCKER_CONFIG") ?? std.path.join(user, ".docker"), host) catch {
-        e => {
-            std.sys.Stdio.eprintln("Docker context not added. ${e.path}: ${e.kind.message()}")
-            false
-        },
-    }
-    if !first { return }
-    let select = std.sys.command("/bin/sh")
-    select.args = ["-c", "PATH=\"$$HOME/.supalight/bin:$$PATH:/opt/homebrew/bin:/usr/local/bin\" docker context use supalight"]
-    let selected: Option<std.sys.Output> = try std.sys.Process.run(select)
-    if !(selected is .Some(output) && output.status == .Code(0)) {
-        std.sys.Stdio.eprintln("To make Supalight your default, run docker context use supalight")
-    }
-}
-
 priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
     let host = "unix://$home/docker.sock"
     if !home.starts_with("/") || home.len() > 90 {
@@ -245,11 +217,24 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
     }
     if command == "status" { return status(home, host)? }
     let option = std.sys.Env.arg(1)
+    if command == "setup" && (option.is_none() || option == .Some("--remove")) && std.sys.Env.arg(2).is_none() {
+        let path = std.sys.Process.self_path()?
+        let .Ok(directory) = try std.path.parent(path) else { fail std.sys.io(.Invalid, path) }
+        let setup = std.sys.command(std.path.normalize(std.path.join(directory, "../setup")))
+        if !directory.ends_with("/Contents/Resources/engine") || !std.sys.Fs.exists(setup.program)? {
+            std.sys.Stdio.eprintln("Run setup with the copy of supalight inside Supalight.app.")
+            return 1
+        }
+        setup.args = [if option.is_none() { "install" } else { "remove" }]
+        setup.stderr = .Inherit
+        setup.stdout = .Inherit
+        return if std.sys.Process.run_status(setup)?.status == .Code(0) { 0 } else { 1 }
+    }
     let start = command == "start" && option.is_none()
     let force = option == .Some("--force") && std.sys.Env.arg(2).is_none()
     let stopping = command == "stop" && (option.is_none() || force)
     if command != "serve" && !start && !stopping {
-        std.sys.Stdio.write_out("Usage: supalight start | status | socket | stop [--force]\n")?
+        std.sys.Stdio.write_out("Usage: supalight start | status | socket | stop [--force] | setup [--remove]\n")?
         return if command == "help" { 0 } else { 2 }
     }
     if !std.sys.Fs.exists(home)? {
@@ -288,11 +273,12 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
         return serve(home, record, move worker, move control)?
     }
     let path = "$home/docker.sock"
+    let control = control_lock(home, .None)?
+    defer std.sys.Fs.close_quiet(move control)
+    let running = locked("$home/machine.lock")?
     let ready = {
-        let control = control_lock(home, .None)?
-        defer std.sys.Fs.close_quiet(move control)
         let deadline = std.sys.Clock.now() + 30000000000
-        if locked("$home/machine.lock")? {
+        if running {
             let active = std.sys.Fs.read_text("$home/settings") ?? ""
             if active.is_empty() {
                 std.sys.Stdio.eprintln("Cannot read the active settings in $home/settings. Run supalight stop, then supalight start.")
@@ -311,7 +297,11 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
         std.sys.Stdio.eprintln("Docker is unavailable. Check $home/machine.log")
         return 1
     }
-    if std.sys.Env.var_non_empty("HOME") is .Some(user) && home == std.path.join(user, ".supalight") { offer_context(user, host) }
+    if !running {
+        select_context(home, host) catch {
+            e => std.sys.Stdio.eprintln("Docker context unchanged. ${e.path}: ${e.kind.message()}"),
+        }
+    }
     std.sys.Stdio.write_out("Supalight ready. DOCKER_HOST=$host\n")?
     0
 }
@@ -335,29 +325,6 @@ test "the persistent disk is created only once" {
         std.sys.write_text("/state/data.raw", "existing")?
         disk("/state")?
         assert std.sys.Fs.read_text("/state/data.raw")? == "existing"
-    }
-}
-
-test "the context is added once and chosen only when no other engine is set up" {
-    provide { std.sys.MemFs } {
-        let host = "unix:///home/a\"b/.supalight/docker.sock"
-        assert add_context("/home/.docker", host)?
-        let entry = "/home/.docker/contexts/meta/$CONTEXT/meta.json"
-        assert std.sys.Fs.read_text(entry)?.contains(r#""Host":"unix:///home/a\"b/.supalight/docker.sock""#)
-        std.sys.write_text(entry, "edited")?
-        assert !add_context("/home/.docker", host)?
-        assert std.sys.Fs.read_text(entry)? == "edited"
-        std.sys.Fs.make_dir_all("/other/.docker")?
-        std.sys.write_text("/other/.docker/config.json", "{\"currentContext\":\"other\"}")?
-        assert !add_context("/other/.docker", host)?
-        std.sys.Fs.make_dir_all("/var/run")?
-        std.sys.write_text("/var/run/docker.sock", "")?
-        assert !add_context("/third/.docker", host)?
-        std.sys.Fs.remove("/var/run/docker.sock")?
-        std.sys.Fs.symlink("/inactive.sock", "/var/run/docker.sock")?
-        assert add_context("/fourth/.docker", host)?
-        std.sys.write_text("/inactive.sock", "")?
-        assert !add_context("/fifth/.docker", host)?
     }
 }
 

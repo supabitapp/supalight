@@ -238,7 +238,9 @@ fn follow(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.
 priv fn setup() -> str needs { std.sys.Process } {
     let script: Option<str> = try resource("setup")
     let .Some(path) = move script else { return "The app is incomplete. Install it again." }
-    let output: Option<std.sys.Output> = try std.sys.Process.run(std.sys.command(path))
+    let command = std.sys.command(path)
+    command.args = ["offer"]
+    let output: Option<std.sys.Output> = try std.sys.Process.run(command)
     if output is .Some(result) {
         if result.status == .Code(0) { return "" }
         return std.text.from_utf8_lossy(result.stderr).trim()

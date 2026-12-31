@@ -77,7 +77,7 @@ You need the Xcode Command Line Tools, Blood 0.0.28 (`workspace.blood` names the
 | --- | --- |
 | `make test` | Runs `blood test`, `blood check` and `blood lint`, compiles the worker, and runs the `stream` harness on the Mac. |
 | `make smoke` | Runs `test/smoke` against a temporary VM with its own folder under `/tmp`. Needs Python 3.9 or later. |
-| `make app-check` | Checks shell and plugin setup in temporary home directories, then drives the app against a temporary VM. |
+| `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM. |
 | `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
 
 `test/smoke` starts the VM, runs a few checks inline and then one Python file per area: `streams.py`, `network.py`, `datagrams.py`, `crowd.py`, `routes.py`, `binds.py`, `engine.py`, `settings.py`, `share.py` and `idle.py`. `SUPALIGHT_TEST_AMD64=1` adds the Intel image checks, which need Rosetta. `SUPALIGHT_BIN` points the suite at another build:
@@ -97,6 +97,10 @@ The `stream` harness replays generated event traces against a scripted peer and 
 ## Package
 
 `make app` builds `.build/Supalight.app` with the engine and command-line tools inside and signs it ad hoc. [scripts/docker-tools](../scripts/docker-tools) downloads the Apple silicon binaries and license files at build time and checks their SHA-256 hashes. `make bundle` zips the app into `.build/supalight-VERSION-arm64.zip`, unpacks the archive again, verifies the signatures of the app and the worker, and writes the checksum beside the archive. The version comes from `package.blood`.
+
+### System links
+
+The installed app offers system setup once. [app/authorize.applescript](../app/authorize.applescript) asks macOS for administrator approval. [app/system-links](../app/system-links) links missing commands, saves a displaced socket link in `/var/run` and installs `/Library/LaunchDaemons/app.supabit.supalight.socket.plist`. At boot, the job runs `/bin/ln` once to recreate the socket link if the path is free. Removing system links restores the saved link if it still exists and Supalight still owns the path.
 
 ### Sign a release
 

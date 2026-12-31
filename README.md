@@ -12,12 +12,14 @@ Supalight runs Docker containers on a Mac with Apple silicon. It starts one smal
 You need a Mac with Apple silicon and macOS 15 or later.
 
 1. Download `supalight-VERSION-arm64.zip` from the [releases page](https://github.com/supabitapp/supalight/releases) and unzip it.
-2. Move `Supalight.app` to Applications and open it. Wait for the engine to start.
-3. Open a new terminal window and run `docker version`. On a fresh Mac, it shows both the client and the server.
+2. Move `Supalight.app` to Applications and open it. Choose **Install** to set up system links or **Skip** to use Supalight without administrator access.
+3. Wait for the engine to start. Open a new terminal window and run `docker version` to check the client and server.
 
-The app includes `supalight`, the Docker CLI, Compose, Buildx and the macOS Keychain helper. It adds `~/.supalight/bin` to the end of your shell path for zsh, bash or fish. Other shells need that path added manually. Existing commands keep priority. Supalight links missing plugins in `~/.docker/cli-plugins` and needs no administrator access.
+Supalight includes `supalight`, the Docker CLI, Compose, Buildx and the macOS Keychain helper. It appends `~/.supalight/bin` to your shell path for zsh, bash or fish. Other shells need that path added manually. Supalight links missing plugins in `~/.docker/cli-plugins`.
 
-The first start creates the `supalight` Docker context. If you already have a selected context or a system Docker socket, run `docker context use supalight` to switch. Run `docker context ls` to see your other engines. You can close the window and use `supalight start` from the terminal.
+**System links are optional.** With administrator approval, Supalight adds missing commands in `/usr/local/bin` and points `/var/run/docker.sock` at its engine for apps that use that path. This replaces an existing Docker socket link. Supalight leaves an actual socket or regular file alone. Run `supalight setup` to enable this later or `supalight setup --remove` to undo it.
+
+Starting the engine selects the `supalight` Docker context. Stopping it restores the previous context unless you switched to another one. Closing the window or letting the VM sleep keeps the context selected. An explicit `DOCKER_HOST` or `DOCKER_CONTEXT` takes priority.
 
 ## Everyday use
 
@@ -73,7 +75,7 @@ The VM shuts down after 60 seconds without work, and the next `docker` command s
 
 Supalight keeps everything in `~/.supalight`. The file `data.raw` is the disk with your images, containers and volumes. It takes only the space that is in use, and the space of deleted data returns to the Mac when the VM sleeps or stops. If the engine does not start, read `machine.log` in the same folder.
 
-To remove Supalight, quit the app and run these commands in zsh or bash. They delete every Supalight image, container and volume.
+To remove Supalight, quit the app. If you enabled system links, run `supalight setup --remove` first. Then run these commands in zsh or bash. They delete every Supalight image, container and volume.
 
 ```sh
 supalight stop

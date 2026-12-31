@@ -1,0 +1,59 @@
+namespace supalight
+
+@derive(std.Json)
+priv struct PreviousContext { config: str, name: str }
+
+priv fn docker_context(home: str, config: str, args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let path = std.sys.Env.var_non_empty("PATH") ?? "/usr/bin:/bin"
+    let command = std.sys.command("/usr/bin/env")
+    command.args = [
+        "-u", "DOCKER_HOST", "-u", "DOCKER_CONTEXT", "PATH=$home/bin:$path:/opt/homebrew/bin:/usr/local/bin",
+        "docker", "--config", config.clone(), "context",
+    ]
+    command.args.append_cloned(args)
+    command.timeout_ns = 5000000000
+    let output: Option<std.sys.Output> = try std.sys.Process.run(command)
+    if output is .Some(result) && result.status == .Code(0) {
+        return .Some(std.text.from_utf8_lossy(result.stdout).trim())
+    }
+    .None
+}
+
+fn select_context(home: str, host: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(user) = std.sys.Env.var_non_empty("HOME") else { return }
+    if home != std.path.join(user, ".supalight") { return }
+    let config = std.sys.Env.var_non_empty("DOCKER_CONFIG") ?? std.path.join(user, ".docker")
+    let endpoint = docker_context(home, config, ["inspect", "supalight", "--format", "{{.Endpoints.docker.Host}}"])
+    if endpoint is .Some(existing) {
+        if existing != host {
+            std.sys.Stdio.eprintln("The supalight context points to another engine. Docker settings are unchanged.")
+            return
+        }
+    } else if docker_context(home, config, ["create", "supalight", "--description", "Supalight", "--docker", "host=$host"]).is_none() {
+        std.sys.Stdio.eprintln("Could not create the supalight Docker context.")
+        return
+    }
+    if std.sys.Env.var_non_empty("DOCKER_CONTEXT").is_some() || std.sys.Env.var_non_empty("DOCKER_HOST").is_some() { return }
+    let .Some(name) = docker_context(home, config, ["show"]) else { return }
+    if name == "supalight" { return }
+    let saved = "$home/previous-context"
+    std.sys.write_text("$saved.new", std.json.encode(PreviousContext { config: config.clone(), name }))?
+    std.sys.Fs.rename("$saved.new", saved)?
+    if docker_context(home, config, ["use", "supalight"]).is_none() {
+        std.sys.Stdio.eprintln("To switch engines, run docker context use supalight.")
+    }
+}
+
+fn restore_context(home: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(user) = std.sys.Env.var_non_empty("HOME") else { return }
+    if home != std.path.join(user, ".supalight") { return }
+    let saved = "$home/previous-context"
+    let text = std.sys.Fs.read_text(saved) ?? { return }
+    let .Ok(previous) = try std.json.decode<PreviousContext>(text) else { return }
+    let .Some(current) = docker_context(home, previous.config, ["show"]) else { return }
+    if current == "supalight" && docker_context(home, previous.config, ["use", "--", previous.name.clone()]).is_none() {
+        std.sys.Stdio.eprintln("Could not restore the previous Docker context. Run docker context ls to choose another.")
+        return
+    }
+    std.sys.Fs.remove(saved) ?? ()
+}

@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+
+resources=$(cd "$1/Contents/Resources" && pwd -P)
+tmp=$(mktemp -d /tmp/supalight-context.XXXXXX)
+export HOME=$tmp SHELL=/bin/zsh PATH=/usr/bin:/bin
+unset SUPALIGHT_HOME DOCKER_CONTEXT DOCKER_HOST DOCKER_CONFIG DOCKER_CERT_PATH DOCKER_TLS_VERIFY ZDOTDIR
+"$resources/setup"
+export PATH="$HOME/.supalight/bin:$PATH"
+cleanup() {
+    if supalight stop; then rm -rf "$tmp"; fi
+}
+trap cleanup EXIT
+export DOCKER_CONFIG="$tmp/custom config"
+docker context create original --docker host=unix:///tmp/original.sock
+docker context use original
+supalight start
+[[ $(docker context show) == supalight ]]
+docker version --format '{{.Server.Version}}'
+supalight start
+supalight stop
+[[ $(docker context show) == original ]]
+supalight start
+docker context use default
+supalight start
+[[ $(docker context show) == default ]]
+supalight stop
+[[ $(docker context show) == default ]]
+supalight start
+[[ $(docker context show) == supalight ]]
+supalight stop
+[[ $(docker context show) == default ]]
+DOCKER_CONTEXT=original supalight start
+[[ $(docker context show) == default ]]
+supalight stop
+docker context update supalight --docker host=unix:///tmp/other.sock
+supalight start
+[[ $(docker context show) == default ]]
+[[ $(docker context inspect supalight --format '{{.Endpoints.docker.Host}}') == unix:///tmp/other.sock ]]

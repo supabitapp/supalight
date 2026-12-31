@@ -8,6 +8,26 @@ if [[ $resources == */AppTranslocation/* ]]; then
     echo "Move Supalight to Applications and reopen it to install the command-line tools." >&2
     exit 1
 fi
+
+system_setup() {
+    local action=$1 choice=$HOME/.supalight/system-setup
+    if [[ $resources != /Applications/Supalight.app/Contents/Resources ]]; then
+        if [[ $action == offer ]]; then return 0; fi
+        echo "Move Supalight to Applications to set up system links." >&2
+        exit 1
+    fi
+    if [[ $action == offer && -e $choice ]]; then return 0; fi
+    mkdir -p "$HOME/.supalight"
+    touch "$choice"
+    osascript "$resources/authorize.applescript" "$action" "$HOME" "$(<"$resources/system-links")"
+}
+
+case ${1:-user} in
+    install|remove) system_setup "$1"; exit ;;
+    user|offer) ;;
+    *) exit 2 ;;
+esac
+
 bin=$HOME/.supalight/bin
 plugins=${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins
 mkdir -p "$HOME/.supalight" "$plugins"
@@ -57,3 +77,5 @@ fi
 if [[ ! -f $profile ]] || ! grep -Fqx "$line" "$profile"; then
     printf '\n%s\n' "$line" >> "$profile"
 fi
+
+if [[ ${1:-user} == offer ]]; then system_setup offer; fi
