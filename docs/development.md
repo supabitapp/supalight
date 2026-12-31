@@ -109,8 +109,15 @@ Use a clean checkout of the release commit on an Apple silicon Mac with Xcode an
 1. Run `mise trust` and `mise install`.
 2. Connect the 1Password CLI to the desktop app. If you have multiple accounts, set `OP_ACCOUNT` to the account that holds the signing vault. You can put it under `[env]` in the ignored `mise.local.toml`.
 3. Run `mise run test`, then `mise run release`. Approve the 1Password prompt when it appears.
-4. Run `mise run sources` from the same commit. Distribute the ZIP, source tar and both SHA-256 files together from `.build/release/`.
+4. Run `mise run sources` from the same commit.
+5. Create a GitHub release tagged `vVERSION` using the version in `package.blood`, for example `v0.1.0`. Attach the ZIP, source tar, both SHA-256 files and `appcast.xml` from `.build/release/`. Keep the filenames and file contents unchanged. Mark the release as Latest when it is ready for automatic checks.
 
-The [apple profile](../.github/fnox.toml) supplies the Developer ID certificate and App Store Connect key. The [signing script](../scripts/sign) imports the certificate into a temporary keychain, signs the CLI, worker, Docker tools and app, then submits the ZIP to Apple. Only the worker gets the virtualization entitlement.
+The [apple profile](../.github/fnox.toml) supplies the Developer ID certificate and App Store Connect key. The [signing script](../scripts/sign) imports the certificate into a temporary keychain, signs the CLI, worker, Docker tools, Sparkle and app, then submits the ZIP to Apple. Only the worker gets the virtualization entitlement.
 
 The [release script](../scripts/release) staples the ticket to the app and builds a new ZIP. It unpacks that ZIP and checks the signatures, ticket and Gatekeeper assessment. The [source collector](../scripts/sources.py) archives Git HEAD, the kernel, crun, and the Alpine recipes, patches and sources for the packages in the guest. Neither command publishes a release.
+
+### In-app updates
+
+Only `mise run release` bundles [Sparkle](https://sparkle-project.org/). The [updates profile](../.github/fnox.toml) reads the private key from the **Supalight Update Signing** item in 1Password. [scripts/appcast](../scripts/appcast) signs the final ZIP and feed, then verifies both signatures and the download URL.
+
+The app reads `appcast.xml` from the latest GitHub release and verifies it with the public key in [app/Info.plist](../app/Info.plist). Each feed links to the ZIP under its matching version tag. Sparkle verifies the ZIP before extraction and offers to relaunch the app. Keep the same signing key across releases so installed copies can verify new updates.

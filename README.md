@@ -21,6 +21,12 @@ Supalight includes `supalight`, the Docker CLI, Compose, Buildx and the macOS Ke
 
 Starting the engine selects the `supalight` Docker context. Stopping it restores the previous context unless you switched to another one. Closing the window or letting the VM sleep keeps the context selected. An explicit `DOCKER_HOST` or `DOCKER_CONTEXT` takes priority.
 
+## Updates
+
+Release builds check for updates automatically. Choose **Supalight → Check for Updates…** to check now. Turn off **Automatically Check for Updates** in the same menu to check manually.
+
+Choose **Install and Relaunch** to replace the app. Running containers stay up. To load a new engine immediately, run `supalight stop` and `supalight start` when you can interrupt your containers.
+
 ## Everyday use
 
 Run a container. This one prints `aarch64`:

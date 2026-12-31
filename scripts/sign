@@ -41,6 +41,10 @@ engine=$app/Contents/Resources/engine
 for tool in "$app"/Contents/Resources/bin/docker*; do
     "${sign[@]}" --identifier "app.supabit.supalight.${tool##*/}" "$tool"
 done
+framework=$app/Contents/Frameworks/Sparkle.framework
+for item in "$framework"/Versions/B/{XPCServices/*.xpc,Autoupdate,Updater.app} "$framework"; do
+    "${sign[@]}" "$item"
+done
 "${sign[@]}" "$app"
 security delete-keychain "$keychain"
 codesign --verify --strict --deep "$app"

@@ -24,7 +24,7 @@ app: $(SIGNED)
 
 bundle: .build/$(ARCHIVE)
 
-release: app
+release: app .build/sparkle/.ready
 	./scripts/release $(ARCHIVE)
 
 sources: $(GUEST)
@@ -98,10 +98,14 @@ $(GUEST): $(wildcard guest/*) .build/linux/network
 .build/stream/check: .build/stream/libstream.a $(wildcard stream/test/*.c stream/test/*.h)
 	$(CC) -O2 -std=c17 -Wall -Wextra -Werror -pthread $(wildcard stream/test/*.c) $< -o $@
 
-.build/supalight-app: $(wildcard app/*.blood) workspace.blood
+.build/supalight-app: $(wildcard app/*.blood app/*.m) workspace.blood
 	mkdir -p $(@D)
 	blood build supalight.app.main --release -o $@.tmp
 	mv $@.tmp $@
+
+.build/sparkle/.ready: scripts/sparkle
+	./scripts/sparkle
+	touch $@
 
 .build/docker-tools/.ready: scripts/docker-tools
 	./scripts/docker-tools

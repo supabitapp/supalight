@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+
+stage=$1
+version=$2
+archive=$3
+url="https://github.com/supabitapp/supalight/releases/download/v$version/"
+key=$SPARKLE_PRIVATE_KEY
+unset SPARKLE_PRIVATE_KEY OP_SERVICE_ACCOUNT_TOKEN
+bin=.build/sparkle/bin
+"$bin/generate_appcast" --ed-key-file - --maximum-deltas 0 --download-url-prefix "$url" "$stage" <<<"$key"
+"$bin/sign_update" --ed-key-file - --verify "$stage/appcast.xml" <<<"$key"
+enclosure=/rss/channel/item/enclosure
+if [[ $(xmllint --xpath "string($enclosure/@url)" "$stage/appcast.xml") != "$url$archive" ]]; then
+    echo "The update feed does not point to $url$archive" >&2
+    exit 1
+fi
+signature=$(xmllint --xpath "string($enclosure/@*[local-name()='edSignature'])" "$stage/appcast.xml")
+"$bin/sign_update" --ed-key-file - --verify "$stage/$archive" "$signature" <<<"$key"

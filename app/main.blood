@@ -1,5 +1,9 @@
 namespace supalight.app
 
+priv extern service Updates {
+    fn start() = "sl_start_updates"
+}
+
 const WINDOW: ui.app.WindowKind = ui.app.WindowKind.Standard {
     initial_size: ui.Size { w: 860.0, h: 560.0 }
     min: .Some(ui.Size { w: 620.0, h: 360.0 })
@@ -256,6 +260,7 @@ pub fn main() -> u8 fails { std.NotFound } {
         let problem = if std.sys.Env.var_non_empty("SUPALIGHT_HOME").is_none() { setup() } else { "" }
         begin(mut state, mut child)
         state.problem = move problem
+        provide { Updates } { Updates.start() }
         let runner = ui.app.Runner.open<ui.app.Main, Msg>()
         defer runner.close()
         while runner.next(

@@ -11,6 +11,12 @@
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>VERSION</string>
     <key>CFBundleVersion</key><string>VERSION</string>
+    <key>SUFeedURL</key><string>https://github.com/supabitapp/supalight/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key><string>qI9Xlk+V/F8UG83uvyC8pIbNjmTWPpkT4B4YFtj1UBE=</string>
+    <key>SURequireSignedFeed</key><true/>
+    <key>SUVerifyUpdateBeforeExtraction</key><true/>
+    <key>SUEnableAutomaticChecks</key><true/>
+    <key>SUAllowsAutomaticUpdates</key><false/>
     <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSHighResolutionCapable</key><true/>
