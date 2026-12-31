@@ -441,8 +441,11 @@ static void named(const struct change *change, u32 mask, struct inode *subject, 
 
 static void removed(struct inode *inode)
 {
-    if (inode->i_nlink > 1 && !S_ISDIR(inode->i_mode)) fsnotify_inode(inode, FS_ATTRIB);
+    struct dentry *other = reachable(inode);
+
+    if (other || (inode->i_nlink > 1 && !S_ISDIR(inode->i_mode))) fsnotify_inode(inode, FS_ATTRIB);
     else fsnotify_inoderemove(inode);
+    dput(other);
 }
 
 static void announce(const struct change *change)
