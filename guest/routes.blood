@@ -2,8 +2,6 @@ namespace supalight.guest
 
 priv const CONTROL: str = "/run/tcp-routes"
 priv const PATIENCE_FOR_REQUEST: u64 = 2000000000
-priv const ROUTES: u64 = 3
-priv const ROUTE: u64 = 4
 priv const BEGIN: u16 = 16
 priv const END: u16 = 17
 priv const ADD: u16 = 0x0a0c
@@ -79,13 +77,12 @@ priv fn Routes.install(mut s: Routes, slot: u64) -> bool needs { Linux } {
     let fd = s.routes[slot].fd
     let target: [u8; 16] = [0; 16]
     if (Linux.receive(fd, mut target, 0) ?? 0) != 16 || target[0] != INET.to_u8() || target[1] != 0 || (target[2] == 0 && target[3] == 0) { return false }
-    let reserved = Address { size: 16 }
-    reserved.bytes[0] = INET.to_u8()
+    let reserved = internet(.V4(std.sys.Ipv4Addr { addr: 0 }), 0)
     let reservation = Linux.socket(INET.to_i32(), STREAM | CLOEXEC, 0) ?? -1
     s.routes[slot].reservation = reservation
     if reservation < 0 || (try Linux.bind(reservation, reserved.bytes, reserved.size)) is .Err(_) ||
         (try Linux.name(reservation, mut reserved.bytes, mut reserved.size)) is .Err(_) { return false }
-    let port = std.bytes.load_u16_be(reserved.bytes, 2)
+    let port = reserved.port()
     if !s.element(port, .Some([target[4], target[5], target[6], target[7], target[2], target[3], 0, 0])) { return false }
     s.routes[slot].port = port
     s.routes[slot].wake = 0

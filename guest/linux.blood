@@ -14,6 +14,7 @@ const NONBLOCK: i32 = 0x800
 const CLOEXEC: i32 = 0x80000
 const WRITE_ONLY: i32 = 1
 const READ_WRITE: i32 = 2
+const IP: i32 = 0
 const SOCKET: i32 = 1
 const RECEIVE_TIMEOUT: i32 = 20
 const FORCE_SEND_BUFFER: i32 = 32
@@ -24,7 +25,6 @@ const ORIGINAL_TARGET: i32 = 80
 const PEEK: i32 = 2
 const DONTWAIT: i32 = 0x40
 const NOSIGNAL: i32 = 0x4000
-const STOP: u64 = 1
 const READ: u8 = 1
 const WRITE: u8 = 2
 const IGNORE: u64 = 1
@@ -91,12 +91,16 @@ fn Address.from_host(a: Address) -> bool {
     a.size == 16 && a.family() == VSOCK && std.bytes.load_u32_le(a.bytes, 8) == HOST
 }
 
+fn Address.port(a: Address) -> u16 {
+    std.bytes.load_u16_be(a.bytes, 2)
+}
+
 fn vsock(cid: u32, port: u32) -> Address {
-    let a = Address { size: 16 }
-    a.bytes[0] = VSOCK.to_u8()
-    std.bytes.store_u32_le_slice(mut a.bytes, 4, port)
-    std.bytes.store_u32_le_slice(mut a.bytes, 8, cid)
-    a
+    let address = Address { size: 16 }
+    address.bytes[0] = VSOCK.to_u8()
+    std.bytes.store_u32_le_slice(mut address.bytes, 4, port)
+    std.bytes.store_u32_le_slice(mut address.bytes, 8, cid)
+    address
 }
 
 fn service(port: u32, flags: i32) -> i32 needs { Linux } fails { std.os.Errno } {
@@ -108,21 +112,21 @@ fn service(port: u32, flags: i32) -> i32 needs { Linux } fails { std.os.Errno } 
 }
 
 fn internet(ip: std.sys.IpAddr, port: u16) -> Address {
-    let a = Address {}
-    std.bytes.store_u16_be_slice(mut a.bytes, 2, port)
+    let address = Address {}
+    std.bytes.store_u16_be_slice(mut address.bytes, 2, port)
     match ip {
         .V4(v4) => {
-            a.bytes[0] = INET.to_u8()
-            a.size = 16
-            std.bytes.store_u32_be_slice(mut a.bytes, 4, v4.addr)
+            address.bytes[0] = INET.to_u8()
+            address.size = 16
+            std.bytes.store_u32_be_slice(mut address.bytes, 4, v4.addr)
         },
         .V6(v6) => {
-            a.bytes[0] = INET6.to_u8()
-            std.bytes.store_u64_be_slice(mut a.bytes, 8, v6.hi)
-            std.bytes.store_u64_be_slice(mut a.bytes, 16, v6.lo)
+            address.bytes[0] = INET6.to_u8()
+            std.bytes.store_u64_be_slice(mut address.bytes, 8, v6.hi)
+            std.bytes.store_u64_be_slice(mut address.bytes, 16, v6.lo)
         },
     }
-    a
+    address
 }
 
 fn unix(path: str) -> [u8; 110] {

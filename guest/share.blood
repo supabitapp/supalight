@@ -61,10 +61,7 @@ priv fn serve(host: i32, device: i32, mut batch: [u8]) -> Option<()> needs { Lin
 
 priv fn listen() needs { Linux, std.sys.Clock, std.sys.Stdio } fails { std.os.Errno } {
     let device = Linux.open(c"/dev/refresh", READ_WRITE | CLOEXEC)?
-    let listener = Linux.socket(VSOCK.to_i32(), STREAM | CLOEXEC, 0)?
-    let local = vsock(ANY, SHARE)
-    let _ = Linux.bind(listener, local.bytes, local.size)?
-    let _ = Linux.listen(listener, 1)?
+    let listener = service(SHARE, CLOEXEC)?
     let batch = std.bytes.Bytes.zeroed(BATCH)
     loop {
         let peer = Address {}

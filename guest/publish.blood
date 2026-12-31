@@ -106,7 +106,7 @@ fn publish(args: [str]) -> u8 needs { Linux, std.os.Libc, std.sys.Env, std.sys.P
         .Err(error) => return refuse("contact Mac port service", error),
     }
     if reply[0] != 0 {
-        let port = std.bytes.load_u16_be(bound.bytes, 2)
+        let port = bound.port()
         let name = if v4 {
             "${std.sys.format_ipv4([request[12], request[13], request[14], request[15]])}:$port"
         } else {

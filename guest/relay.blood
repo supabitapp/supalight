@@ -1,7 +1,7 @@
 namespace supalight.guest
 
-priv const ENGINE: u64 = 5
-priv const DAEMON: u64 = 6
+priv const ENGINE: u64 = 1
+priv const DAEMON: u64 = 2
 priv const OWNER: u64 = 0
 priv const ENGINES: u64 = 2
 priv const AGAIN: i64 = -1

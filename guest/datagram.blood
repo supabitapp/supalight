@@ -6,7 +6,6 @@ priv const PEERS: u64 = 512
 priv const HEADER: u64 = 30
 priv const LARGEST: u64 = 65535
 priv const INPUT: u64 = 262144
-priv const BOUND: i32 = 4
 priv const LOCAL: u64 = 0
 priv const CHANNEL: u64 = 2
 priv const FIRST: u64 = 3
@@ -88,7 +87,7 @@ priv fn Datagrams.reply(mut s: Datagrams, slot: u64, mut data: [u8], now: u64) -
     let source = s.peers[slot].source
     s.peers[slot].used = now
     if source.size > 0 {
-        let _ = Linux.send_to(BOUND, data[0..size], 0, source.bytes, source.size) ?? 0
+        let _ = Linux.send_to(LISTENER, data[0..size], 0, source.bytes, source.size) ?? 0
         return true
     }
     if s.output.len() >= QUEUE { return true }
@@ -110,7 +109,7 @@ priv fn Datagrams.expire(mut s: Datagrams, now: u64) needs { Linux, std.sys.Poll
 fn datagrams(move poller: std.sys.Poller, channel: i32, target: Address) -> u8 needs { Linux, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let s = Datagrams { poller, channel, target }
     let readable = std.sys.Interest.of(.Readable)
-    std.sys.Poll.register(mut s.poller, BOUND, std.sys.Token { raw: LOCAL }, readable)?
+    std.sys.Poll.register(mut s.poller, LISTENER, std.sys.Token { raw: LOCAL }, readable)?
     std.sys.Poll.register(mut s.poller, channel, std.sys.Token { raw: CHANNEL }, readable)?
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
     let data = std.bytes.Bytes.zeroed(LARGEST)
@@ -127,7 +126,7 @@ fn datagrams(move poller: std.sys.Poller, channel: i32, target: Address) -> u8 n
                 if !s.reply(token - FIRST, mut data.slice_mut(0, LARGEST), now) { return 0 }
             } else if token == LOCAL {
                 let source = Address {}
-                if (try Linux.receive_from(BOUND, mut data.slice_mut(0, LARGEST), 0, mut source.bytes, mut source.size)) is .Ok(count) {
+                if (try Linux.receive_from(LISTENER, mut data.slice_mut(0, LARGEST), 0, mut source.bytes, mut source.size)) is .Ok(count) {
                     s.forward(source, data.view_range(0, count.to_u64()), now)
                 }
             } else {
