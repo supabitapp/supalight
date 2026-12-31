@@ -96,7 +96,7 @@ $(APP)/Contents/_CodeSignature/CodeResources: .build/supalight-app .build/supali
 	cp app/Supalight.icns $(APP)/Contents/Resources/
 	cp .build/supalight-app $(APP)/Contents/MacOS/Supalight
 	cp .build/supalight .build/supalight-vm $(APP)/Contents/Resources/engine/
-	cp -c .build/guest/Image .build/guest/initrd .build/guest/system.ext4 $(APP)/Contents/Resources/engine/guest/
+	cp -c .build/guest/Image .build/guest/system.ext4 $(APP)/Contents/Resources/engine/guest/
 	codesign --force --sign - $(APP)
 
 .PHONY: app-preview
