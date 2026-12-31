@@ -6,7 +6,7 @@ priv fn container(c: Sample) -> supalight.app.Container {
     let state = if c.status.starts_with("Up") { "running" } else { "exited" }
     supalight.app.Container {
         id: c.id.clone(), names: .Some(["/${c.name}"]), image: c.image.clone(), image_id: "sha256:${c.image}", state, status: c.status.clone()
-        ports: .Some(if c.port == 0 { [] } else { [supalight.app.Port { private: 80, public: c.port, kind: "tcp" }] })
+        ports: .Some(if c.port == 0 { [] } else { [supalight.app.Port { public: c.port, kind: "tcp" }] })
         mounts: .Some([supalight.app.Mount { kind: "volume", name: "${c.project}_orders" }])
         labels: .Some(supalight.app.Labels { project: c.project.clone(), service: c.service.clone() })
     }

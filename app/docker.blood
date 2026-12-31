@@ -1,26 +1,25 @@
 namespace supalight.app
 
-@derive(std.Json, Eq)
+@derive(std.Json)
 pub struct Port {
     @std.Json(rename: "IP") ip: str = ""
-    @std.Json(rename: "PrivatePort") private: u64 = 0
     @std.Json(rename: "PublicPort") public: u64 = 0
     @std.Json(rename: "Type") kind: str = ""
 }
 
-@derive(std.Json, Eq)
+@derive(std.Json)
 pub struct Mount {
     @std.Json(rename: "Type") kind: str = ""
     @std.Json(rename: "Name") name: str = ""
 }
 
-@derive(std.Json, Eq)
+@derive(std.Json)
 pub struct Labels {
     @std.Json(rename: "com.docker.compose.project") project: str = ""
     @std.Json(rename: "com.docker.compose.service") service: str = ""
 }
 
-@derive(std.Json, Eq)
+@derive(std.Json)
 pub struct Container {
     @std.Json(rename: "Id") id: str
     @std.Json(rename: "Names") names: Option<Vec<str>> = .None
@@ -33,7 +32,7 @@ pub struct Container {
     @std.Json(rename: "Labels") labels: Option<Labels> = .None
 }
 
-@derive(std.Json, Eq)
+@derive(std.Json)
 pub struct Image {
     @std.Json(rename: "Id") id: str
     @std.Json(rename: "RepoTags") tags: Option<Vec<str>> = .None
@@ -41,10 +40,9 @@ pub struct Image {
     @std.Json(rename: "Size") size: i64 = 0
 }
 
-@derive(std.Json, Eq)
+@derive(std.Json)
 pub struct Volume {
     @std.Json(rename: "Name") name: str
-    @std.Json(rename: "Driver") driver: str = ""
     @std.Json(rename: "CreatedAt") created: str = ""
 }
 
@@ -135,7 +133,8 @@ pub fn age(created: i64, now: i64) -> str {
 pub fn request(method: str, path: str) -> str { "$method $path HTTP/1.0\r\nHost: localhost\r\n\r\n" }
 
 pub fn parse(raw: [u8]) -> Option<Reply> {
-    let .Some(end) = header_end(raw) else { return .None }
+    let end = std.bytes.find(raw, 0, raw.len(), "\r\n\r\n")
+    if end == raw.len() { return .None }
     let head = std.text.from_utf8_lossy(raw[0..end])
     let lines = head.split("\r\n")
     let first = lines[0].split(" ")
@@ -144,15 +143,6 @@ pub fn parse(raw: [u8]) -> Option<Reply> {
     let .Some(status) = code else { return .None }
     let framed = std.text.ascii_lower_str(head).contains("application/vnd.docker.multiplexed-stream")
     .Some(Reply { status, framed, body: raw[end + 4..raw.len()].to_vec() })
-}
-
-priv fn header_end(raw: [u8]) -> Option<u64> {
-    let i: u64 = 0
-    while i + 4 <= raw.len() {
-        if raw[i] == 13 && raw[i + 1] == 10 && raw[i + 2] == 13 && raw[i + 3] == 10 { return .Some(i) }
-        i += 1
-    }
-    .None
 }
 
 pub fn problem(reply: Reply) -> str {

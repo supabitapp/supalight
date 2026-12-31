@@ -45,7 +45,7 @@ test "log frames become plain lines" {
     assert log_lines([1, 0, 0, 0, 0, 0, 0, 200, 104, 105], true) == ["hi"]
 }
 
-priv fn bound(ip: str, public: u64) -> Port { Port { ip: ip.clone(), private: 80, public, kind: "tcp" } }
+priv fn bound(ip: str, public: u64) -> Port { Port { ip: ip.clone(), public, kind: "tcp" } }
 
 test "a port link keeps the address Docker bound" {
     let c = Container { id: "1", ports: .Some([
