@@ -94,6 +94,7 @@ Before each commit, hk runs the lint checks that match the staged files. Before 
 | `make test` | Runs lint, type checks, Blood tests and the normal and sanitized stream harnesses. Builds the CLI, worker and app binary without starting a VM. |
 | `make guest` | Builds the Linux program, kernel, modules and system image. Module warnings fail the build. |
 | `make release-check` | Runs `make test`, `make app-check` and the smoke suite against the bundled engine without release credentials. |
+| `make compat` | Runs developer workflows in a fresh VM per test. Reports all failures and exits nonzero if any case fails. |
 | `make smoke` | Runs `test/smoke` against a temporary VM with its own folder under `/tmp`. Needs Python 3.9 or later. |
 | `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM. |
 | `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
@@ -105,6 +106,10 @@ SUPALIGHT_BIN=$PWD/.build/Supalight.app/Contents/Resources/engine/supalight ./te
 ```
 
 The tests keep each image they pull as an archive in `.build/images` and load it from there on later runs. When Docker Hub refuses a pull, `test/pull` takes the same image from `mirror.gcr.io`.
+
+Run `make compat` separately from `make test` and `make release-check` to track Docker compatibility gaps. Choose a group with `make compat SUITE=Filesystem` or one test with `make compat SUITE=Testcontainers.test_default_socket`. The groups in [test/compat.py](../test/compat.py) are `BuildKit`, `Compose`, `Filesystem`, `Ports` and `Testcontainers`.
+
+The suite needs Python 3.9 or later. The Testcontainers cases also need Node.js 22 or later and npm. The first run downloads the Docker tools, images and Node client into `.build`. Each case uses its own Docker configuration and socket. The two Testcontainers cases check automatic cleanup with the default socket and with `TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock`.
 
 The `stream` harness replays generated event traces against a scripted peer and compares one digest of every I/O call with the value pinned in `stream/test/check.c`. A change to the protocol changes that value. The build also fails if the generated `stream/stream_abi.h` differs from the committed copy.
 

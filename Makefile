@@ -57,6 +57,10 @@ sanitize: .build/stream/check-asan .build/stream/check-ubsan
 smoke: all
 	./test/smoke
 
+.PHONY: compat
+compat: all .build/docker-tools/.ready
+	python3 test/compat.py $(SUITE)
+
 app: $(SIGNED)
 
 bundle: .build/$(ARCHIVE)

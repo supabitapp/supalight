@@ -12,7 +12,10 @@ keep() {
     docker save --platform "$platform" -o "$archive.$$" "$image"
     mv "$archive.$$" "$archive"
 }
-mirror=mirror.gcr.io/library/$image
+case $image in
+    */*) mirror=mirror.gcr.io/$image ;;
+    *) mirror=mirror.gcr.io/library/$image ;;
+esac
 for wait in 20 0; do
     if docker pull -q --platform "$platform" "$image" >/dev/null; then
         keep
