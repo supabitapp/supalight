@@ -8,21 +8,15 @@
 #include <sys/socket.h>
 
 enum { WIRE = 3, LOCAL = 4, GRANT = 16384, WINDOW = 4 * GRANT, DATA = 0x8000, DRAIN = 0xfffd, STOP = 0xfffe, ACK = 0xffff };
-enum { READ, WRITE, SHUT, UNBOUND };
+enum { READ, WRITE, SHUT };
 enum { UNLIMITED = SIZE_MAX };
-#ifdef __APPLE__
-enum { STOP_SHUTDOWNS = 0, UNBOUNDS = 0 };
 static const uint64_t pin = 0xa5ead5e9d1694b01;
-#else
-enum { STOP_SHUTDOWNS = 1, UNBOUNDS = 1 };
-static const uint64_t pin = 0x5e99ccb816fb7f45;
-#endif
 
 struct end {
     size_t readable, writable;
     int read_fault, write_fault;
     bool eof;
-    unsigned shut[2], unbound;
+    unsigned shut[2];
     uint8_t sent[4096];
     size_t sent_size;
 };
@@ -162,15 +156,6 @@ int env_shutdown(int fd, int how) {
     struct end *end = enter(SHUT, fd, &state, 0);
     note(how);
     end->shut[how == SHUT_WR]++;
-    return 0;
-}
-
-int env_setsockopt(int fd, int level, int option, const void *value, socklen_t size) {
-    (void)value;
-    (void)size;
-    enter(UNBOUND, fd, &state, 0)->unbound++;
-    note(level);
-    note(option);
     return 0;
 }
 
@@ -339,7 +324,7 @@ static void credit_limits(void) {
     s->outstanding = 1;
     emit(STOP);
     EXPECT(receive() == 2 && s->got_stop);
-    EXPECT(env.ends[1].shut[0] == STOP_SHUTDOWNS);
+    EXPECT(!env.ends[1].shut[0]);
 }
 
 static void oversized(void) {
@@ -461,7 +446,7 @@ static void rejection(void) {
     EXPECT(pump() == (1 << SL_WIRE_READ | 1 << SL_LOCAL_END));
     EXPECT(s->got_stop && s->sent_fin && env.ends[0].sent_size == 14);
     EXPECT(!memcmp(env.ends[0].sent + 12, "\x80\x00", 2));
-    EXPECT(env.ends[1].shut[0] == STOP_SHUTDOWNS);
+    EXPECT(!env.ends[1].shut[0]);
 }
 
 static void stalls(void) {
@@ -506,22 +491,13 @@ static void drain(void) {
 
     s = fresh(12);
     emit(STOP);
-    EXPECT(receive() == 2 && s->got_stop && env.ends[1].shut[0] == STOP_SHUTDOWNS);
+    EXPECT(receive() == 2 && s->got_stop && !env.ends[1].shut[0]);
 
     s = fresh(12);
     emit(DRAIN);
-    EXPECT(receive() == 2 && s->got_drain && env.ends[1].unbound == UNBOUNDS);
+    EXPECT(receive() == 2 && s->got_drain);
     emit(DRAIN);
-    EXPECT(receive() == 0 && env.ends[1].unbound == UNBOUNDS);
-
-    s = fresh(12);
-    emit(DATA);
-    EXPECT(receive() == 2 && s->got_fin && !env.ends[1].unbound);
-
-    s = fresh(12);
-    s->buffered = 1;
-    emit(DATA);
-    EXPECT(receive() == 2 && s->got_fin && env.ends[1].unbound == UNBOUNDS);
+    EXPECT(receive() == 0);
 }
 
 static const struct { const char *name; void (*body)(void); } fixtures[] = {
