@@ -1,0 +1,100 @@
+# Development
+
+This page is for people who change Supalight. It describes the code in this repository: the command line in `main.blood`, the VM worker in `host/`, the guest in `guest/`, the shared `stream/` package and the app in `app/`. The [README](../README.md) covers use.
+
+## Parts
+
+Supalight is three programs on the Mac, one Linux system and one package that both sides share.
+
+| Part | Code | Job |
+| --- | --- | --- |
+| `supalight` | `main.blood` | The command line. It owns the instance folder, its locks and the data disk. `start` runs a copy of itself as a supervisor that holds `docker.sock` and runs the worker. |
+| `supalight-vm` | `host/` | The worker. It boots the VM through Apple's Virtualization framework and is the only program with the virtualization entitlement. `worker.blood` builds the VM configuration and `life.blood` decides when the VM listens, sleeps and stops. The Objective-C files hold Apple's objects, the sockets and the event loop. |
+| Guest | `guest/` | The Linux system: our kernel build, two kernel modules (`flow.c`, `refresh.c`), an Alpine image with Alpine's own `dockerd`, shell scripts for boot and shutdown, and one Blood program installed as `/sbin/network`. |
+| `stream` | `stream/` | A Blood package that carries one Docker API connection over a virtio socket. The worker and the guest program both build it in. |
+| `Supalight.app` | `app/` | The window, on Blood's UI toolkit. It talks to `docker.sock` like any other Docker client and carries the engine in `Contents/Resources/engine`. |
+
+`test/` holds the smoke suite and `bench/` the benchmark. The worker looks for the guest in a folder named `guest` next to itself, so `supalight`, `supalight-vm` and `guest` move together.
+
+The instance folder, `~/.supalight` by default, holds `data.raw` (the ext4 disk mounted at `/var/lib` in the guest), `docker.sock`, `stop.sock`, `probe.sock`, three lock files, `settings` (the values the running VM started with), `mac-address` and `machine.log` (the output of the supervisor, the worker and the guest console).
+
+## How a request travels
+
+1. A Docker client connects to `docker.sock`. The supervisor created that socket and handed it to the worker.
+2. The worker accepts the connection and opens a virtio socket to port 2375 in the guest (`host/machine.m`, `host/engine.m`).
+3. In the guest, `/sbin/network relay` accepts it and connects to `dockerd` on `/run/docker.sock` (`guest/relay.blood`).
+4. The `stream` package runs on both ends of the virtio socket. It frames the data and limits how much each side may send before the other has read it.
+
+The worker counts connected clients. After `SUPALIGHT_IDLE_SECONDS` without one, it asks the guest on port 2377 whether Docker is idle (`guest/idle`). If so, it opens port 2376. The guest then stops `dockerd`, returns free disk blocks to the Mac, unmounts the disk and powers off (`guest/supervisor.blood`, `guest/shutdown`). The worker exits with status 2. The supervisor then waits on `docker.sock` and runs the worker again when a client connects, so the client that woke the VM gets its answer after the boot.
+
+`supalight status` reads `probe.sock`, which the worker serves without touching the idle timer. `supalight stop` connects to `stop.sock`.
+
+## Published ports
+
+`dockerd` starts with `--userland-proxy-path=/sbin/network`, so it runs our program for every published port (`guest/publish.blood`). That program asks the worker over port 2378 to bind the address and port on the Mac (`host/ports.m`). If the Mac refuses, the container start fails with the Mac's error.
+
+A TCP connection to a published port first travels over a virtio socket to the proxy in the guest (`guest/proxy.blood`), which connects to the container. Once a connection that moved 16 MiB has closed, later connections to that port take a direct route. The worker finds the VM's address in the Mac's DHCP leases and connects through the VM's network interface (`host/route.m`). An nftables map in the guest sends the connection to the container (`guest/routes.blood`, `guest/lease`). The `flow.c` module lets Linux forward the large TCP packets of that route in one piece. If the direct route is not available, connections stay on virtio sockets.
+
+UDP ports use `host/datagram.m` and `guest/datagram.blood`.
+
+`host.docker.internal` resolves to 192.0.2.254 in the guest. The same program, started without arguments, listens there and forwards each connection to the worker, which connects to the Mac's loopback if `SUPALIGHT_HOST_PORTS` allows the port.
+
+## File changes in shared folders
+
+The worker shares `/Users`, `/Volumes` and `/private` with the guest over virtiofs (`guest/share.h`, `host/configuration.m`). `guest/boot` mounts them at the same paths and binds `/tmp` and `/var/folders` from `/private`.
+
+Linux does not learn about a change made on the Mac. Three pieces close that gap:
+
+1. The `refresh.c` module lists the paths that containers watch. `guest/share.blood` sends that list to the worker once a second over port 2381.
+2. The worker follows those directories with the Mac's file event service, and also compares each watched path with its last known state once a second (`host/share.m`). It sends the paths that changed back to the guest.
+3. `guest/share.blood` writes them to `/dev/refresh`. The module drops the cached pages of each path and raises the inotify events that a watcher expects.
+
+The module records the state that a container's own write produced, so that write is not announced a second time.
+
+## The kernel
+
+`guest/Dockerfile` compiles Linux from the kernel.org archive with `guest/kernel.config`. The archive, the Alpine base image and the crun binary are pinned by checksum. The kernel release ends in `-supalight`, and `make smoke` checks that.
+
+To change the configuration, edit `guest/kernel.config` and run `make`. The build stops if the configuration that Kconfig resolves drops a line of the file. To move to another kernel version, change the archive address and checksum in `guest/Dockerfile`. Alpine updates do not change the kernel. Run `make smoke` after either change.
+
+The block and ext4 drivers are built in, so the kernel mounts the system image itself and needs no initrd. `flow.c` and `refresh.c` are built against the same tree in the same Dockerfile stage.
+
+## Build
+
+You need the Xcode Command Line Tools, Blood 0.0.28 (`workspace.blood` names the version), the Docker client with Buildx, and a Docker engine that can build `linux/arm64` images.
+
+`make` builds everything the engine needs into `.build`:
+
+- `supalight` and `supalight-vm`. The worker is signed ad hoc with `host/entitlements.plist`.
+- `guest/Image` and `guest/system.ext4`, exported from the `guest/Dockerfile` build.
+- `linux/network`, the guest program. Blood compiles it on the Mac for `aarch64-linux-musl`, with the C library exported from the Alpine image and the linker from a pinned Zig release that `make` downloads into `.build/toolchain`.
+
+`rm -rf .build` gives a clean build. It also deletes the image archives the tests keep in `.build/images`.
+
+## Test
+
+| Command | What it does |
+| --- | --- |
+| `make test` | Runs `blood test`, `blood check` and `blood lint`, compiles the worker, and runs the `stream` harness on the Mac. |
+| `make stream-linux` | Builds the `stream` package for Linux and runs the same harness in an Alpine build stage. |
+| `make smoke` | Runs `test/smoke` against a temporary VM with its own folder under `/tmp`. Needs Python 3.9 or later. |
+| `make app-check` | Builds the app and drives its logic against a temporary VM. |
+| `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
+
+`test/smoke` starts the VM, runs a few checks inline and then one Python file per area: `streams.py`, `network.py`, `datagrams.py`, `crowd.py`, `routes.py`, `binds.py`, `engine.py`, `settings.py`, `share.py` and `idle.py`. `SUPALIGHT_TEST_AMD64=1` adds the Intel image checks, which need Rosetta. `SUPALIGHT_BIN` points the suite at another build:
+
+```sh
+SUPALIGHT_BIN=$PWD/.build/Supalight.app/Contents/Resources/engine/supalight ./test/smoke
+```
+
+The tests keep each image they pull as an archive in `.build/images` and load it from there on later runs. When Docker Hub refuses a pull, `test/pull` takes the same image from `mirror.gcr.io`.
+
+The `stream` harness replays named and generated event traces against a scripted peer and compares one digest of every I/O call with the value pinned in `stream/test/check.c`. A change to the protocol changes that value. The build also fails if the generated `stream/stream_abi.h` differs from the committed copy.
+
+## Benchmark
+
+`make bench` starts a new VM with 2 cores and 8 GiB and runs `bench/suite.py` against it. The suite times container starts, API calls, bind mount and volume I/O, published ports and many containers at once. It prints a report and keeps it with the samples in `.build/bench`. `./bench/suite --quick` runs fewer and smaller rounds, and `--suite network` runs one group. The throughput test needs `iperf3` on the Mac and is skipped without it.
+
+## Package
+
+`make app` builds `.build/Supalight.app` with the engine inside and signs it ad hoc. `make bundle` zips the app into `.build/supalight-VERSION-arm64.zip`, unpacks the archive again, verifies the signatures of the app and the worker, and writes the checksum beside the archive. The version comes from `package.blood`.
