@@ -1,0 +1,108 @@
+namespace supalight.guest
+
+priv const NETWORK: u32 = 2378
+priv const VERSION: u8 = 4
+priv const UDP4: u8 = 4
+priv const UDP6: u8 = 5
+priv const STATUS: i32 = 3
+priv const LISTENER: i32 = 4
+priv const LEGACY: str = "/sbin/legacy"
+priv const DOCKER_PROXY: str = "/usr/bin/docker-proxy"
+
+priv fn refuse(reason: str, error: std.os.Errno) -> u8 needs { Linux } {
+    let _ = Linux.write(STATUS, "1\n$reason: ${message(error)}\n") ?? 0
+    1
+}
+
+priv fn option(args: [str], key: str) -> Option<str> {
+    let at = args.find_index { arg => arg == key }?
+    if at + 1 < args.len() { .Some(args[at + 1].clone()) } else { .None }
+}
+
+priv fn replace(program: str, args: [str]) -> std.os.Errno needs { std.sys.Env, std.sys.ProcSys } {
+    let argv: Vec<str> = ["/sbin/network"]
+    for arg in args { argv.push(arg.clone()) }
+    std.sys.exec_replace(program, argv, std.sys.Env.snapshot()) catch { error => return error }
+    std.os.Errno { code: 0 }
+}
+
+fn legacy(args: [str]) -> u8 needs { Linux, std.sys.Env, std.sys.ProcSys } {
+    refuse("exec $LEGACY", replace(LEGACY, args))
+}
+
+priv fn lease(request: [u8]) -> i32 needs { Linux } fails { std.os.Errno } {
+    let fd = Linux.socket(VSOCK.to_i32(), STREAM, 0)?
+    let limit: [u8; 16] = [0; 16]
+    limit[0] = 5
+    let _ = Linux.set(fd, SOCKET, RECEIVE_TIMEOUT, limit, 16)?
+    let host = vsock(HOST, NETWORK)
+    let _ = Linux.connect(fd, host.bytes, host.size)?
+    if Linux.write(fd, request)? != request.len().to_i64() { fail std.os.Errno { code: std.os.EIO } }
+    fd
+}
+
+priv fn refusal(reply: u8) -> std.os.Errno {
+    std.os.Errno { code: match reply {
+        48 => std.os.EADDRINUSE,
+        49 => std.os.EADDRNOTAVAIL,
+        13 => std.os.EACCES,
+        _ => std.os.EIO,
+    } }
+}
+
+priv fn udp(fd: i32, target: Address) -> u8 needs { Linux, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.os.Errno, std.sys.IoError } {
+    std.os.fcntl_nonblocking(LISTENER, true)?
+    std.os.fcntl_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    if std.sys.Signals.poll_fd(signals) is .Some(watch) {
+        std.sys.Poll.register(mut poller, watch.raw_fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    }
+    if (Linux.write(STATUS, "0\n") ?? 0) != 2 { return 1 }
+    let _ = Linux.close(STATUS)
+    datagrams(move poller, fd, target)?
+}
+
+fn publish(args: [str]) -> u8 needs { Linux, std.os.Libc, std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let protocol = option(args, "-proto") ?? ""
+    let bound = Address {}
+    let named = try Linux.name(LISTENER, mut bound.bytes, mut bound.size)
+    let (.Some(ip), .Some(port)) = (option(args, "-container-ip"), option(args, "-container-port")) else {
+        return refuse("exec docker-proxy", replace(DOCKER_PROXY, args))
+    }
+    if protocol == "tcp" { return legacy(args) }
+    if protocol != "udp" || named is .Err(_) { return refuse("exec docker-proxy", replace(DOCKER_PROXY, args)) }
+    let v4 = bound.family() == INET
+    let request: [u8; 28] = [0; 28]
+    request[0] = VERSION
+    request[1] = if v4 { UDP4 } else { UDP6 }
+    std.slice.copy_from(mut request[2..4], bound.bytes[2..4])
+    std.slice.copy_from(mut request[12..28], if v4 { bound.bytes[4..20] } else { bound.bytes[8..24] })
+    let invalid = std.os.Errno { code: std.os.EINVAL }
+    let .Ok(address) = try std.sys.IpAddr.parse(ip) else { return refuse("invalid container address", invalid) }
+    let number = std.num.parse_u64(port) ?? 0
+    if number == 0 || number > 65535 { return refuse("invalid container address", invalid) }
+    let fd = lease(request) catch { error => return refuse("contact Mac port service", error) }
+    let reply: [u8; 1] = [0]
+    match try Linux.read(fd, mut reply) {
+        .Ok(1) => {},
+        .Ok(_) => return refuse("contact Mac port service", std.os.Errno { code: 0 }),
+        .Err(error) => return refuse("contact Mac port service", error),
+    }
+    if reply[0] != 0 {
+        let port = std.bytes.load_u16_be(bound.bytes, 2)
+        let name = if v4 {
+            "${std.sys.format_ipv4([request[12], request[13], request[14], request[15]])}:$port"
+        } else {
+            let address: [u8; 16] = [0; 16]
+            std.slice.copy_from(mut address, request[12..28])
+            "[${std.sys.format_ipv6(address)}]:$port"
+        }
+        return refuse("bind $name on the Mac", refusal(reply[0]))
+    }
+    udp(fd, internet(address, number.to_u16())) catch {
+        std.os.Errno { code } => refuse("listen for datagrams", std.os.Errno { code }),
+        std.sys.IoError { .. } => refuse("listen for datagrams", std.os.Errno { code: std.os.EIO }),
+    }
+}

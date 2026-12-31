@@ -28,8 +28,8 @@ FROM base AS network
 RUN apk add --no-cache gcc musl-dev linux-headers libevent-dev nftables-dev json-c-dev
 COPY --from=stream stream.h stream_abi.h io.c /
 COPY --from=blood libstream.a /
-COPY network.c network.h datagram.c routes.c /
-RUN cc -Os -std=c17 -Wall -Wextra -Werror -s -Wl,--gc-sections /network.c /datagram.c /routes.c /io.c /libstream.a -levent_core -lnftables -ljson-c -o /network
+COPY network.c network.h routes.c /
+RUN cc -Os -std=c17 -Wall -Wextra -Werror -s -Wl,--gc-sections /network.c /routes.c /io.c /libstream.a -levent_core -lnftables -ljson-c -o /network
 
 FROM base AS system
 RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent
@@ -38,8 +38,9 @@ RUN apk add --no-cache --no-scripts containerd-ctr dnsmasq git json-c
 COPY --from=kernel /boot/ /boot/
 COPY --from=kernel /lib/modules/ /lib/modules/
 COPY --from=kernel /src/flow.ko /src/refresh.ko /lib/
-COPY --from=network /network /sbin/network
-COPY --from=programs --chmod=755 share /sbin/share
+COPY --from=network /network /sbin/legacy
+COPY --from=programs --chmod=755 network /sbin/network
+RUN ln -s network /sbin/share
 COPY inittab rosetta.json /etc/
 COPY --chmod=755 boot shutdown lease idle /sbin/
 

@@ -1,5 +1,27 @@
 Package {
     name: "supalight.guest"
     version: "0.1.0"
-    ffi: Ffi { symbols: ["accept4", "bind", "close", "listen", "open", "poll", "read", "socket", "write"] }
+    entry: "supalight.guest.main"
+    ffi: Ffi {
+        symbols: [
+            "accept4",
+            "bind",
+            "close",
+            "connect",
+            "getsockname",
+            "listen",
+            "open",
+            "poll",
+            "read",
+            "recv",
+            "recvfrom",
+            "send",
+            "sendto",
+            "setsockopt",
+            "signal",
+            "socket",
+            "strerror",
+            "write",
+        ]
+    }
 }

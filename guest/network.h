@@ -31,5 +31,4 @@ struct event_base;
 struct sockaddr_in;
 int sl_routes(struct event_base *loop);
 uint16_t sl_route(const struct sockaddr_in *target);
-int sl_datagrams(struct event_base *loop, int lease, const struct sockaddr *target, socklen_t size);
 #endif

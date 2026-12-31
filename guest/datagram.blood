@@ -1,0 +1,156 @@
+namespace supalight.guest
+
+priv const QUEUE: u64 = 1048576
+priv const LIFETIME: u64 = 90000000000
+priv const PEERS: u64 = 512
+priv const HEADER: u64 = 30
+priv const LARGEST: u64 = 65535
+priv const INPUT: u64 = 262144
+priv const BOUND: i32 = 4
+priv const LOCAL: u64 = 0
+priv const CHANNEL: u64 = 1
+priv const SIGNAL: u64 = 2
+priv const FIRST: u64 = 3
+
+@derive(Copy)
+priv struct Peer { fd: i32, source: Address, used: u64 }
+
+priv struct Datagrams {
+    poller: std.sys.Poller
+    channel: i32
+    target: Address
+    peers: Vec<Peer> = []
+    live: u64 = 0
+    sweep: u64 = 0
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    writing: bool = false
+}
+
+priv fn Datagrams.discard(mut s: Datagrams, slot: u64) needs { Linux, std.sys.Poll } {
+    std.sys.Poll.deregister(mut s.poller, s.peers[slot].fd) ?? ()
+    let _ = Linux.close(s.peers[slot].fd)
+    s.peers[slot].fd = -1
+    s.live = s.live - 1
+}
+
+priv fn Datagrams.open(mut s: Datagrams, source: Address, now: u64) -> Option<u64> needs { Linux, std.sys.Poll } {
+    let fd = Linux.socket(s.target.family().to_i32(), DATAGRAM | NONBLOCK, 0) ?? -1
+    if fd < 0 { return .None }
+    let slot = s.peers.find_index { peer => peer.fd < 0 } ?? s.peers.len()
+    let token = std.sys.Token { raw: FIRST + slot }
+    if (try Linux.connect(fd, s.target.bytes, s.target.size)) is .Err(_) ||
+        (try std.sys.Poll.register(mut s.poller, fd, token, std.sys.Interest.of(.Readable))) is .Err(_) {
+        let _ = Linux.close(fd)
+        return .None
+    }
+    let peer = Peer { fd, source, used: now }
+    if slot == s.peers.len() { s.peers.push(peer) } else { s.peers[slot] = peer }
+    if s.live == 0 { s.sweep = now + LIFETIME }
+    s.live = s.live + 1
+    .Some(slot)
+}
+
+priv fn Datagrams.lookup(mut s: Datagrams, source: Address, now: u64) -> Option<u64> needs { Linux, std.sys.Poll } {
+    let oldest: u64 = 0
+    for slot in 0..s.peers.len() {
+        if s.peers[slot].fd < 0 { continue }
+        if s.peers[slot].source == source { return .Some(slot) }
+        if s.peers[oldest].fd < 0 || s.peers[slot].used < s.peers[oldest].used { oldest = slot }
+    }
+    if s.live >= PEERS { s.discard(oldest) }
+    s.open(source, now)
+}
+
+priv fn Datagrams.forward(mut s: Datagrams, source: Address, data: [u8], now: u64) needs { Linux, std.sys.Poll } {
+    let .Some(slot) = s.lookup(source, now) else { return }
+    s.peers[slot].used = now
+    let _ = Linux.send(s.peers[slot].fd, data, 0) ?? 0
+}
+
+priv fn Datagrams.flush(mut s: Datagrams) -> bool needs { Linux, std.sys.Poll } {
+    while !s.output.is_empty() {
+        match try Linux.write(s.channel, s.output) {
+            .Ok(count) => s.output.consume(count.to_u64()),
+            .Err(error) => if blocked(error) { break } else { return false },
+        }
+    }
+    if s.writing != !s.output.is_empty() {
+        s.writing = !s.writing
+        let interest = if s.writing { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.modify(mut s.poller, s.channel, std.sys.Token { raw: CHANNEL }, interest) ?? ()
+    }
+    true
+}
+
+priv fn Datagrams.reply(mut s: Datagrams, slot: u64, mut data: [u8], now: u64) -> bool needs { Linux, std.sys.Poll } {
+    if slot >= s.peers.len() || s.peers[slot].fd < 0 { return true }
+    let .Ok(count) = try Linux.receive(s.peers[slot].fd, mut data, 0) else { return true }
+    let size = count.to_u64()
+    let source = s.peers[slot].source
+    s.peers[slot].used = now
+    if source.size > 0 {
+        let _ = Linux.send_to(BOUND, data[0..size], 0, source.bytes, source.size) ?? 0
+        return true
+    }
+    if s.output.len() >= QUEUE { return true }
+    s.output.push_bytes(source.bytes)
+    s.output.push_u16_be(size.to_u16())
+    s.output.push_bytes(data[0..size])
+    s.flush()
+}
+
+priv fn Datagrams.expire(mut s: Datagrams, now: u64) needs { Linux, std.sys.Poll } {
+    let next = std.u64.MAX
+    for slot in 0..s.peers.len() {
+        if s.peers[slot].fd < 0 { continue }
+        if s.peers[slot].used + LIFETIME <= now { s.discard(slot) } else { next = std.num.min(next, s.peers[slot].used + LIFETIME) }
+    }
+    s.sweep = next
+}
+
+fn datagrams(move poller: std.sys.Poller, channel: i32, target: Address) -> u8 needs { Linux, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let s = Datagrams { poller, channel, target }
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut s.poller, BOUND, std.sys.Token { raw: LOCAL }, readable)?
+    std.sys.Poll.register(mut s.poller, channel, std.sys.Token { raw: CHANNEL }, readable)?
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    let data = std.bytes.Bytes.zeroed(LARGEST)
+    let input = std.bytes.Bytes.zeroed(INPUT)
+    let filled: u64 = 0
+    loop {
+        let wait: Option<u64> = if s.live == 0 { .None } else { .Some(s.sweep - std.num.min(s.sweep, std.sys.Clock.now())) }
+        let _ = std.sys.Poll.wait(mut s.poller, mut events, wait)?
+        let now = std.sys.Clock.now()
+        for event in events {
+            let token = event.token.raw
+            if token == SIGNAL { return 0 }
+            if token >= FIRST {
+                if !s.reply(token - FIRST, mut data.slice_mut(0, LARGEST), now) { return 0 }
+            } else if token == LOCAL {
+                let source = Address {}
+                if (try Linux.receive_from(BOUND, mut data.slice_mut(0, LARGEST), 0, mut source.bytes, mut source.size)) is .Ok(count) {
+                    s.forward(source, data.view_range(0, count.to_u64()), now)
+                }
+            } else {
+                if event.writable && !s.flush() { return 0 }
+                if !event.readable { continue }
+                match try Linux.read(channel, mut input.slice_mut(filled, INPUT)) {
+                    .Ok(count) => if count == 0 { return 0 } else { filled = filled + count.to_u64() },
+                    .Err(error) => if blocked(error) { continue } else { return 0 },
+                }
+                let at: u64 = 0
+                while filled - at >= HEADER {
+                    let length = std.bytes.load_u16_be(input, at + 28).to_u64()
+                    if filled - at < HEADER + length { break }
+                    let source = Address { size: 0 }
+                    std.slice.copy_from(mut source.bytes, input.view_range(at, at + 28))
+                    s.forward(source, input.view_range(at + HEADER, at + HEADER + length), now)
+                    at = at + HEADER + length
+                }
+                input.copy_within(0, at, filled - at)
+                filled = filled - at
+            }
+        }
+        if s.live > 0 && now >= s.sweep { s.expire(now) }
+    }
+}
