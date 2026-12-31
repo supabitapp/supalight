@@ -30,9 +30,15 @@ priv fn named(s: supalight.app.State, name: str) -> Option<supalight.app.Contain
     .None
 }
 
+priv fn scratch(s: supalight.app.State) -> supalight.app.Target {
+    let made = ""
+    for v in s.volumes { if v.name == "scratch" { made = v.created.clone() } }
+    supalight.app.Target { kind: .Volume, ids: ["scratch"], name: "scratch", made }
+}
+
 priv fn is_running(s: supalight.app.State, name: str) -> bool { match named(s, name) { .Some(c) => c.running(), .None => false } }
 
-pub fn main() -> u8 fails { std.NotFound, Unmet } {
+pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unmet } {
     provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Live } {
         let s = supalight.app.State { home: std.sys.Env.var_non_empty("SUPALIGHT_HOME") ?? std.os.env("SUPALIGHT_HOME")? }
         let child: Option<std.sys.IoChild> = .None
@@ -46,8 +52,9 @@ pub fn main() -> u8 fails { std.NotFound, Unmet } {
         let seen = s.logs_rev
         until(mut s, mut child, "logs followed") { s => s.logs_rev > seen }?
         supalight.app.update(mut s, .Back, mut child)
+        assert !s.asks(.Logs { id: web.id.clone() })
         supalight.app.update(mut s, .Do { act: .Stop, ids: [web.id.clone()] }, mut child)
-        until(mut s, mut child, "container stopped") { s => !is_running(s, "shop-web-1") && s.busy.is_empty() }?
+        until(mut s, mut child, "container stopped") { s => !is_running(s, "shop-web-1") && !s.busy(web.id) }?
         supalight.app.update(mut s, .Do { act: .Start, ids: [web.id.clone()] }, mut child)
         until(mut s, mut child, "container started") { s => is_running(s, "shop-web-1") }?
         supalight.app.update(mut s, .Show { section: .Images }, mut child)
@@ -60,7 +67,15 @@ pub fn main() -> u8 fails { std.NotFound, Unmet } {
         supalight.app.update(mut s, .Dismiss, mut child)
         supalight.app.update(mut s, .Show { section: .Volumes }, mut child)
         until(mut s, mut child, "volumes listed") { s => s.uses_volume("shop_orders") && !s.uses_volume("scratch") && s.volumes.len() == 2 }?
-        supalight.app.update(mut s, .Ask { target: supalight.app.Target { kind: .Volume, ids: ["scratch"], name: "scratch" } }, mut child)
+        supalight.app.update(mut s, .Ask { target: scratch(s) }, mut child)
+        let replace = std.sys.command("/bin/sh")
+        replace.args = ["-c", "sleep 1.1; docker volume rm scratch && docker volume create scratch"]
+        let _ = std.sys.Process.run(replace)?
+        supalight.app.update(mut s, .Delete, mut child)
+        until(mut s, mut child, "deleting a replaced volume is refused") { s => s.problem.contains("was replaced") && s.calls.is_empty() }?
+        supalight.app.update(mut s, .Dismiss, mut child)
+        assert s.volumes.len() == 2
+        supalight.app.update(mut s, .Ask { target: scratch(s) }, mut child)
         supalight.app.update(mut s, .Delete, mut child)
         until(mut s, mut child, "volume deleted") { s => s.volumes.len() == 1 }?
         supalight.app.update(mut s, .Show { section: .Containers }, mut child)

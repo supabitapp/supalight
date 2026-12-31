@@ -186,13 +186,13 @@ priv fn pair(l: Look, mut v: ui.View<Msg>, title: str, note: str, taken: f32) {
     }
 }
 
-priv fn trash(l: Look, mut v: ui.View<Msg>, kind: Kind, move ids: Vec<str>, name: str) {
-    act(l, mut v, "delete", "Delete $name", "trash", .Ask { target: Target { kind, ids: move ids, name: name.clone() } })
+priv fn trash(l: Look, mut v: ui.View<Msg>, kind: Kind, move ids: Vec<str>, name: str, made: str) {
+    act(l, mut v, "delete", "Delete $name", "trash", .Ask { target: Target { kind, ids: move ids, name: name.clone(), made: made.clone() } })
 }
 
 priv fn switch(s: State, l: Look, mut v: ui.View<Msg>, on: bool, move ids: Vec<str>, name: str) {
     let waiting = false
-    for id in ids { if s.busy.contains(id) { waiting = true } }
+    for id in ids { if s.busy(id) { waiting = true } }
     if waiting {
         v.spacer("switch", .Fixed { pt: ACTION }, .Fixed { pt: ACTION })
     } else if on {
@@ -202,8 +202,8 @@ priv fn switch(s: State, l: Look, mut v: ui.View<Msg>, on: bool, move ids: Vec<s
     }
 }
 
-priv fn links(l: Look, mut v: ui.View<Msg>, ports: Vec<u64>) {
-    for port in ports {
+priv fn links(l: Look, mut v: ui.View<Msg>, addresses: Vec<str>) {
+    for address in addresses {
         let st = v.style(ui.Style {
             font: ui.Font.sized(12.0, ui.FACE_REGULAR)
             radius: 5.0
@@ -212,12 +212,18 @@ priv fn links(l: Look, mut v: ui.View<Msg>, ports: Vec<u64>) {
             bg: .Some(ui.Color.clear())
             hover_bg: .Some(ui.Color.over_srgb(l.t.bg, l.t.text, 0.08))
         })
-        v.button_styled("port$port", ":$port", st, .Visit { port })
-        v.describe_label("Open localhost:$port")
+        v.button_styled(address, label(address), st, .Visit { address: address.clone() })
+        v.describe_label("Open $address")
     }
 }
 
-priv fn links_width(ports: Vec<u64>) -> f32 { ports.len().to_f32() * 60.0 }
+priv fn label(address: str) -> str { if address.starts_with("localhost") { address[9..address.len()].clone() } else { address.clone() } }
+
+priv fn links_width(addresses: Vec<str>) -> f32 {
+    let width: f32 = 0.0
+    for address in addresses { width += 20.0 + label(address).len().to_f32() * 8.0 }
+    width
+}
 
 priv fn containers(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.loaded && s.containers.is_empty() {
@@ -255,7 +261,7 @@ priv fn group(s: State, l: Look, mut v: ui.View<Msg>, project: str) {
     v.row("group-$project", ui.Box { h: .Fixed { pt: 36.0 }, gap: 4.0, align: .Center, pad: ui.Insets { left: 12.0, right: 8.0 } }) { mut v =>
         words(mut v, "name", project, 12.0, ui.FACE_MEDIUM, l.t.muted, .Fill)
         switch(s, l, mut v, on, ids.clone(), project)
-        trash(l, mut v, .Container, ids.clone(), project)
+        trash(l, mut v, .Container, ids.clone(), project, "")
     }
 }
 
@@ -271,7 +277,7 @@ priv fn container(s: State, c: Container, l: Look, mut v: ui.View<Msg>) {
         v.row("actions", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
             links(l, mut v, ports)
             switch(s, l, mut v, c.running(), [c.id.clone()], title)
-            trash(l, mut v, .Container, [c.id.clone()], title)
+            trash(l, mut v, .Container, [c.id.clone()], title, "")
         }
     }
 }
@@ -291,7 +297,7 @@ priv fn images(s: State, l: Look, mut v: ui.View<Msg>) {
             v.row(i.id, ui.Box { style: st, h: .Fixed { pt: 50.0 }, gap: 12.0, align: .Center }) { mut v =>
                 pair(l, mut v, name, "${bytes(i.size)}  ·  ${age(i.created, s.now)}", 150.0)
                 if s.uses_image(i.id) { words(mut v, "use", "In use", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
-                trash(l, mut v, .Image, [i.id.clone()], name)
+                trash(l, mut v, .Image, [i.id.clone()], name, "")
             }
         }
     }
@@ -311,7 +317,7 @@ priv fn volume_list(s: State, l: Look, mut v: ui.View<Msg>) {
                 let room = std.num.max(v.width() - SIDEBAR - 150.0, 80.0)
                 words(mut v, "name", clipped(mut v, volume.name, font, room), 13.0, ui.FACE_MEDIUM, l.t.text, .Fill)
                 if s.uses_volume(volume.name) { words(mut v, "use", "In use", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
-                trash(l, mut v, .Volume, [volume.name.clone()], volume.name)
+                trash(l, mut v, .Volume, [volume.name.clone()], volume.name, volume.created)
             }
         }
     }
@@ -330,7 +336,7 @@ priv fn detail(s: State, c: Container, l: Look, mut v: ui.View<Msg>) {
             act(l, mut v, "restart", "Restart $title", "arrow.clockwise", .Do { act: .Restart, ids: [c.id.clone()] })
         }
         switch(s, l, mut v, c.running(), [c.id.clone()], title)
-        trash(l, mut v, .Container, [c.id.clone()], title)
+        trash(l, mut v, .Container, [c.id.clone()], title, "")
         }
     }
     ui.kit.divider_h(mut v, "rule", l.theme)

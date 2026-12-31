@@ -8,7 +8,7 @@ namespace supalight.app
 
 @derive(Copy, Eq) pub enum Kind { Container, Image, Volume }
 
-@derive(Eq) pub struct Target { kind: Kind, ids: Vec<str>, name: str }
+@derive(Eq) pub struct Target { kind: Kind, ids: Vec<str>, name: str, made: str = "" }
 
 pub enum Msg {
     Show { section: Section }
@@ -18,16 +18,18 @@ pub enum Msg {
     Ask { target: Target }
     Delete
     Dismiss
-    Visit { port: u64 }
+    Visit { address: str }
     Power
     Tick
     Ready { fd: i32 }
     Window { info: ui.WindowInfo }
 }
 
-@derive(Eq) pub enum Purpose { Containers, Images, Volumes, Logs { id: str }, Change }
+@derive(Eq) pub enum Purpose { Containers, Images, Volumes, Logs { id: str }, Check { id: str, made: str }, Change { id: str } }
 
-pub struct Call { fd: i32, purpose: Purpose, reply: std.bytes.Bytes }
+pub fn Purpose.lists(p: Purpose) -> bool { p is .Containers | .Images | .Volumes }
+
+pub struct Call { fd: i32, purpose: Purpose, reply: std.bytes.Bytes, since: u64 = 0 }
 
 pub struct State {
     home: str
@@ -46,7 +48,6 @@ pub struct State {
     logs_seen: u64 = 0
     logs_end: f32 = 0.0
     calls: Vec<Call> = []
-    busy: Vec<str> = []
     focused: bool = true
     now: i64 = 0
     dark: bool = true
@@ -83,8 +84,32 @@ pub fn State.asks(s: State, purpose: Purpose) -> bool {
     false
 }
 
+pub fn State.busy(s: State, wanted: str) -> bool {
+    for c in s.calls {
+        match c.purpose {
+            .Check { id, .. } | .Change { id } if id == wanted => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn State.still_there(s: State) -> bool {
+    let .Some(target) = s.asking else { return true }
+    for id in target.ids {
+        let found = false
+        match target.kind {
+            .Container => for c in s.containers { if c.id == id { found = true } }
+            .Image => for i in s.images { if i.id == id { found = true } }
+            .Volume => for v in s.volumes { if v.name == id && v.created == target.made { found = true } }
+        }
+        if !found { return false }
+    }
+    true
+}
+
 pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) {
-    if raw.is_empty() { return }
+    if s.waiting || raw.is_empty() { return }
     let .Some(reply) = parse(raw) else { return }
     s.engine = .Running
     if reply.status >= 400 {
@@ -119,8 +144,9 @@ pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) {
                 }
             }
         }
-        .Change => {}
+        .Check { .. } | .Change { .. } => {}
     }
+    if purpose.lists() && !s.still_there() { s.asking = .None }
 }
 
 pub fn arranged(move list: Vec<Container>) -> Vec<Container> {

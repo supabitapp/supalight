@@ -2,6 +2,7 @@ namespace supalight.app
 
 @derive(std.Json, Eq)
 pub struct Port {
+    @std.Json(rename: "IP") ip: str = ""
     @std.Json(rename: "PrivatePort") private: u64 = 0
     @std.Json(rename: "PublicPort") public: u64 = 0
     @std.Json(rename: "Type") kind: str = ""
@@ -44,6 +45,7 @@ pub struct Image {
 pub struct Volume {
     @std.Json(rename: "Name") name: str
     @std.Json(rename: "Driver") driver: str = ""
+    @std.Json(rename: "CreatedAt") created: str = ""
 }
 
 @derive(std.Json)
@@ -74,15 +76,24 @@ pub fn Container.title(c: Container) -> str {
 
 pub fn Container.running(c: Container) -> bool { c.state == "running" || c.state == "restarting" || c.state == "paused" }
 
-pub fn Container.published(c: Container) -> Vec<u64> {
-    let ports: Vec<u64> = []
+pub fn Port.address(p: Port) -> str {
+    let local = p.ip == "" || p.ip == "0.0.0.0" || p.ip == "::" || p.ip == "127.0.0.1"
+    let host = if local { "localhost" } else if p.ip.contains(":") { "[${p.ip}]" } else { p.ip.clone() }
+    "$host:${p.public}"
+}
+
+pub fn Container.published(c: Container) -> Vec<str> {
+    let found: Vec<(u64, str)> = []
     if c.ports is .Some(all) {
         for p in all {
-            if p.public != 0 && p.kind == "tcp" && !ports.contains(p.public) { ports.push(p.public) }
+            let entry = (p.public, p.address())
+            if p.public != 0 && p.kind == "tcp" && !found.contains(entry) { found.push(move entry) }
         }
     }
-    ports.sort()
-    ports
+    found.sort()
+    let addresses: Vec<str> = []
+    for (_, address) in found { addresses.push(address.clone()) }
+    addresses
 }
 
 pub fn Container.uses(c: Container, volume: str) -> bool {
@@ -148,6 +159,11 @@ pub fn problem(reply: Reply) -> str {
     let text = std.text.from_utf8_lossy(reply.body)
     let .Ok(p) = try std.json.decode<Problem>(text) else { return "Docker answered with status ${reply.status}" }
     if p.message == "" { "Docker answered with status ${reply.status}" } else { p.message.clone() }
+}
+
+pub fn created(body: [u8]) -> str {
+    let found: Option<Volume> = try std.json.decode_bytes<Volume>(body)
+    match found { .Some(v) => v.created.clone(), .None => "" }
 }
 
 pub fn volumes(body: [u8]) -> Vec<Volume> fails { std.json.Bad } {

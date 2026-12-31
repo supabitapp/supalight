@@ -6,7 +6,7 @@ test "a container listing keeps names, projects, ports and volumes" {
     let list = std.json.decode<Vec<Container>>(LISTING)?
     assert list.len() == 2
     assert list[0].name() == "shop-web-1" && list[0].title() == "web" && list[0].project() == "shop"
-    assert list[0].running() && list[0].published() == [8080] && list[0].uses("data") && !list[0].uses("other")
+    assert list[0].running() && list[0].published() == ["localhost:8080"] && list[0].uses("data") && !list[0].uses("other")
     assert list[1].name() == "ffeeddccbbaa" && list[1].title() == "ffeeddccbbaa" && list[1].project() == "" && !list[1].running()
 }
 
@@ -43,4 +43,13 @@ test "log frames become plain lines" {
     assert log_lines(std.bytes.of_str("a\n\nb"), false) == ["a", "", "b"]
     assert log_lines([], false).is_empty()
     assert log_lines([1, 0, 0, 0, 0, 0, 0, 200, 104, 105], true) == ["hi"]
+}
+
+priv fn bound(ip: str, public: u64) -> Port { Port { ip: ip.clone(), private: 80, public, kind: "tcp" } }
+
+test "a port link keeps the address Docker bound" {
+    let c = Container { id: "1", ports: .Some([
+        bound("0.0.0.0", 8080), bound("::", 8080), bound("192.168.1.5", 8080), bound("::1", 81), bound("", 0)
+    ]) }
+    assert c.published() == ["[::1]:81", "192.168.1.5:8080", "localhost:8080"]
 }

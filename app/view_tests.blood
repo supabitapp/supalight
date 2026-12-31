@@ -35,8 +35,8 @@ test "a row opens the container and its buttons act on it" {
     assert stopped.len() == 1 && stopped[0] is .Do { act, ids } && act == .Stop && ids == ["web1"]
     let started = press(s, ["root", "content", "list", "job1", "actions", "switch"])
     assert started.len() == 1 && started[0] is .Do { act, ids } && act == .Start && ids == ["job1"]
-    let visited = press(s, ["root", "content", "list", "web1", "actions", "port8080"])
-    assert visited.len() == 1 && visited[0] is .Visit { port } && port == 8080
+    let visited = press(s, ["root", "content", "list", "web1", "actions", "localhost:8080"])
+    assert visited.len() == 1 && visited[0] is .Visit { address } && address == "localhost:8080"
     let asked = press(s, ["root", "content", "list", "web1", "actions", "delete"])
     assert asked.len() == 1 && asked[0] is .Ask { target } && target.name == "web" && target.kind == .Container
 }
@@ -62,7 +62,7 @@ test "nothing polls a sleeping engine from the background" {
 
 test "a failed change is shown and old logs never replace a newer container's" {
     let s = listed()
-    s.receive(.Change, std.bytes.of_str("HTTP/1.0 409 Conflict\r\n\r\n{\"message\":\"volume is in use\"}"))
+    s.receive(.Change { id: "scratch" }, std.bytes.of_str("HTTP/1.0 409 Conflict\r\n\r\n{\"message\":\"volume is in use\"}"))
     assert s.problem == "volume is in use"
     s.open = .Some("web1")
     s.receive(.Logs { id: "job1" }, std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nold\n"))
@@ -71,4 +71,33 @@ test "a failed change is shown and old logs never replace a newer container's" {
     assert s.logs == ["new"] && s.logs_rev == 1
     s.receive(.Logs { id: "web1" }, std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nnew\n"))
     assert s.logs_rev == 1
+}
+
+priv fn ok(body: str) -> str { "HTTP/1.0 200 OK\r\n\r\n$body" }
+
+test "a confirmation closes when its target is gone or replaced" {
+    let s = listed()
+    let ask = Target { kind: .Volume, ids: ["scratch"], name: "scratch", made: "one" }
+    s.asking = .Some(ask)
+    s.receive(.Volumes, std.bytes.of_str(ok(r#"{"Volumes":[{"Name":"scratch","CreatedAt":"one"}]}"#)))
+    assert s.asking.is_some()
+    s.receive(.Volumes, std.bytes.of_str(ok(r#"{"Volumes":[{"Name":"scratch","CreatedAt":"two"}]}"#)))
+    assert s.asking.is_none()
+    s.asking = .Some(Target { kind: .Container, ids: ["web1", "job1"], name: "shop" })
+    s.receive(.Containers, std.bytes.of_str(ok(r#"[{"Id":"web1"}]"#)))
+    assert s.asking.is_none()
+}
+
+test "a late answer cannot undo a stop in progress" {
+    let s = listed()
+    s.engine = .Stopping
+    s.waiting = true
+    s.receive(.Containers, std.bytes.of_str(ok("[]")))
+    assert s.engine is .Stopping && s.containers.len() == 2
+}
+
+test "a slow change keeps only its own container busy" {
+    let s = listed()
+    s.calls.push(Call { fd: -1, purpose: .Change { id: "web1" }, reply: std.bytes.Bytes.new() })
+    assert s.busy("web1") && !s.busy("job1")
 }
