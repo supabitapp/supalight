@@ -37,4 +37,5 @@ The Linux VM sleeps when idle and wakes on the next Docker request.
 - [Settings](./docs/usage.md#settings)
 - [Troubleshooting](./docs/usage.md#troubleshooting)
 - [Development](./docs/development.md)
+- [Benchmark Docker engines](./docs/development.md#benchmark-docker-engines)
 - [Open-source alternatives](./docs/alternatives.md)

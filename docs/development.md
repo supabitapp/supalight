@@ -115,6 +115,39 @@ The suite needs Python 3.9 or later. The Testcontainers test also needs Node.js 
 
 The `stream` harness replays generated event traces against a scripted peer and compares one digest of every I/O call with the value pinned in `stream/test/check.c`. A change to the protocol changes that value. The build also fails if the generated `stream/stream_abi.h` differs from the committed copy.
 
+## Benchmark Docker engines
+
+Start the local engines you want to measure. Use Python 3.9 or later and the same Docker CLI for every run. List the context names, then pass one or more to the benchmark.
+
+```sh
+docker context ls
+python3 scripts/benchmark.py supalight --runs 7 --output .build/before.json
+```
+
+With no arguments the script uses the current Docker connection. It also accepts a Unix socket or a label followed by `=` and a target. To compare a running development build with another local engine, replace `other` with its context name.
+
+```sh
+python3 scripts/benchmark.py "dev=$(supalight socket)" other --runs 7 --output .build/after.json
+python3 scripts/benchmark.py --compare .build/before.json .build/after.json
+```
+
+The script leaves your Docker context unchanged. It pulls a pinned ARM64 Python image if needed, runs one warmup and five measured rounds per engine by default, then removes its containers, anonymous volume and temporary folder. The image stays cached. Use `--warmups` and `--runs` to change the counts. Engines need access to your home directory and must forward published ports to this Mac.
+
+The report shows the median and range across rounds. JSON files include each sample, the engine and kernel versions, CPU count, memory limit and number of other running containers. The default destination is `.build/benchmarks/`. Save baselines outside `.build` before cleaning the build directory.
+
+| Metric | What one round measures |
+| --- | --- |
+| `run_ms`, `exec_ms` | Wall time for the Docker CLI to run `true` in a new container with `--rm` or in a running one. Image pulls and VM startup are excluded. |
+| `http_ms`, `http_mib_s` | Mean time for ten small HTTP requests and throughput for four 8 MiB responses through a published loopback port. Each request opens a new connection. |
+| `sha256_ms` | Time to hash 256 MiB on one thread inside the container. |
+| `volume_*_ms`, `bind_*_ms` | Time to write 256 files of 4 KiB each, then read them back from a Docker volume or a Mac folder. Reads can hit caches. Writes exclude `fsync`. |
+| `container_mib` | [Docker stats](https://docs.docker.com/reference/cli/docker/container/stats/) memory usage for the HTTP server after the round. |
+| `guest_used_mib` | Linux `MemTotal` minus `MemAvailable` from `/proc/meminfo`. This estimate includes other activity in the guest. |
+
+Neither memory metric measures the VM’s physical footprint on macOS. Match CPU and memory settings, stop unrelated workloads and repeat in reverse order before drawing conclusions. Higher HTTP throughput is better. Lower times are better.
+
+The script checks response bodies, the hash and file contents. A failed target or missing memory measurement makes the command exit nonzero. It still saves available results and tries the remaining targets.
+
 ## Package
 
 `make app` builds `.build/Supalight.app` with the engine and command-line tools inside and signs it ad hoc. [scripts/docker-tools](../scripts/docker-tools) downloads the Apple silicon binaries and license files at build time and checks their SHA-256 hashes. `make bundle` zips the app into `.build/supalight-VERSION-arm64.zip`, unpacks the archive again, verifies the signatures of the app and the worker, and writes the checksum beside the archive. The version comes from `package.blood`.
