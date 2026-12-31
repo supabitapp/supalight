@@ -6,9 +6,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum { SL_SHARE_KNOWN = 262144 };
-static const FSEventStreamEventFlags SL_SHARE_LOST = kFSEventStreamEventFlagMustScanSubDirs |
-    kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagEventIdsWrapped;
+enum { SL_SHARE_KNOWN = 262144, SL_SHARE_NAMES = 64 << 20 };
 
 struct sl_entry {
     uint64_t inode, size;
@@ -51,7 +49,8 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     NSMutableSet<NSString *> *_asking, *_covering;
     NSMutableDictionary<NSString *, NSData *> *_known;
     NSMutableDictionary<NSString *, NSSet<NSString *> *> *_listed;
-    NSMutableData *_batch, *_asked;
+    NSMutableData *_batch;
+    NSData *_inventory;
     unsigned _behind;
 }
 
@@ -64,7 +63,6 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     _covering = [NSMutableSet set];
     _streamed = @[];
     _batch = [NSMutableData dataWithLength:sizeof(uint32_t)];
-    _asked = [NSMutableData data];
     dispatch_queue_attr_t background = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
     _queue = dispatch_queue_create("supalight.share", background);
     _reader = dispatch_queue_create("supalight.share.reader", background);
@@ -86,18 +84,35 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     int wire = guest.fileDescriptor;
     _guest = guest;
     fcntl(wire, F_SETFL, fcntl(wire, F_GETFL) & ~O_NONBLOCK);
+    NSMutableData *arriving = [NSMutableData data];
+    __block NSMutableData *names = [NSMutableData data];
     dispatch_source_t incoming = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, wire, 0, _reader);
     dispatch_source_set_event_handler(incoming, ^{
         char data[SL_SHARE_BATCH];
         ssize_t count = recv(wire, data, sizeof(data), MSG_DONTWAIT);
         if (count < 0 && (errno == EAGAIN || errno == EINTR)) return;
-        NSData *asked = count > 0 ? [NSData dataWithBytes:data length:count] : nil;
-        if (!asked) dispatch_source_cancel(incoming);
-        dispatch_async(self->_queue, ^{
-            if (self->_guest != guest) return;
-            if (asked) [self asked:asked];
-            else [self leave];
-        });
+        BOOL sound = count > 0;
+        if (sound) [arriving appendBytes:data length:count];
+        while (sound && arriving.length >= sizeof(uint32_t)) {
+            const char *bytes = arriving.bytes;
+            size_t size = ntohl(*(const uint32_t *)bytes), whole = sizeof(uint32_t) + size;
+            sound = size <= SL_SHARE_BATCH && names.length <= SL_SHARE_NAMES &&
+                (!size || arriving.length < whole || !bytes[whole - 1]);
+            if (!sound || arriving.length < whole) break;
+            [names appendBytes:bytes + sizeof(uint32_t) length:size];
+            [arriving replaceBytesInRange:NSMakeRange(0, whole) withBytes:NULL length:0];
+            if (size) continue;
+            BOOL queued;
+            @synchronized (self) {
+                queued = self->_inventory != nil;
+                self->_inventory = names;
+            }
+            names = [NSMutableData data];
+            if (!queued) dispatch_async(self->_queue, ^{ [self inventory:guest]; });
+        }
+        if (sound) return;
+        dispatch_source_cancel(incoming);
+        dispatch_async(self->_queue, ^{ if (self->_guest == guest) [self leave]; });
     });
     _incoming = incoming;
     dispatch_resume(incoming);
@@ -108,18 +123,12 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     [_listed removeAllObjects];
 }
 
-- (void)fallBehind {
-    [self forget];
-    _behind = 2;
-}
-
 - (void)leave {
     dispatch_source_cancel(_incoming);
     [_guest close];
     _guest = nil;
-    [self fallBehind];
+    _behind = 2;
     _batch.length = sizeof(uint32_t);
-    _asked.length = 0;
     dispatch_async(dispatch_get_main_queue(), ^{ [self connect:50]; });
 }
 
@@ -151,19 +160,20 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     [earlier getBytes:&before length:sizeof(before)];
     entry.told = before.told;
     BOOL unchanged = earlier && !memcmp(&entry, &before, sizeof(entry));
-    if (unchanged && (before.told || !reported)) return folder;
+    if (unchanged && !_behind && (before.told || !reported)) return folder;
     BOOL same = before.present && entry.present && before.inode == entry.inode;
     BOOL attributes = same && (before.mode != entry.mode || before.owner != entry.owner || before.group != entry.group);
-    entry.told = reported || earlier || !entry.present;
+    BOOL first = !reported && !earlier && entry.present;
+    entry.told = !first || entry.changed.tv_sec + 2 < time(NULL);
     if (_known.count >= SL_SHARE_KNOWN) [self forget];
     _known[key] = [NSData dataWithBytes:&entry length:sizeof(entry)];
-    if (!entry.told || (same && folder && !attributes)) return folder;
-    BOOL content = !same || !before.told || before.size != entry.size || before.modified.tv_sec != entry.modified.tv_sec ||
-        before.modified.tv_nsec != entry.modified.tv_nsec;
-    unsigned char intent = SL_SHARE_INTENT | (content ? SL_SHARE_CONTENT : SL_SHARE_ATTRIBUTES);
+    if (first || (same && folder && !attributes) || !(entry.present || before.present || _behind)) return folder;
+    unsigned char intent = SL_SHARE_INTENT;
+    if (!entry.present) intent |= SL_SHARE_DELETED | (S_ISDIR(before.mode) ? SL_SHARE_DIRECTORY : 0);
     if (attributes) intent |= SL_SHARE_ATTRIBUTES;
     if (created && entry.present && !before.present) intent |= SL_SHARE_CREATED;
-    struct sl_share_state state = {entry.size, entry.modified.tv_sec * NSEC_PER_SEC + entry.modified.tv_nsec};
+    struct sl_share_state state = {entry.size, entry.modified.tv_sec * NSEC_PER_SEC + entry.modified.tv_nsec,
+                                   entry.changed.tv_sec * NSEC_PER_SEC + entry.changed.tv_nsec};
     size_t length = strlen(name) + 1;
     if (_batch.length + 1 + length + sizeof(state) > sizeof(uint32_t) + SL_SHARE_BATCH) [self send];
     [_batch appendBytes:&intent length:1];
@@ -172,20 +182,19 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     return folder;
 }
 
-- (void)check:(const char *)name {
-    char path[PATH_MAX], child[PATH_MAX];
-    NSString *key = @(name);
-    if (!key || !shared(name) || snprintf(path, sizeof(path), "/%s", name) >= (int)sizeof(path)) return;
+- (void)check:(NSString *)key watching:(BOOL)watching {
+    char child[PATH_MAX];
+    const char *name = key.UTF8String, *leaf = key.lastPathComponent.fileSystemRepresentation;
+    if (!shared(name)) return;
     NSString *above = key.stringByDeletingLastPathComponent;
     int parent = open([@"/" stringByAppendingString:above].fileSystemRepresentation,
                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
-    if (parent < 0) return;
+    BOOL folder = [self note:name in:parent leaf:leaf created:NO reported:NO];
+    int listing = watching && folder ? openat(parent, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    if (parent >= 0) close(parent);
+    if (!watching || parent < 0) return;
     [_asking addObject:key];
-    BOOL folder = [self note:name in:parent leaf:key.lastPathComponent.fileSystemRepresentation created:NO reported:_behind];
     [_covering addObject:folder ? key : above];
-    int listing = folder ? openat(parent, key.lastPathComponent.fileSystemRepresentation,
-                                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
-    close(parent);
     DIR *directory = listing < 0 ? NULL : fdopendir(listing);
     if (!directory) return;
     NSSet<NSString *> *earlier = _listed[key];
@@ -196,7 +205,7 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
             snprintf(child, sizeof(child), "%s/%s", name, entry->d_name) >= (int)sizeof(child)) continue;
         [entries addObject:found];
         BOOL added = earlier && ![earlier containsObject:found];
-        [self note:child in:listing leaf:entry->d_name created:added reported:added || _behind];
+        [self note:child in:listing leaf:entry->d_name created:added reported:added];
     }
     for (NSString *lost in earlier) {
         if ([entries containsObject:lost]) continue;
@@ -230,35 +239,30 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     FSEventStreamRelease(old);
 }
 
-- (void)asked:(NSData *)data {
-    [_asked appendData:data];
-    while (_asked.length >= sizeof(uint32_t)) {
-        const char *bytes = _asked.bytes;
-        size_t size = ntohl(*(const uint32_t *)bytes), whole = sizeof(uint32_t) + size;
-        if (size > SL_SHARE_BATCH) return [self leave];
-        if (_asked.length < whole) break;
-        if (size && bytes[whole - 1]) return [self leave];
-        NSData *names = [_asked subdataWithRange:NSMakeRange(sizeof(uint32_t), size)];
-        [_asked replaceBytesInRange:NSMakeRange(0, whole) withBytes:NULL length:0];
-        const char *end = (const char *)names.bytes + size;
-        for (const char *name = names.bytes; name < end; name += strlen(name) + 1) [self check:name];
-        if (size) continue;
-        _watched = _asking;
-        [self cover];
-        _asking = [NSMutableSet set];
-        _covering = [NSMutableSet set];
-        if (_behind) _behind--;
+- (void)inventory:(VZVirtioSocketConnection *)guest {
+    NSData *names;
+    @synchronized (self) {
+        names = _inventory;
+        _inventory = nil;
     }
+    if (!names || _guest != guest) return;
+    const char *end = (const char *)names.bytes + names.length;
+    for (const char *name = names.bytes; name < end; name += strlen(name) + 1) {
+        NSString *key = @(name);
+        if (key) [self check:key watching:YES];
+    }
+    for (NSString *left in _watched) {
+        if (![_asking containsObject:left]) [self check:left watching:NO];
+    }
+    _watched = _asking;
+    [self cover];
+    _asking = [NSMutableSet set];
+    _covering = [NSMutableSet set];
+    if (_behind) _behind--;
     [self send];
 }
 
 - (void)changed:(size_t)count paths:(char **)paths flags:(const FSEventStreamEventFlags *)flags {
-    FSEventStreamEventFlags seen = 0;
-    for (size_t i = 0; i < count; i++) seen |= flags[i];
-    if (seen & SL_SHARE_LOST) {
-        fprintf(stderr, "Reporting every watched path after the Mac dropped changes\n");
-        return [self fallBehind];
-    }
     for (size_t i = 0; i < count; i++) {
         NSString *key = @(paths[i] + 1);
         if (!key || !([_watched containsObject:key] || [_watched containsObject:key.stringByDeletingLastPathComponent])) continue;

@@ -23,7 +23,7 @@ mkdir -p /volume/saves
 inotifyd - /share/saves:cynd /share/tree:cynd /share/busy:cynd /volume/saves:cynd | while IFS="$(printf '\\t')" read -r event directory name; do
     target="$directory/$name"
     if [ -d "$target" ]; then target="$target/file"; fi
-    printf '%s %s/%s %s\\n' "$event" "$directory" "$name" "$(cat "$target" 2>/dev/null)"
+    printf '%s %s/%s %s\\n' "$event" "$directory" "$name" "$(head -n 1 "$target" 2>/dev/null)"
 done
 """
 APP = """
@@ -46,6 +46,14 @@ require("/share/busy/generated.cjs");
 require("/share/busy/edited.cjs");
 fs.appendFileSync("/share/busy/boots", "boot\\n");
 setInterval(() => {}, 1000);
+"""
+HELD = """
+const fs = require("fs");
+const file = fs.openSync("/share/saves/descriptor", "r");
+setInterval(() => {
+    const bytes = Buffer.alloc(64);
+    console.log(bytes.toString("utf8", 0, fs.readSync(file, bytes, 0, 64, 0)));
+}, 100);
 """
 MODULE = 'module.exports = "%s";\n'
 PATIENCE = 12
@@ -76,6 +84,7 @@ class Watcher:
         self.share = share
         self.lines = queue.Queue()
         self.seen = collections.Counter()
+        self.kinds = collections.defaultdict(str)
         mounts = ["-v", f"{share}:/share", "--mount", "type=volume,source=saves,target=/volume"]
         self.container = docker("run", "-d", "--network=none", *mounts, IMAGE, "sh", "-c", WATCH)
         self.logs = subprocess.Popen(["docker", "logs", "-f", self.container], stdout=subprocess.PIPE, text=True)
@@ -85,6 +94,7 @@ class Watcher:
         for line in self.logs.stdout:
             fields = line.split()
             self.seen[fields[1] if len(fields) > 1 else ""] += 1
+            self.kinds[fields[1] if len(fields) > 1 else ""] += fields[0] if fields else ""
             self.lines.put((time.monotonic(), fields))
 
     def close(self):
@@ -174,6 +184,90 @@ def check_ancestor(watcher):
     check(all(content in ([], [new]) for _, content in found), f"Replaced directory served old content: {found}")
 
 
+def last_line(container, wanted):
+    deadline = time.monotonic() + BOUND + 1
+    while True:
+        lines = docker("logs", "--tail", "1", container).split()
+        if lines[-1:] == [wanted] or time.monotonic() > deadline:
+            return lines
+        time.sleep(0.05)
+
+
+def check_descriptor(watcher):
+    target = watcher.share / "saves" / "descriptor"
+    replace(target, token(0))
+    watcher.settle()
+    reader = docker("run", "-d", "--platform=linux/arm64", "--network=none", "-v", f"{watcher.share}:/share", NODE,
+                    "node", "-e", HELD)
+    try:
+        check(last_line(reader, target.read_text()), "A container could not read a shared file")
+        for index in range(1, 4):
+            content, times = token(index), target.stat()
+            overwrite(target, content)
+            os.utime(target, ns=(times.st_atime_ns, times.st_mtime_ns))
+            check(target.stat().st_mtime_ns == times.st_mtime_ns, "The Mac did not restore the modification time")
+            found = last_line(reader, content)
+            check(found == [content], f"An open descriptor read {found} after save {index} kept its modification time")
+    finally:
+        docker("rm", "-f", reader)
+
+
+def check_idle_writer(watcher):
+    watcher.write("share", "opened", token(0), True)
+    watcher.settle()
+    for index in range(1, 4):
+        watcher.run(": >>/share/saves/opened")
+        content = token(index)
+        watcher.write("share", "opened", content, False)
+        found = watcher.callbacks("/share/saves/opened")
+        check(found and found[-1][1] == [content], f"Save {index} after a container opened the file for writing left {found}")
+        watcher.settle()
+
+
+def check_deletions(watcher):
+    saves = watcher.share / "saves"
+    watcher.settle()
+    check("/share/saves/cold" not in watcher.kinds, "The watcher already knows the file it should never have opened")
+    (saves / "cold").unlink()
+    watcher.callbacks("/share/saves/cold")
+    check("d" in watcher.kinds["/share/saves/cold"], "Deleting a file no container opened went unannounced")
+    watcher.write("share", "parted", token(0), True)
+    watcher.settle()
+    guest("kill $(pidof share)")
+    (saves / "parted").unlink()
+    watcher.callbacks("/share/saves/parted")
+    check("d" in watcher.kinds["/share/saves/parted"], "Deleting a file during a reconnect went unannounced")
+    watcher.settle()
+    watcher.run("echo here >/share/saves/local; rm /share/saves/local; mkdir /share/saves/folder; rmdir /share/saves/folder")
+    watcher.settle()
+    for name, expected in (("local", "ncd"), ("folder", "nd")):
+        found = watcher.kinds[f"/share/saves/{name}"]
+        check(found == expected, f"A container that made and removed {name} saw {found}")
+
+
+def check_stranded(watcher, above):
+    deep = watcher.share / above / "deep"
+    old, new = token(0), token(1)
+    for folder, content in ((deep, old), (deep.with_name("deep.new"), new)):
+        (folder / "child").mkdir(parents=True)
+        (folder / "child" / "file").write_text(content)
+    watcher.settle()
+    follower = docker("run", "-d", "--network=none", "-v", f"{watcher.share}:/share", IMAGE,
+                      "inotifyd", "-", f"/share/{above}/deep/child/file:ceDM")
+    try:
+        check(watcher.run(f"cat /share/{above}/deep/child/file") == old, "Missing shared file before its ancestor was replaced")
+        time.sleep(BOUND)
+        os.rename(deep, deep.with_name("deep.old"))
+        os.rename(deep.with_name("deep.new"), deep)
+        deadline = time.monotonic() + BOUND + 1
+        while not (found := docker("logs", follower)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        check(found.startswith("D"), f"A file watcher under a replaced directory in {above} saw {found!r}")
+        check(watcher.run(f"cat /share/{above}/deep/child/file") == new, "A replaced directory served its old file")
+    finally:
+        docker("rm", "-f", follower)
+
+
 def check_bursts(watcher):
     names = [f"burst-{index:02d}" for index in range(40)]
     for name in names:
@@ -218,8 +312,6 @@ def check_overflow(watcher):
     flooded = docker("run", "-d", "--network=none", "-v", f"{flood}:/flood", IMAGE, "inotifyd", "-", "/flood:n")
     watcher.write("share", "drowned", token(0), True)
     watcher.settle()
-    log = Path(os.environ["SUPALIGHT_HOME"]) / "machine.log"
-    before = log.read_text(errors="replace").count("Reporting every watched path")
     guest("kill -STOP $(pidof share)")
     try:
         content = token(1)
@@ -231,8 +323,6 @@ def check_overflow(watcher):
         guest("kill -CONT $(pidof share)")
     found = watcher.callbacks("/share/saves/drowned", quiet=3)
     check(found and found[-1][1] == [content], f"A save during an overflow left {found}")
-    check(log.read_text(errors="replace").count("Reporting every watched path") > before,
-          "The Mac kept every change, so the overflow path did not run")
 
 
 class Service:
@@ -424,17 +514,23 @@ def main(cli, saves, singles, rounds):
         share = Path(share)
         for name in ("saves", "tree", "busy", "flood"):
             (share / name).mkdir()
+        (share / "saves" / "cold").write_text("cold")
         subprocess.run([cli, "stop"], check=True, timeout=35)
         subprocess.run([cli, "start"], check=True, timeout=35)
         subprocess.run([Path(__file__).with_name("pull"), "linux/arm64", NODE], check=True)
         with contextlib.ExitStack() as cleanup:
             watcher = Watcher(share)
             cleanup.callback(watcher.close)
+            check_deletions(watcher)
             check_unreported(watcher)
             check_saves(watcher, saves)
             check_ancestor(watcher)
             check_bursts(watcher)
             check_reconnect(watcher)
+            check_descriptor(watcher)
+            check_idle_writer(watcher)
+            check_stranded(watcher, "tree")
+            check_stranded(watcher, "flood")
             for _ in range(rounds):
                 writes, events = check_writer(watcher)
                 check_loop(watcher)
