@@ -1,0 +1,23 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  runner:
+    if: github.ref == 'refs/heads/main'
+    runs-on: depot-macos-26
+    timeout-minutes: 5
+    steps:
+      - name: Check Apple silicon and VM support
+        run: |
+          test "$(uname -m)" = arm64
+          sysctl hw.model kern.hv_support
+          swift -e 'import Virtualization; print("Virtualization support:", VZVirtualMachine.isSupported); exit(VZVirtualMachine.isSupported ? 0 : 1)'
