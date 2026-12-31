@@ -13,7 +13,7 @@ priv struct Class { priv raw: u64 }
 priv struct Configuration { priv raw: u64 }
 
 priv const ROSETTA_INSTALLED: i64 = 2
-priv const BOOT: str = "console=hvc0 root=/dev/vda ro rootfstype=erofs rootflags=cache_strategy=readahead rootwait loglevel=4 panic=-1 swiotlb=512 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1"
+priv const BOOT: str = "console=hvc0 root=/dev/vda ro rootfstype=erofs rootflags=cache_strategy=readahead rootwait loglevel=4 panic=-1 swiotlb=512 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1 rcu_nocbs=all"
 
 priv const OPEN_FILES: i32 = 8
 priv const MOST_OPEN_FILES: u64 = 131072

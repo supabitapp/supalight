@@ -63,6 +63,8 @@ The module records the state that a container's own write produced, so that writ
 
 `guest/Dockerfile` compiles Linux from the kernel.org archive with `guest/kernel.config`. The archive, the Alpine base image and the crun binary are pinned by checksum. The kernel release ends in `-supalight`, and `make smoke` checks that.
 
+The worker boots it with `rcu_nocbs=all` (`host/worker.blood`). Removing a container's network link waits for the kernel's deferred cleanup. With this option a thread runs that cleanup at once instead of at the next timer tick, which cuts the wait from about 2.4 ms to 0.5 ms.
+
 To change the configuration, edit `guest/kernel.config` and run `make`. The build stops if the configuration that Kconfig resolves drops a line of the file. To move to another kernel version, change the archive address and checksum in `guest/Dockerfile`. Alpine updates do not change the kernel. Run `make smoke` after either change.
 
 The system image is a read-only EROFS filesystem, compressed with LZ4 in 16 KiB clusters. The block and EROFS drivers are built in, so the kernel mounts it without an initrd. The `cache_strategy=readahead` mount option keeps less compressed data in guest memory than the default. `flow.c` and `refresh.c` are built against the same tree in the same Dockerfile stage.
