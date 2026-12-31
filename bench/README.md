@@ -157,6 +157,19 @@ Run both builds with different `SUPALIGHT_HOME` directories and the same CPU and
 python3 bench/cycles.py "baseline=$baseline" "updated=$updated" --native-only --rounds 90
 ```
 
+### Guest choices measured alone
+
+Four choices in the guest never show through Docker's interface. Each one was removed alone from [build dcbabb3](https://github.com/supabitapp/supalight/commit/dcbabb3) and compared with the unchanged build. The [paired comparison](#compare-two-guest-builds) ran 360 bridge cycles per arm over eight boots, with four CPUs and 4 GiB. The Go setting applies below four CPUs, so its comparison ran with two. One [suite](#the-whole-engine-in-one-run) run per build, with two CPUs and 8 GiB, gave the last three columns from 30 samples of each command and five of the parallel start. Cycle times are medians in milliseconds.
+
+| Choice | Cycle with | Cycle without | Paired difference | `docker run --rm` | `docker exec` | Four starts at once |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| [crun as the default runtime](results/choice-crun.csv) | 34.79 | 49.45 | +14.36, +41% | 52.4 to 67.0 ms | 14.6 to 24.6 ms | 34.8 to 26.1 per second |
+| [Embedded containerd](results/choice-embedded-containerd.csv) | 34.96 | 37.42 | +2.44, +7% | 52.4 to 56.4 ms | 14.6 to 15.2 ms | 34.8 to 33.3 per second |
+| [Four Go execution slots on two CPUs](results/choice-go-slots.csv) | 35.20 | 55.57 | +19.96, +57% | 52.4 to 52.3 ms | 14.6 to 14.6 ms | 34.8 to 31.8 per second |
+| [Expedited RCU grace periods](results/choice-expedited-rcu.csv) | 36.97 | 59.85 | +21.98, +59% | 52.4 to 66.3 ms | 14.6 to 14.8 ms | 34.8 to 29.9 per second |
+
+Comparing the unchanged build with itself gave a paired difference of -0.27 ms, 0.8% of the cycle. Supalight keeps all four choices. The phase trace follows crun, so the comparison without crun reports request times only. Other work ran on the Mac during these runs.
+
 ### HTTP over Mac loopback
 
 The HTTP and memory results use the [split CLI and worker](https://github.com/supabitapp/supalight/commit/faffd857d63f0acf9725180a129d0f5b9c077324) with two virtual CPUs and 8 GiB. The HTTP test rotated with another engine on this Mac. Its CSV contains only this instance's rows. The table shows warm times in milliseconds.
