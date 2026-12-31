@@ -1,0 +1,30 @@
+namespace supalight.app
+
+priv fn told(engine: Engine) -> MenuFace {
+    let s = preview.sample(true)
+    s.engine = engine.clone()
+    menu_face(s)
+}
+
+test "the menu bar counts running containers only while the engine runs" {
+    assert told(.Running) == MenuFace { status: "Engine running", symbol: "shippingbox.fill", running: 5, stops: true, ready: true }
+    assert told(.Stopped) == MenuFace { status: "Engine stopped", symbol: "shippingbox", running: 0, stops: false, ready: true }
+    let failed = told(.Failed { reason: "no" })
+    assert failed.running == 0 && failed.symbol == "exclamationmark.triangle" && !failed.stops && failed.ready
+    let starting = told(.Starting)
+    let stopping = told(.Stopping)
+    assert !starting.ready && !starting.stops && !stopping.ready && stopping.stops
+}
+
+test "a menu choice made before the engine changed does not flip it the wrong way" {
+    let s = preview.sample(true)
+    assert menu_message(s, .Stop) is .Some(msg) && msg is .Power
+    assert menu_message(s, .Start).is_none()
+    s.engine = .Stopped
+    assert menu_message(s, .Stop).is_none()
+    assert menu_message(s, .Start) is .Some(msg) && msg is .Power
+    for engine in [Engine.Starting, Engine.Stopping] {
+        s.engine = engine.clone()
+        assert menu_message(s, .Start).is_none() && menu_message(s, .Stop).is_none()
+    }
+}

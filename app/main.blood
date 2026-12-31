@@ -319,7 +319,7 @@ priv fn setup() -> str needs { std.sys.Process } {
 }
 
 pub fn main() -> u8 fails { std.NotFound } {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, ui.WindowHost, ui.desktop.Host.Live } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, ui.WindowHost, ui.desktop.Host.Live, MenuBarSys } {
         let home = std.sys.Env.var_non_empty("SUPALIGHT_HOME") ?? std.path.join(std.os.env("HOME")?, ".supalight")
         let state = State { home, dark: dark() }
         let child: Option<std.sys.IoChild> = .None
@@ -327,6 +327,7 @@ pub fn main() -> u8 fails { std.NotFound } {
         begin(mut state, mut child)
         state.problem = move problem
         provide { Updates } { Updates.start() }
+        let bar = MenuBar { fd: MenuBarSys.open(SETTINGS_AVAILABLE) }
         let terminals = Terminals.new(resource("bin/docker") ?? "", state.home)
         defer close_terminals(move terminals)
         let runner = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -341,6 +342,7 @@ pub fn main() -> u8 fails { std.NotFound } {
                 declare(s, mut shell)
                 watch_terminals(terminals, mut shell)
                 watch_volume(s, volumes, mut shell)
+                watch_menubar(bar, mut shell)
             },
             { _, s, mut v => draw(s, mut v) },
             { mut s, move msg, mut cmds => dispatch(mut s, move msg, mut child, mut cmds) },
@@ -351,6 +353,7 @@ pub fn main() -> u8 fails { std.NotFound } {
             copy_pending(mut runner, mut state)
             follow(mut runner, mut state)
             drive_terminals(mut runner, mut state, mut terminals)
+            drive_menubar(mut runner, mut state, mut child, mut bar)
         }
         abandon(move child)
         0
