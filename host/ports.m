@@ -2,7 +2,6 @@
 #include "network.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
-#include <netinet/tcp.h>
 #include <unistd.h>
 
 static void connectLoopback(uint16_t port, VZVirtioSocketConnection *guest) {
@@ -13,13 +12,13 @@ static void connectLoopback(uint16_t port, VZVirtioSocketConnection *guest) {
     if (client < 0) return;
     fcntl(client, F_SETFL, O_NONBLOCK);
     if (!connect(client, (struct sockaddr *)&address, sizeof(address))) {
-        sl_forward(client, guest, ^{});
+        sl_forward(client, guest);
     } else if (errno == EINPROGRESS) {
         sl_ready(client, DISPATCH_SOURCE_TYPE_WRITE, ^{
             int error;
             socklen_t size = sizeof(error);
             if (getsockopt(client, SOL_SOCKET, SO_ERROR, &error, &size) || error) close(client);
-            else sl_forward(client, guest, ^{});
+            else sl_forward(client, guest);
         });
     } else {
         close(client);
@@ -47,14 +46,7 @@ static int bindPort(struct sl_request request, int family, int type) {
     return fd;
 }
 
-static BOOL isLarge(int client) {
-    struct tcp_connection_info tcp;
-    socklen_t size = sizeof(tcp);
-    return !getsockopt(client, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcp, &size) &&
-        tcp.tcpi_rxbytes + tcp.tcpi_txbytes >= SL_TCP_LARGE;
-}
-
-static void waitForContainer(int client, VZVirtioSocketConnection *guest, VZVirtioSocketConnection *lease, dispatch_block_t finished) {
+static void waitForContainer(int client, VZVirtioSocketConnection *guest, VZVirtioSocketConnection *lease) {
     int fd = guest.fileDescriptor;
     dispatch_queue_t queue = dispatch_get_main_queue();
     dispatch_source_t input = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, queue);
@@ -70,7 +62,7 @@ static void waitForContainer(int client, VZVirtioSocketConnection *guest, VZVirt
         dispatch_source_cancel(input);
     });
     dispatch_source_set_cancel_handler(input, ^{
-        if (ready && sl_pending(client, lease)) sl_forward(client, guest, finished);
+        if (ready && sl_pending(client, lease)) sl_forward(client, guest);
         else {
             [guest close];
             close(client);
@@ -100,20 +92,18 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
     dispatch_once(&once, ^{
         arrivals = dispatch_queue_create("supalight.arrivals", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     });
-    __block BOOL large = NO;
+    SLRoute *route = [[SLRoute alloc] initWithMAC:mac port:ntohl(request.direct) lease:lease];
     void (^receive)(int) = ^(int client) {
-        dispatch_block_t connect = ^{
+        [route connect:client fallback:^{
             if (!sl_pending(client, lease)) { close(client); return; }
             [device connectToPort:ntohl(request.service) completionHandler:^(VZVirtioSocketConnection *guest, NSError *__unused error) {
-                if (guest && sl_pending(client, lease)) waitForContainer(client, guest, lease, ^{ large |= isLarge(client); });
+                if (guest && sl_pending(client, lease)) waitForContainer(client, guest, lease);
                 else {
                     [guest close];
                     close(client);
                 }
             }];
-        };
-        if (large) sl_connect(client, mac, ntohl(request.direct), lease, connect);
-        else connect();
+        }];
     };
     dispatch_source_t source = sl_listen(fd, arrivals, ^(int client) {
         dispatch_async(dispatch_get_main_queue(), ^{ receive(client); });
@@ -121,6 +111,7 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
     sl_ready(lease.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{
         dispatch_source_cancel(source);
+        [route close];
         [lease close];
     });
 }

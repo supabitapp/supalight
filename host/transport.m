@@ -45,11 +45,8 @@ static void pump(int input, int output, dispatch_group_t group, NSData *pending,
     sl_ready(input, DISPATCH_SOURCE_TYPE_READ, ^{ pump(input, output, group, nil, 0); });
 }
 
-void sl_forward(int client, VZVirtioSocketConnection *connection, dispatch_block_t finished) {
-    sl_relay(client, connection.fileDescriptor, ^{
-        [connection close];
-        finished();
-    });
+void sl_forward(int client, VZVirtioSocketConnection *connection) {
+    sl_relay(client, connection.fileDescriptor, ^{ [connection close]; });
 }
 
 void sl_relay(int client, int guest, dispatch_block_t finished) {

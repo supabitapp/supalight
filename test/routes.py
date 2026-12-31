@@ -1,10 +1,13 @@
 import json
 import os
 import socket
+import time
 from concurrent.futures import ThreadPoolExecutor
 from ipaddress import ip_network
 
 from network import IMAGE, docker
+
+SUSPENDED = 10
 
 
 def nft(*args):
@@ -58,15 +61,22 @@ def lease():
         docker("network", "rm", network)
 
 
-def echo(port):
+def echo(port, size=8 * 1024 * 1024 + 37):
     with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
-        payload = os.urandom(8 * 1024 * 1024 + 37)
+        payload = os.urandom(size)
         with client.makefile("rb") as response, ThreadPoolExecutor(1) as pool:
             received = pool.submit(response.read)
             client.sendall(payload)
             client.shutdown(socket.SHUT_WR)
             if received.result() != payload:
                 raise RuntimeError("TCP stream corrupted or truncated")
+
+
+def prompt(port, reason):
+    start = time.monotonic()
+    echo(port, 1)
+    if time.monotonic() - start > 0.15:
+        raise RuntimeError(f"a connection waited on the direct route after {reason}")
 
 
 def direct():
@@ -144,16 +154,36 @@ def main():
         route, = [key for key, target in routes().items() if target == [ip, 8080]]
         nft(f"insert rule ip supalight incoming tcp dport {route} counter")
         echo(port)
-        if direct():
-            raise RuntimeError("the first connection did not use virtio sockets")
-        echo(port)
         if direct() != 1:
-            raise RuntimeError("a port that moved a large transfer did not take the direct route")
+            raise RuntimeError("the first connection did not take the direct route")
         nft(f"delete element ip supalight ports {{ {route} }}")
         try:
             echo(port)
+            prompt(port, "Linux refused it")
         finally:
             nft(f"add element ip supalight ports {{ {route} : {ip} . 8080 }}")
+        before = direct()
+        echo(port)
+        if direct() != before + 1:
+            raise RuntimeError("a refused connection turned the direct route off")
+        nft(f"insert rule ip supalight incoming tcp dport {route} counter drop")
+        before = direct()
+        echo(port)
+        prompt(port, "it went unanswered")
+        if direct() != before + 1:
+            raise RuntimeError(f"{direct() - before} connections tried a direct route that does not answer")
+        rules = json.loads(nft("-j", "-a", "list", "chain", "ip", "supalight", "incoming"))["nftables"]
+        silent, = [entry["rule"]["handle"] for entry in rules if {"drop": None} in entry.get("rule", {}).get("expr", [])]
+        nft(f"delete rule ip supalight incoming handle {silent}")
+        time.sleep(SUSPENDED)
+        before = direct()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+            client.sendall(b"x")
+            if client.recv(1) != b"x" or direct() != before + 1:
+                raise RuntimeError("the direct route did not come back")
+            docker("network", "disconnect", "bridge", container)
+            if client.recv(1):
+                raise RuntimeError("a client kept its connection to a container without a network")
     finally:
         docker("rm", "-f", container)
     if route in routes():

@@ -1,4 +1,5 @@
 #import "transport.h"
+#include "network.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -140,12 +141,69 @@ BOOL sl_pending(int client, VZVirtioSocketConnection *lease) {
     return tcp.tcpi_state == TCPS_ESTABLISHED || tcp.tcpi_state == TCPS_CLOSE_WAIT;
 }
 
-static void connectDirect(int client, VZMACAddress *mac, uint16_t port, dispatch_queue_t queue,
-                          VZVirtioSocketConnection *lease, dispatch_block_t fallback, uint64_t deadline, unsigned delay) {
-    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) return fallback();
-    struct sl_route route = destination(mac);
-    if (!route.index || !ownsNeighbor(route, mac)) return fallback();
-    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr = route.address};
+static dispatch_queue_t routing(void) {
+    static dispatch_once_t once;
+    static dispatch_queue_t queue;
+    dispatch_once(&once, ^{ queue = dispatch_queue_create("supalight.routes", DISPATCH_QUEUE_SERIAL); });
+    return queue;
+}
+
+static BOOL finishing(int fd) {
+    struct tcp_connection_info tcp;
+    socklen_t size = sizeof(tcp);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcp, &size)) return NO;
+    return tcp.tcpi_state != TCPS_ESTABLISHED && tcp.tcpi_state != TCPS_FIN_WAIT_1 && tcp.tcpi_state != TCPS_FIN_WAIT_2;
+}
+
+@implementation SLRoute {
+    VZMACAddress *_mac;
+    uint32_t _port;
+    VZVirtioSocketConnection *_lease;
+    NSMutableIndexSet *_relays;
+    uint64_t _suspended;
+}
+
+- (instancetype)initWithMAC:(VZMACAddress *)mac port:(uint32_t)port lease:(VZVirtioSocketConnection *)lease {
+    if ((self = [super init])) {
+        _mac = mac;
+        _port = port;
+        _lease = lease;
+        _relays = [NSMutableIndexSet indexSet];
+    }
+    return self;
+}
+
+- (void)connect:(int)client fallback:(dispatch_block_t)fallback {
+    if (_port < 1024 || _port > UINT16_MAX || !reserveConnection()) return fallback();
+    dispatch_async(routing(), ^{
+        [self attempt:client fallback:^{ dispatch_async(dispatch_get_main_queue(), fallback); }];
+    });
+}
+
+- (void)close {
+    [_relays enumerateIndexesUsingBlock:^(NSUInteger fd, BOOL *__unused stop) {
+        if (!finishing((int)fd)) shutdown((int)fd, SHUT_RDWR);
+    }];
+}
+
+- (void)relay:(int)client through:(int)fd {
+    if (!sl_pending(client, _lease)) {
+        close(fd);
+        close(client);
+        return;
+    }
+    [_relays addIndex:fd];
+    sl_relay(client, fd, ^{
+        [self->_relays removeIndex:fd];
+        close(fd);
+    });
+}
+
+- (void)attempt:(int)client fallback:(dispatch_block_t)fallback {
+    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < _suspended) return fallback();
+    struct sl_route route = destination(_mac);
+    if (!route.index || !ownsNeighbor(route, _mac)) return fallback();
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(_port), .sin_addr = route.address};
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return fallback();
     int no = 0;
@@ -153,16 +211,6 @@ static void connectDirect(int client, VZMACAddress *mac, uint16_t port, dispatch
     int yes = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
     setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
-    dispatch_block_t refused = ^{
-        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (now >= deadline) return fallback();
-        uint64_t wait = MIN(deadline - now, delay * NSEC_PER_MSEC);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait), dispatch_get_main_queue(), ^{
-            if (!sl_pending(client, lease)) { close(client); return; }
-            if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline || !reserveConnection()) return fallback();
-            dispatch_async(queue, ^{ connectDirect(client, mac, port, queue, lease, fallback, deadline, delay * 2); });
-        });
-    };
     if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &route.index, sizeof(route.index)) ||
         fcntl(fd, F_SETFL, O_NONBLOCK)) {
         close(fd);
@@ -170,16 +218,15 @@ static void connectDirect(int client, VZMACAddress *mac, uint16_t port, dispatch
     }
     __block int result = ECANCELED;
     dispatch_sync(dispatch_get_main_queue(), ^{
-        if (!sl_pending(client, lease)) return;
-        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= deadline) result = ETIMEDOUT;
-        else result = connect(fd, (const struct sockaddr *)&address, sizeof(address)) ? errno : 0;
+        if (!sl_pending(client, self->_lease)) return;
+        result = connect(fd, (const struct sockaddr *)&address, sizeof(address)) ? errno : 0;
     });
     if (result && result != EINPROGRESS) {
         close(fd);
         if (result == ECANCELED) { close(client); return; }
-        return result == ECONNREFUSED ? refused() : fallback();
+        return fallback();
     }
-    dispatch_source_t ready = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, fd, 0, queue);
+    dispatch_source_t ready = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, fd, 0, routing());
     dispatch_source_set_event_handler(ready, ^{ dispatch_source_cancel(ready); });
     dispatch_source_set_cancel_handler(ready, ^{
         int error;
@@ -187,33 +234,20 @@ static void connectDirect(int client, VZMACAddress *mac, uint16_t port, dispatch
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size)) error = errno;
         struct sockaddr_in peer;
         socklen_t length = sizeof(peer);
-        if (!error && !getpeername(fd, (struct sockaddr *)&peer, &length)) {
-            struct sl_route current = destination(mac);
-            if (current.index == route.index && current.address.s_addr == route.address.s_addr && ownsNeighbor(route, mac)) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (!sl_pending(client, lease)) { close(fd); close(client); return; }
-                    sl_relay(client, fd, ^{ close(fd); });
-                });
+        BOOL connected = !error && !getpeername(fd, (struct sockaddr *)&peer, &length);
+        if (connected) {
+            struct sl_route current = destination(self->_mac);
+            if (current.index == route.index && current.address.s_addr == route.address.s_addr && ownsNeighbor(route, self->_mac)) {
+                dispatch_async(dispatch_get_main_queue(), ^{ [self relay:client through:fd]; });
                 return;
             }
         }
         close(fd);
-        if (error == ECONNREFUSED) return refused();
+        if (!error && !connected) self->_suspended = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + SL_TCP_SUSPEND_S * NSEC_PER_SEC;
         if (error == ECONNRESET || error == ECONNABORTED) { close(client); return; }
         fallback();
     });
     dispatch_resume(ready);
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, now < deadline ? deadline - now : 0), queue, ^{ dispatch_source_cancel(ready); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SL_TCP_WAIT_MS * NSEC_PER_MSEC), routing(), ^{ dispatch_source_cancel(ready); });
 }
-
-void sl_connect(int client, VZMACAddress *mac, uint32_t port, VZVirtioSocketConnection *lease, dispatch_block_t fallback) {
-    if (port < 1024 || port > UINT16_MAX || !reserveConnection()) return fallback();
-    static dispatch_once_t once;
-    static dispatch_queue_t queue;
-    dispatch_once(&once, ^{ queue = dispatch_queue_create("supalight.routes", DISPATCH_QUEUE_SERIAL); });
-    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 200 * NSEC_PER_MSEC;
-    dispatch_async(queue, ^{
-        connectDirect(client, mac, port, queue, lease, ^{ dispatch_async(dispatch_get_main_queue(), fallback); }, deadline, 2);
-    });
-}
+@end
