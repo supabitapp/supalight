@@ -115,7 +115,7 @@ Set the variables in your shell profile so that every start asks for the same va
 
 - Intel images run through Rosetta and do not start without it.
 - The VM takes memory from the Mac as it needs it, up to its limit, and gives it back only when it sleeps or stops. A container that runs for days keeps that memory taken.
-- Images, containers and volumes share one disk of 24 GiB. The size is fixed.
+- Images, containers and volumes share one disk that grows with use, up to 256 GiB. It needs free space on the Mac to grow.
 - A container start can hang when many containers start at the same moment. This is rare. The container stays in `Created` and so does every command that waits for it. `supalight stop` followed by `supalight start` clears it. The cause is [a fault in the Go runtime](https://github.com/golang/go/issues/81759) that a part of Docker Engine is built with.
 - macOS cannot eject a disk under `/Volumes` after a container has opened files on it. Run `supalight stop` first, or wait until the VM sleeps.
 - Every time a container opens a file in a shared folder, the request goes to the Mac. Folders with many small files, such as `node_modules`, are faster in a Docker volume.
