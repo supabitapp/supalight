@@ -59,7 +59,7 @@ The module records the state that a container's own write produced, so that writ
 
 To change the configuration, edit `guest/kernel.config` and run `make`. The build stops if the configuration that Kconfig resolves drops a line of the file. To move to another kernel version, change the archive address and checksum in `guest/Dockerfile`. Alpine updates do not change the kernel. Run `make smoke` after either change.
 
-The block and ext4 drivers are built in, so the kernel mounts the system image itself and needs no initrd. `flow.c` and `refresh.c` are built against the same tree in the same Dockerfile stage.
+The system image is a read-only EROFS filesystem, compressed with LZ4 in 16 KiB clusters. The block and EROFS drivers are built in, so the kernel mounts it without an initrd. The `cache_strategy=readahead` mount option keeps less compressed data in guest memory than the default. `flow.c` and `refresh.c` are built against the same tree in the same Dockerfile stage.
 
 ## Build
 
@@ -78,7 +78,7 @@ Run `make app` in the repository root to build `.build/Supalight.app`. The first
 `make` builds everything the engine needs into `.build`:
 
 - `supalight` and `supalight-vm`. The worker is signed ad hoc with `host/entitlements.plist`.
-- `guest/Image` and `guest/system.ext4`, exported from the `guest/Dockerfile` build.
+- `guest/Image` and `guest/system.erofs`, exported from the `guest/Dockerfile` build.
 - `linux/network`, the guest program. Blood compiles it on the Mac for `aarch64-linux-musl`, with the C library exported from the Alpine image and the linker from a pinned Zig release that `make` downloads into `.build/toolchain`.
 
 `rm -rf .build` gives a clean build. It also deletes the image archives the tests keep in `.build/images`.

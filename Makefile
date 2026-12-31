@@ -117,7 +117,7 @@ $(GUEST): $(wildcard guest/*) .build/linux/network
 	mkdir -p $(@D)
 	docker buildx build --platform linux/arm64 --build-context programs=.build/linux \
 		--output type=local,dest=$(@D)/../export guest
-	cd $(@D) && mv ../export/Image ../export/system.ext4 ../export/installed ../export/GPL-2.0 .
+	cd $(@D) && mv ../export/Image ../export/system.erofs ../export/installed ../export/GPL-2.0 .
 	touch $@
 
 .build/linux/network: $(wildcard guest/*.blood) $(STREAM_BLOOD) .build/sysroot/.ready $(LINKER) | deps
@@ -175,7 +175,7 @@ $(SIGNED): .build/docker-tools/.ready app/setup app/authorize.applescript app/sy
 	ln -s ../engine/supalight $(APP)/Contents/Resources/bin/supalight
 	cp .build/supalight-app $(APP)/Contents/MacOS/Supalight
 	cp $(ENGINE) $(APP)/Contents/Resources/engine/
-	cp -c .build/guest/Image .build/guest/system.ext4 $(APP)/Contents/Resources/engine/guest/
+	cp -c .build/guest/Image .build/guest/system.erofs $(APP)/Contents/Resources/engine/guest/
 	codesign --force --sign - $(APP)
 
 .build/$(ARCHIVE): $(SIGNED)
