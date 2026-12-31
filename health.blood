@@ -1,0 +1,81 @@
+namespace supalight
+
+@derive(Copy)
+priv enum Health { Unbound, Ready, Parking }
+
+priv fn pong(text: str) -> bool {
+    let .Ok(end) = try text.find("\r\n\r\n") else { return false }
+    text.starts_with("HTTP/1.1 200 OK\r\n") && text[end + 4..text.len()] == "OK"
+}
+
+priv fn verdict(text: str) -> Option<Health> {
+    if text == "sleeping\n" { return .Some(Health.Parking) }
+    let .Ok(line) = try text.find("\n") else { return .None }
+    if text[0..line] != "docker" || !pong(text[line + 1..text.len()]) { return .None }
+    .Some(Health.Ready)
+}
+
+priv fn ping(path: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
+    let fd = std.os.unix_connect_nonblocking(path) catch {
+        e => {
+            if e.code == std.os.ENOENT || e.code == std.os.ECONNREFUSED { return .Unbound }
+            fail std.sys.io_of(e.code, path)
+        },
+    }
+    defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.send(fd, "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+    let reply = std.bytes.Bytes.new()
+    while reply.len() < 8192 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, path) }
+        let n = std.sys.read_fd_within(fd.borrow().raw_fd(), path, mut reply, deadline - now, false)?
+        if n == 0 || reply.len() > 8192 || std.sys.Clock.now() >= deadline { break }
+        let text = reply.to_str() ?? ""
+        let .Ok(end) = try text.find("\r\n\r\n") else { continue }
+        if text.len() < end + 6 { continue }
+        if !pong(text) { break }
+        return .Ready
+    }
+    fail std.sys.io(.Invalid, path)
+}
+
+priv fn probe(home: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let path = "$home/probe.sock"
+    if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
+    let fd = std.os.unix_connect_nonblocking(path) catch {
+        e => {
+            if e.code == std.os.ENOENT { return .Unbound }
+            if e.code == std.os.ECONNREFUSED { return .Parking }
+            fail std.sys.io_of(e.code, path)
+        },
+    }
+    defer { std.sys.Net.close(move fd) ?? () }
+    let reply = std.bytes.Bytes.new()
+    while reply.len() <= 8192 {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, path) }
+        if std.sys.read_fd_within(fd.borrow().raw_fd(), path, mut reply, deadline - now, false)? != 0 { continue }
+        if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
+        let text = reply.to_str() ?? ""
+        let .Some(health) = verdict(text) else { break }
+        return health
+    }
+    fail std.sys.io(.Invalid, path)
+}
+
+test "a status reply counts only when its token matches a complete answer" {
+    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+    assert verdict("docker\n$ok") is .Some(.Ready)
+    assert verdict("sleeping\n") is .Some(.Parking)
+    assert verdict("docker\n") is .None
+    assert verdict("docker\nHTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\nOK") is .None
+    assert verdict("docker\n${ok}K") is .None
+    assert verdict("docker\n${ok[0..39]}") is .None
+    assert verdict("docker$ok") is .None
+    assert verdict("running\n$ok") is .None
+    assert verdict("sleeping\n$ok") is .None
+    assert verdict("sleeping") is .None
+    assert verdict(ok) is .None
+    assert verdict("") is .None
+}

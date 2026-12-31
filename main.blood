@@ -1,69 +1,5 @@
 namespace supalight
 
-@derive(Copy)
-priv enum Health { Unbound, Ready, Parking }
-
-priv fn pong(text: str) -> bool {
-    let .Ok(end) = try text.find("\r\n\r\n") else { return false }
-    text.starts_with("HTTP/1.1 200 OK\r\n") && text[end + 4..text.len()] == "OK"
-}
-
-priv fn verdict(text: str) -> Option<Health> {
-    if text == "sleeping\n" { return .Some(Health.Parking) }
-    let .Ok(line) = try text.find("\n") else { return .None }
-    if text[0..line] != "docker" || !pong(text[line + 1..text.len()]) { return .None }
-    .Some(Health.Ready)
-}
-
-priv fn ping(path: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
-    if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
-    let fd = std.os.unix_connect_nonblocking(path) catch {
-        e => {
-            if e.code == std.os.ENOENT || e.code == std.os.ECONNREFUSED { return .Unbound }
-            fail std.sys.io_of(e.code, path)
-        },
-    }
-    defer { std.sys.Net.close(move fd) ?? () }
-    std.sys.Net.send(fd, "GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
-    let reply = std.bytes.Bytes.new()
-    while reply.len() < 8192 {
-        let now = std.sys.Clock.now()
-        if now >= deadline { fail std.sys.io(.TimedOut, path) }
-        let n = std.sys.read_fd_within(fd.borrow().raw_fd(), path, mut reply, deadline - now, false)?
-        if n == 0 || reply.len() > 8192 || std.sys.Clock.now() >= deadline { break }
-        let text = reply.to_str() ?? ""
-        let .Ok(end) = try text.find("\r\n\r\n") else { continue }
-        if text.len() < end + 6 { continue }
-        if !pong(text) { break }
-        return .Ready
-    }
-    fail std.sys.io(.Invalid, path)
-}
-
-priv fn probe(home: str, deadline: u64) -> Health needs { std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
-    let path = "$home/probe.sock"
-    if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
-    let fd = std.os.unix_connect_nonblocking(path) catch {
-        e => {
-            if e.code == std.os.ENOENT { return .Unbound }
-            if e.code == std.os.ECONNREFUSED { return .Parking }
-            fail std.sys.io_of(e.code, path)
-        },
-    }
-    defer { std.sys.Net.close(move fd) ?? () }
-    let reply = std.bytes.Bytes.new()
-    while reply.len() <= 8192 {
-        let now = std.sys.Clock.now()
-        if now >= deadline { fail std.sys.io(.TimedOut, path) }
-        if std.sys.read_fd_within(fd.borrow().raw_fd(), path, mut reply, deadline - now, false)? != 0 { continue }
-        if std.sys.Clock.now() >= deadline { fail std.sys.io(.TimedOut, path) }
-        let text = reply.to_str() ?? ""
-        let .Some(health) = verdict(text) else { break }
-        return health
-    }
-    fail std.sys.io(.Invalid, path)
-}
-
 priv fn disk(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "$home/data.raw"
     if std.sys.Fs.exists(path)? {
@@ -219,21 +155,6 @@ priv fn launch(home: str, path: str, deadline: u64, control: std.os.BorrowedFd) 
     ready
 }
 
-priv fn setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
-    let .Some(text) = std.sys.Env.var_non_empty(name) else { return fallback }
-    std.num.parse_u64(text) ?? 0
-}
-
-priv fn valid_ports(ports: str) -> bool {
-    if ports == "all" || ports == "none" { return true }
-    if ports.is_empty() { return false }
-    for port in ports.split(",") {
-        let number = std.num.parse_u32(port) ?? 0
-        if number == 0 || number > 65535 || "$number" != port { return false }
-    }
-    true
-}
-
 priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     if !locked("$home/machine.lock")? {
         remove_socket("$home/docker.sock")?
@@ -260,63 +181,6 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
     false
 }
 
-priv struct Settings { cpus: u64, memory: u64, idle: u32, sync: str, ports: str }
-
-priv fn Settings.record(s: Settings) -> str {
-    "SUPALIGHT_CPUS=${s.cpus}\nSUPALIGHT_MEMORY_MIB=${s.memory}\nSUPALIGHT_IDLE_SECONDS=${s.idle}\nSUPALIGHT_DISK_SYNC=${s.sync}\nSUPALIGHT_HOST_PORTS=${s.ports}\n"
-}
-
-priv extern service Machine {
-    fn sysconf(name: i32) -> i64 = "sysconf"
-}
-
-priv const PAGE_SIZE: i32 = 29
-priv const PROCESSORS: i32 = 58
-priv const PAGES: i32 = 200
-
-priv fn size(cores: i64, pages: i64, page_size: i64) -> (u64, u64) {
-    let cpus = if cores < 1 { 1 } else if cores > 64 { 64 } else { cores }
-    let half = pages / 2 * page_size / 1048576
-    let memory = if half < 512 { 512 } else if half > 8192 { 8192 } else { half }
-    (cpus.to_u64(), memory.to_u64())
-}
-
-priv fn requested() -> Result<Settings, str> needs { std.sys.Env, Machine } {
-    let (cores, half) = size(Machine.sysconf(PROCESSORS), Machine.sysconf(PAGES), Machine.sysconf(PAGE_SIZE))
-    let cpus = setting("SUPALIGHT_CPUS", cores)
-    let memory = setting("SUPALIGHT_MEMORY_MIB", half)
-    if cpus == 0 || memory < 512 || memory > 1048576 { return .Err("Invalid CPU count or memory size") }
-    let sync = std.sys.Env.var_non_empty("SUPALIGHT_DISK_SYNC") ?? "fsync"
-    if sync != "fsync" && sync != "full" { return .Err("SUPALIGHT_DISK_SYNC must be fsync or full") }
-    let seconds: Option<u32> = try std.num.parse_u32(std.sys.Env.var_non_empty("SUPALIGHT_IDLE_SECONDS") ?? "60")
-    let .Some(idle) = seconds else { return .Err("SUPALIGHT_IDLE_SECONDS must be a non-negative integer") }
-    let ports = std.sys.Env.var("SUPALIGHT_HOST_PORTS") ?? "all"
-    if !valid_ports(ports) { return .Err("SUPALIGHT_HOST_PORTS must be all, none, or comma-separated TCP ports") }
-    .Ok(Settings { cpus, memory, idle, sync, ports })
-}
-
-priv fn conflict(active: str, wanted: str) -> Option<str> {
-    if active == wanted { return .None }
-    let have = active.split("\n")
-    let want = wanted.split("\n")
-    let kept: Vec<str> = Vec.new()
-    let asked: Vec<str> = Vec.new()
-    for i in 0..std.num.min(have.len(), want.len()) {
-        if have[i] != want[i] {
-            kept.push(have[i].clone())
-            asked.push(want[i].clone())
-        }
-    }
-    .Some("This instance is active with ${std.text.join(kept, ", ")}. This start requested ${std.text.join(asked, ", ")}. Run supalight stop, then supalight start to apply the change.")
-}
-
-priv fn grants(record: str) -> str {
-    for line in record.split("\n") {
-        if (try std.text.strip_prefix(line, "SUPALIGHT_HOST_PORTS=")) is .Ok(ports) { return "Host callback ports: $ports\n" }
-    }
-    ""
-}
-
 priv const CONTEXT: str = "ce5a0a07a07d0f066952f5d71025a0e0a359d1946fc591b42402d051efaa5fbf"
 
 priv fn add_context(config: str, host: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -329,6 +193,45 @@ priv fn add_context(config: str, host: str) -> bool needs { std.sys.Fs } fails {
     !chosen && !std.sys.Fs.exists("/var/run/docker.sock")?
 }
 
+priv fn status(home: str, host: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 5000000000
+    loop {
+        let health = try probe(home, deadline)
+        let effective = grants(std.sys.Fs.read_text("$home/settings") ?? "")
+        if health is .Ok(.Ready) {
+            std.sys.Stdio.write_out("Running at $host\n$effective")?
+            return 0
+        }
+        let asleep = std.sys.Fs.exists("$home/sleep.lock")? && locked("$home/sleep.lock")?
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        if asleep {
+            std.sys.Stdio.write_out("Sleeping at $host\n$effective")?
+            return 0
+        }
+        if !(health is .Ok(.Parking)) || deadline - now <= 20000000 || !std.sys.Fs.exists("$home/docker.sock")? { break }
+        std.time.sleep(std.time.millis(20))
+    }
+    std.sys.Stdio.write_out("Stopped or starting\n")?
+    1
+}
+
+priv fn offer_context(user: str, host: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let first = add_context(std.sys.Env.var_non_empty("DOCKER_CONFIG") ?? std.path.join(user, ".docker"), host) catch {
+        e => {
+            std.sys.Stdio.eprintln("Docker context not added. ${e.path}: ${e.kind.message()}")
+            false
+        },
+    }
+    if !first { return }
+    let select = std.sys.command("/bin/sh")
+    select.args = ["-c", "PATH=$$PATH:/opt/homebrew/bin:/usr/local/bin docker context use supalight"]
+    let selected: Option<std.sys.Output> = try std.sys.Process.run(select)
+    if !(selected is .Some(output) && output.status == .Code(0)) {
+        std.sys.Stdio.eprintln("To make Supalight your default, run docker context use supalight")
+    }
+}
+
 priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
     let host = "unix://$home/docker.sock"
     if !home.starts_with("/") || home.len() > 90 {
@@ -339,28 +242,7 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
         std.sys.Stdio.write_out("$host\n")?
         return 0
     }
-    if command == "status" {
-        let deadline = std.sys.Clock.now() + 5000000000
-        loop {
-            let health = try probe(home, deadline)
-            let effective = grants(std.sys.Fs.read_text("$home/settings") ?? "")
-            if health is .Ok(.Ready) {
-                std.sys.Stdio.write_out("Running at $host\n$effective")?
-                return 0
-            }
-            let asleep = std.sys.Fs.exists("$home/sleep.lock")? && locked("$home/sleep.lock")?
-            let now = std.sys.Clock.now()
-            if now >= deadline { break }
-            if asleep {
-                std.sys.Stdio.write_out("Sleeping at $host\n$effective")?
-                return 0
-            }
-            if !(health is .Ok(.Parking)) || deadline - now <= 20000000 || !std.sys.Fs.exists("$home/docker.sock")? { break }
-            std.time.sleep(std.time.millis(20))
-        }
-        std.sys.Stdio.write_out("Stopped or starting\n")?
-        return 1
-    }
+    if command == "status" { return status(home, host)? }
     let option = std.sys.Env.arg(1)
     let start = command == "start" && option.is_none()
     let force = option == .Some("--force") && std.sys.Env.arg(2).is_none()
@@ -392,7 +274,7 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
             return 2
         },
     }
-    let record = settings.record()
+    let record = Settings.record(settings)
     if command == "serve" {
         let path = std.sys.Process.self_path()?
         let .Ok(directory) = try std.path.parent(path) else { fail std.sys.io(.Invalid, path) }
@@ -428,22 +310,7 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
         std.sys.Stdio.eprintln("Docker is unavailable. Check $home/machine.log")
         return 1
     }
-    if std.sys.Env.var_non_empty("HOME") is .Some(user) && home == std.path.join(user, ".supalight") {
-        let first = add_context(std.sys.Env.var_non_empty("DOCKER_CONFIG") ?? std.path.join(user, ".docker"), host) catch {
-            e => {
-                std.sys.Stdio.eprintln("Docker context not added. ${e.path}: ${e.kind.message()}")
-                false
-            },
-        }
-        if first {
-            let select = std.sys.command("/bin/sh")
-            select.args = ["-c", "PATH=$$PATH:/opt/homebrew/bin:/usr/local/bin docker context use supalight"]
-            let selected: Option<std.sys.Output> = try std.sys.Process.run(select)
-            if !(selected is .Some(output) && output.status == .Code(0)) {
-                std.sys.Stdio.eprintln("To make Supalight your default, run docker context use supalight")
-            }
-        }
-    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(user) && home == std.path.join(user, ".supalight") { offer_context(user, host) }
     std.sys.Stdio.write_out("Supalight ready. DOCKER_HOST=$host\n")?
     0
 }
@@ -459,13 +326,6 @@ pub fn main() -> u8 fails { NotFound } {
             },
         }
     }
-}
-
-test "the VM gets every core and half the memory up to 8 GiB" {
-    assert size(18, 8388608, 16384) == (18, 8192)
-    assert size(8, 524288, 16384) == (8, 4096)
-    assert size(96, 33554432, 16384) == (64, 8192)
-    assert size(-1, -1, 16384) == (1, 512)
 }
 
 test "the persistent disk is created only once" {
@@ -503,54 +363,4 @@ test "a file at the socket path survives startup cleanup" {
         assert cleared is .Err(_)
         assert std.sys.Fs.read_text("/state/docker.sock")? == "keep"
     }
-}
-
-test "the host callback policy accepts only explicit ports or a named policy" {
-    assert valid_ports("all")
-    assert valid_ports("none")
-    assert valid_ports("1,9000,65535")
-    assert !valid_ports("")
-    assert !valid_ports("0")
-    assert !valid_ports("80,")
-    assert !valid_ports("01")
-    assert !valid_ports("80,65536")
-    assert !valid_ports("none,8080")
-}
-
-test "a status reply counts only when its token matches a complete answer" {
-    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
-    assert verdict("docker\n$ok") is .Some(.Ready)
-    assert verdict("sleeping\n") is .Some(.Parking)
-    assert verdict("docker\n") is .None
-    assert verdict("docker\nHTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\nOK") is .None
-    assert verdict("docker\n${ok}K") is .None
-    assert verdict("docker\n${ok[0..39]}") is .None
-    assert verdict("docker$ok") is .None
-    assert verdict("running\n$ok") is .None
-    assert verdict("sleeping\n$ok") is .None
-    assert verdict("sleeping") is .None
-    assert verdict(ok) is .None
-    assert verdict("") is .None
-}
-
-test "a repeated start names every setting that differs from the active instance" {
-    let active = Settings { cpus: 4, memory: 4096, idle: 60, sync: "fsync", ports: "all" }
-    let record = active.record()
-    assert conflict(record, record) is .None
-    let closed = Settings { ports: "none", ..active.clone() }.record()
-    let .Some(reason) = conflict(record, closed) else { fail std.Malformed { at: 0 } }
-    assert reason.contains("active with SUPALIGHT_HOST_PORTS=all.")
-    assert reason.contains("requested SUPALIGHT_HOST_PORTS=none.")
-    assert reason.contains("supalight stop")
-    assert !reason.contains("\n")
-    let smaller = Settings { cpus: 2, idle: 0, ..active.clone() }.record()
-    let .Some(both) = conflict(record, smaller) else { fail std.Malformed { at: 0 } }
-    assert both.contains("requested SUPALIGHT_CPUS=2, SUPALIGHT_IDLE_SECONDS=0.")
-}
-
-test "status describes the grants in the active record" {
-    let open = Settings { cpus: 4, memory: 4096, idle: 60, sync: "fsync", ports: "all" }
-    assert grants(open.record()) == "Host callback ports: all\n"
-    assert grants(Settings { ports: "3000,8080", ..open.clone() }.record()) == "Host callback ports: 3000,8080\n"
-    assert grants("") == ""
 }
