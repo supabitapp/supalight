@@ -36,8 +36,6 @@ pub struct Preferences {
     Reset
 }
 
-const SETTINGS_AVAILABLE: bool = true
-
 fn Preferences.changes(p: Preferences) -> Vec<str> {
     let out: Vec<str> = []
     if p.cpus is .Some(count) { out.push("SUPALIGHT_CPUS=$count") }

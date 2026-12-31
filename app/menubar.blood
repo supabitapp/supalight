@@ -3,7 +3,7 @@ namespace supalight.app
 @repr(i32) @derive(Copy, Eq) pub enum MenuCommand { None, Peek, Open, Containers, Settings, Start, Stop }
 
 pub extern service MenuBarSys {
-    fn open(settings: bool) -> i32 = "sl_menubar_open"
+    fn open() -> i32 = "sl_menubar_open"
     fn next() -> MenuCommand = "sl_menubar_next"
     fn show(status: [u8], symbol: [u8], running: u32, stops: bool, ready: bool) = "sl_menubar_show"
     fn reveal() = "sl_menubar_reveal"

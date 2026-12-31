@@ -46,10 +46,14 @@ fn hang_up(mut s: State, over: |Call| -> bool) needs { std.os.Libc, std.sys.Net 
     }
 }
 
+priv fn Purpose.refreshable(p: Purpose) -> bool {
+    p.lists() || p is .Inspect { .. } | .Stats { .. } | .Logs { .. } | .ProjectLogs { .. } | .NetworkInfo { .. }
+}
+
 fn refresh(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     s.now = std.time.wall_ns() / 1000000000
     let now = std.sys.Clock.now()
-    hang_up(mut s, { c => !(c.purpose is .Change { .. }) && now - c.since > PATIENCE })
+    hang_up(mut s, { c => c.purpose.refreshable() && now - c.since > PATIENCE })
     let _ = call(mut s, .Containers)
     match s.section {
         .Containers => {
@@ -57,7 +61,8 @@ fn refresh(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
         }
         .Images => { let _ = call(mut s, .Images) }
         .Volumes => { let _ = call(mut s, .Volumes) }
-        .Networks | .Storage | .Settings => {}
+        .Networks => reload_resources(mut s)
+        .Storage | .Settings => {}
     }
 }
 
@@ -86,7 +91,7 @@ priv fn ready(mut s: State, fd: i32) needs { std.os.Libc, std.sys.Net, std.sys.C
     if done && purpose is .CreateContainer { .. } {
         if parse(reply) is .Some(response) && (try std.json.decode_bytes<CreatedContainer>(response.body)) is .Ok(created) && created.id != "" {
             change(mut s, created.id, "POST", "/containers/${created.id}/start")
-            if s.image.is_some() {
+            if s.image is .Some(panel) && panel.page == .Run && panel.create() == purpose {
                 s.section = .Containers
                 s.listing.search = .None
                 show(mut s, .None, .Logs)
@@ -144,11 +149,17 @@ priv fn settle(mut s: State, mut child: Option<std.sys.IoChild>) needs { std.os.
             s.containers.clear()
             s.images.clear()
             s.volumes.clear()
+            s.networks.clear()
+            s.network_id = ""
+            s.members.clear()
+            s.disk = .None
+            s.cleanup = ""
             s.reset_detail(.None, .Logs)
             s.loaded = false
         } else {
             s.engine = .Running
             refresh(mut s)
+            if s.section == .Storage { reload_resources(mut s) }
         }
         return
     }
@@ -214,7 +225,7 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
             }
         }
         .RunImage => {
-            if s.image is .Some(i) && !s.creating() && i.issue() == "" {
+            if s.image is .Some(i) && !s.creating() && s.still_tagged(i) && i.issue() == "" && s.run_notes(i).is_empty() {
                 let purpose = i.create()
                 s.problem = ""
                 order(mut s, move purpose)
@@ -238,10 +249,14 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
             s.section = section
             s.asking = .None
             show(mut s, .None, .Logs)
-            reload_resources(mut s)
+            if section == .Storage { reload_resources(mut s) }
         }
         .Open { id } => show(mut s, .Some(move id), .Logs)
-        .Back => show(mut s, .None, .Logs)
+        .Back => {
+            let parent = s.parent_project.clone()
+            show(mut s, .None, .Logs)
+            if parent != "" { s.project = .Some(Project { name: move parent }) }
+        }
         .Do { act, ids } => {
             s.problem = ""
             let verb = match act { .Start => "start", .Stop => "stop", .Restart => "restart" }
@@ -327,7 +342,7 @@ pub fn main() -> u8 fails { std.NotFound } {
         begin(mut state, mut child)
         state.problem = move problem
         provide { Updates } { Updates.start() }
-        let bar = MenuBar { fd: MenuBarSys.open(SETTINGS_AVAILABLE) }
+        let bar = MenuBar { fd: MenuBarSys.open() }
         let terminals = Terminals.new(resource("bin/docker") ?? "", state.home)
         defer close_terminals(move terminals)
         let runner = ui.app.Runner.open<ui.app.Main, Msg>()

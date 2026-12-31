@@ -27,7 +27,7 @@ static void post(SLCommand command) {
 @end
 
 @implementation SLMenuBar
-- (instancetype)initWithSettings:(BOOL)settings {
+- (instancetype)init {
     if (!(self = [super init])) return nil;
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
@@ -38,7 +38,7 @@ static void post(SLCommand command) {
     [menu addItem:[NSMenuItem separatorItem]];
     [self add:@"Open Supalight" command:SLCommandOpen to:menu];
     self.containers = [self add:@"Containers" command:SLCommandContainers to:menu];
-    if (settings) [self add:@"Settings…" command:SLCommandSettings to:menu].keyEquivalent = @",";
+    [self add:@"Settings…" command:SLCommandSettings to:menu].keyEquivalent = @",";
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Quit Supalight" action:@selector(quit:) keyEquivalent:@"q"].target = self;
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
@@ -87,7 +87,7 @@ static void post(SLCommand command) {
 
 static SLMenuBar *bar;
 
-int32_t sl_menubar_open(bool settings) {
+int32_t sl_menubar_open(void) {
     int ends[2];
     if (pipe(ends)) {
         NSLog(@"Could not add Supalight to the menu bar: %s", strerror(errno));
@@ -100,7 +100,7 @@ int32_t sl_menubar_open(bool settings) {
     commands = ends[0];
     clicks = ends[1];
     dispatch_async(dispatch_get_main_queue(), ^{
-        bar = [[SLMenuBar alloc] initWithSettings:settings];
+        bar = [SLMenuBar new];
     });
     return commands;
 }

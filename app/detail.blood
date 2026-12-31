@@ -13,6 +13,7 @@ fn copy_pending(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs
 }
 
 fn State.reset_detail(mut s: State, move open: Option<str>, tab: Tab) {
+    s.parent_project = if open.is_some() && s.project is .Some(p) { p.name.clone() } else { "" }
     s.project = .None
     s.image = .None
     s.browser = .None
@@ -81,7 +82,8 @@ fn panel_button(l: Look, mut v: ui.View<Msg>, label: str, on: bool, move msg: Ms
 
 fn detail(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
     v.row("top", ui.Box { h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
-        icon_button(l, mut v, "back", "Back to containers", "chevron.left", .Back)
+        let back = if s.parent_project == "" { "Back to containers" } else { "Back to ${s.parent_project}" }
+        icon_button(l, mut v, "back", back, "chevron.left", .Back)
         container(s, l, mut v, c, true)
     }
     v.row("tabs", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, bottom: 7.0 } }) { mut v =>

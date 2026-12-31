@@ -114,6 +114,7 @@ pub struct State {
     browser: Option<VolumeBrowser> = .None
     image: Option<ImagePanel> = .None
     project: Option<Project> = .None
+    parent_project: str = ""
     open: Option<str> = .None
     tab: Tab = .Logs
     listing: ListState = ListState {}

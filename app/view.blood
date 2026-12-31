@@ -75,7 +75,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { cmd: true }, .Show { section: .Volumes })
     v.key(ui.KeyIn.Char { ch: '4' }, ui.Mods { cmd: true }, .Show { section: .Networks })
     v.key(ui.KeyIn.Char { ch: '5' }, ui.Mods { cmd: true }, .Show { section: .Storage })
-    if SETTINGS_AVAILABLE { v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, .Show { section: .Settings }) }
+    v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, .Show { section: .Settings })
 }
 
 fn sidebar(s: State, l: Look, mut v: ui.View<Msg>) {
@@ -86,7 +86,7 @@ fn sidebar(s: State, l: Look, mut v: ui.View<Msg>) {
         nav(s, l, mut v, .Volumes, "Volumes", "externaldrive")
         nav(s, l, mut v, .Networks, "Networks", "network")
         nav(s, l, mut v, .Storage, "Disk usage", "chart.pie")
-        if SETTINGS_AVAILABLE { nav(s, l, mut v, .Settings, "Settings", "gearshape") }
+        nav(s, l, mut v, .Settings, "Settings", "gearshape")
         v.spacer("push", .Fill, .Fill)
         engine(s, l, mut v)
     }
