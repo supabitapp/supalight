@@ -120,20 +120,19 @@ The installed app offers system setup once. [app/authorize.applescript](../app/a
 
 ### Sign a release
 
-Use a clean checkout under `/Users` on an Apple silicon Mac with Xcode and a running engine. The smoke suite checks bind mounts under `/Users`, `/tmp` and `/var/folders`. Check the version in [package.blood](../package.blood). The [mise configuration](../mise.toml) pins Blood, fnox and the 1Password CLI.
+Use the [Release workflow](../.github/workflows/release.yml) on `main`. GitHub Actions signs and notarizes the app, signs the update feed and publishes releases. Your Mac needs GitHub CLI access to the repository. It needs no signing credentials.
 
-1. Run `mise trust` and `mise install`.
-2. Connect the 1Password CLI to the desktop app. If you have multiple accounts, set `OP_ACCOUNT` to the account that holds the signing vault. You can put it under `[env]` in the ignored `mise.local.toml`.
-3. Run `mise exec -- make release`. It runs `make release-check` and collects sources before requesting signing credentials. Approve the 1Password prompt when it appears.
-4. Review the ZIP, source tar, both SHA-256 files and `appcast.xml` in `.build/release/`. The local manifest named after the Git commit records the hashes of all five files.
-5. To publish, authenticate the GitHub CLI and run `make publish` from the same commit. The [publish script](../scripts/publish) verifies the files against the manifest and refuses an existing version tag. It creates `vVERSION` on GitHub and marks the release as Latest for automatic updates.
+- To verify a build without publishing, run `make release` from a clean checkout of the latest `main`, or choose **Run workflow** in GitHub Actions and leave **Publish** unchecked. Download the `release` artifact from the completed run within seven days.
+- To publish, push a higher version in [package.blood](../package.blood) to `main`. Run `mise exec -- make publish` from that clean commit on an Apple silicon Mac with Xcode and a running engine. Keep the checkout under `/Users` so the smoke suite can check bind mounts.
 
-The [apple profile](../.github/fnox.toml) supplies the Developer ID certificate and App Store Connect key. The [signing script](../scripts/sign) imports the certificate into a temporary keychain, signs the CLI, worker, Docker tools, Sparkle and app, then submits the ZIP to Apple. Only the worker gets the virtualization entitlement.
+The [dispatch script](../scripts/dispatch) runs `make release-check` before publication because the hosted macOS runners lack nested virtualization. It records `supalight/vm` on the tested commit and starts the workflow. The workflow checks that status and the version before building. If `main` advances before publication, run `make publish` again from the new commit.
 
-The [release script](../scripts/release) staples the ticket to the app and builds a new ZIP. It unpacks that ZIP and checks the signatures, ticket and Gatekeeper assessment. The [source collector](../scripts/sources.py) archives Git HEAD, the kernel, crun, and the Alpine recipes, patches and sources for the packages in the guest. Neither command publishes a release.
+The ARM Linux job builds the guest and [collects sources](../scripts/sources.py). The macOS job builds and tests the app, then [signs it](../scripts/sign) with a temporary keychain and submits it to Apple. The [release script](../scripts/release) staples the ticket and checks the unpacked ZIP with Gatekeeper. The [publish job](../scripts/publish) verifies the five files against the commit manifest, refuses an existing tag and marks the new GitHub release as Latest.
+
+The GitHub `release` environment accepts only the `main` branch. Its `OP_SERVICE_ACCOUNT_TOKEN` grants read access to the **Supalight Releases** vault. When rotating credentials, update **Supalight Apple Signing** in that vault. The [fnox profiles](../.github/fnox.toml) refer to the vault and items by ID.
 
 ### In-app updates
 
-Only `make release` bundles [Sparkle](https://sparkle-project.org/). The [updates profile](../.github/fnox.toml) reads the private key from the **Supalight Update Signing** item in 1Password. [scripts/appcast](../scripts/appcast) signs the final ZIP and feed, then verifies both signatures and the download URL.
+The release workflow bundles [Sparkle](https://sparkle-project.org/). The [updates profile](../.github/fnox.toml) reads the private key from the **Supalight Update Signing** item in 1Password. [scripts/appcast](../scripts/appcast) signs the final ZIP and feed, then verifies both signatures and the download URL.
 
 The app reads `appcast.xml` from the latest GitHub release and verifies it with the public key in [app/Info.plist](../app/Info.plist). Each feed links to the ZIP under its matching version tag. Sparkle verifies the ZIP before extraction and offers to relaunch the app. Keep the same signing key across releases so installed copies can verify new updates.
