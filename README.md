@@ -179,6 +179,8 @@ Wait for Watch to start before editing. Stopping Watch leaves `web` running.
 
 Docker removes a container's directory without syncing its parent. If the VM stops abruptly right after `docker rm`, the container can be listed again without its writable layer and fail to start. Remove it again.
 
+A container start can hang under heavy parallel load. In [stress runs](test/stall.py) with 12 clients per VM, this happened about once in 10,000 starts. The process Docker starts beside each container is built with Go 1.27.5, where [garbage collection can wait forever](https://github.com/golang/go/issues/81759). The container stays in `Created`, and so does any request for it. Restart Supalight to clear it. Other containers keep working. The guest takes the fix from Alpine once its `containerd` package is built with Go 1.27.6 or later. Run `docker version --format '{{.Server.GoVersion}}'` to see the version Docker itself was built with.
+
 ## Breaking changes
 
 Supalight serves one Docker socket with one container list. The jobs API, the `jobs.sock` socket and its separate container list no longer exist. Neither do `supalight run` and its `run.sock` socket. `supalight jobs`, `supalight start --jobs` and `supalight run` exit with status 2 and name this section. Nothing listens at `jobs.sock` or `run.sock`. Supalight never forwards a jobs request to Docker.
