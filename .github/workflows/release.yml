@@ -13,7 +13,11 @@ concurrency:
 jobs:
   runner:
     if: github.ref == 'refs/heads/main'
-    runs-on: depot-macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [depot-macos-27, macos-26]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 5
     steps:
       - name: Check Apple silicon and VM support
@@ -21,3 +25,31 @@ jobs:
           test "$(uname -m)" = arm64
           sysctl hw.model kern.hv_support
           swift -e 'import Virtualization; print("Virtualization support:", VZVirtualMachine.isSupported); exit(VZVirtualMachine.isSupported ? 0 : 1)'
+
+  guest:
+    if: github.ref == 'refs/heads/main'
+    runs-on: depot-ubuntu-24.04-arm-8
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92
+        with:
+          install_args: --locked github:anomalyco/blood
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - run: make guest sources
+      - run: git diff --exit-code
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: guest
+          path: .build/guest/
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sources
+          path: .build/release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
