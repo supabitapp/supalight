@@ -1,3 +1,4 @@
+import contextlib
 import secrets
 import select
 import socket
@@ -45,32 +46,30 @@ def expect_refused(address, port):
     raise RuntimeError(f"{address} accepted a connection on {port}")
 
 
-def serve(mapping):
+@contextlib.contextmanager
+def serving(mapping):
     container = docker("run", "-d", "--pull=never", "-p", mapping, IMAGE, *SERVER)
-    return container, int(docker("port", container, "8080/tcp").splitlines()[0].rsplit(":", 1)[1])
+    try:
+        yield int(docker("port", container, "8080/tcp").splitlines()[0].rsplit(":", 1)[1])
+    finally:
+        docker("rm", "-f", container)
 
 
 def published():
-    container, port = serve("8080")
-    if int(port) < 40000:
-        raise RuntimeError(f"Docker chose port {port} from the range other engines use")
-    try:
+    with serving("8080") as port:
+        if port < 40000:
+            raise RuntimeError(f"Docker chose port {port} from the range other engines use")
         for address in ("127.0.0.1", "::1", lan()):
             expect_ready(address, port)
-    finally:
-        docker("rm", "-f", container)
     with socket.socket() as released:
         released.bind(("0.0.0.0", port))
 
 
 def scoped():
     for bound, closed in (("127.0.0.1", lan()), (lan(), "127.0.0.1"), ("[::1]", "127.0.0.1")):
-        container, port = serve(f"{bound}::8080")
-        try:
+        with serving(f"{bound}::8080") as port:
             expect_ready(bound.strip("[]"), port)
             expect_refused(closed, port)
-        finally:
-            docker("rm", "-f", container)
 
 
 def refused(mapping, reason):
@@ -88,11 +87,8 @@ def privileged():
             except OSError:
                 continue
         break
-    container, _ = serve(f"{port}:8080")
-    try:
+    with serving(f"{port}:8080"):
         expect_ready(lan(), port)
-    finally:
-        docker("rm", "-f", container)
     refused(f"127.0.0.1:{port}:8080", f"bind 127.0.0.1:{port} on the Mac: Permission denied")
 
 

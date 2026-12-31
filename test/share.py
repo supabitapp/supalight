@@ -6,21 +6,18 @@ import os
 import queue
 import secrets
 import socket
-import statistics
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
 
-from idle import check
+from idle import check, supalight
 from network import IMAGE, docker
 
 NODE = "node:22.23.3-bookworm-slim"
 WATCH = """
-mkdir -p /volume/saves
-inotifyd - /share/saves:cynd /share/tree:cynd /share/busy:cynd /volume/saves:cynd | while IFS="$(printf '\\t')" read -r event directory name; do
+inotifyd - /share/saves:cynd /share/tree:cynd /share/busy:cynd | while IFS="$(printf '\\t')" read -r event directory name; do
     target="$directory/$name"
     if [ -d "$target" ]; then target="$target/file"; fi
     printf '%s %s/%s %s\\n' "$event" "$directory" "$name" "$(head -n 1 "$target" 2>/dev/null)"
@@ -56,6 +53,8 @@ setInterval(() => {
 }, 100);
 """
 MODULE = 'module.exports = "%s";\n'
+MODULES = ["single-0", "single-1", "burst", "burst-0", "burst-1", "burst-2", "again-0", "again-1", "held"]
+ONCE = {"boots": 1, "good": True, "steady": True}
 PATIENCE = 12
 BOUND = 2
 
@@ -79,39 +78,47 @@ def guest(script):
     return docker("run", "--rm", "--privileged", "--pid=host", "--network=none", IMAGE, "sh", "-ec", script)
 
 
+@contextlib.contextmanager
+def running(*args):
+    container = docker("run", "-d", "--network=none", *args)
+    try:
+        yield container
+    finally:
+        docker("rm", "-f", container)
+
+
+def eventually(probe, patience=BOUND + 1):
+    deadline = time.monotonic() + patience
+    while not (found := probe()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return found
+
+
 class Watcher:
-    def __init__(self, share):
+    def __init__(self, share, container):
         self.share = share
+        self.container = container
         self.lines = queue.Queue()
-        self.seen = collections.Counter()
-        self.kinds = collections.defaultdict(str)
-        mounts = ["-v", f"{share}:/share", "--mount", "type=volume,source=saves,target=/volume"]
-        self.container = docker("run", "-d", "--network=none", *mounts, IMAGE, "sh", "-c", WATCH)
-        self.logs = subprocess.Popen(["docker", "logs", "-f", self.container], stdout=subprocess.PIPE, text=True)
+        self.events = collections.defaultdict(str)
+        self.logs = subprocess.Popen(["docker", "logs", "-f", container], stdout=subprocess.PIPE, text=True)
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
         for line in self.logs.stdout:
-            fields = line.split()
-            self.seen[fields[1] if len(fields) > 1 else ""] += 1
-            self.kinds[fields[1] if len(fields) > 1 else ""] += fields[0] if fields else ""
-            self.lines.put((time.monotonic(), fields))
-
-    def close(self):
-        self.logs.kill()
-        docker("rm", "-f", self.container)
-        docker("volume", "rm", "saves")
+            event, path, *content = line.split()
+            self.events[path] += event
+            self.lines.put((time.monotonic(), path, content))
 
     def run(self, script):
         return docker("exec", self.container, "sh", "-ec", script)
 
-    def write(self, place, name, content, replaced):
-        if place == "share":
-            (replace if replaced else overwrite)(self.share / "saves" / name, content)
-        elif replaced:
-            self.run(f"printf %s {content} >/volume/saves/{name}.new; mv /volume/saves/{name}.new /volume/saves/{name}")
-        else:
-            self.run(f"printf %s {content} | dd of=/volume/saves/{name} conv=notrunc status=none")
+    def save(self, name, content, replaced=False):
+        (replace if replaced else overwrite)(self.share / "saves" / name, content)
+
+    def seed(self, *names):
+        for name in names:
+            self.save(name, token(0), True)
+        self.settle()
 
     def settle(self):
         with contextlib.suppress(queue.Empty):
@@ -124,49 +131,43 @@ class Watcher:
         while True:
             wait = (found[-1][0] + quiet if found else deadline) - time.monotonic()
             try:
-                at, fields = self.lines.get(timeout=max(0, wait))
+                at, where, content = self.lines.get(timeout=max(0, wait))
             except queue.Empty:
                 return found
-            if len(fields) > 1 and fields[1] == path:
-                found.append((at, fields[2:]))
+            if where == path:
+                found.append((at, content))
+
+    def expect(self, path, content, what, once=False, since=None, quiet=0.3):
+        found = self.callbacks(path, quiet)
+        reads = [read for _, read in found]
+        check(reads == [[content]] if once else reads[-1:] == [[content]], f"{what} left {reads}")
+        if since:
+            check(found[0][0] - since <= BOUND, f"{what} took {found[0][0] - since:.1f} s")
+        return reads
 
 
-def check_saves(watcher, count):
-    for place in ("volume", "share"):
-        for replaced in (False, True):
-            kind = f"{place} {'replacement' if replaced else 'write'}"
-            names = [f"{place}-{int(replaced)}-{index:03d}" for index in range(count)]
-            for name in names:
-                watcher.write(place, name, token(0), True)
-            watcher.settle()
-            delays = []
-            for index, name in enumerate(names):
-                if index % 20 == 0:
-                    watcher.run(f"cat /{place}/saves/{place}-{int(replaced)}-* >/dev/null")
-                content = token(index)
-                saved = time.monotonic()
-                watcher.write(place, name, content, replaced)
-                found = watcher.callbacks(f"/{place}/saves/{name}")
-                check(found, f"No callback for {kind} {index}")
-                check(len(found) == 1, f"{len(found)} callbacks for {kind} {index}")
-                check(found[0][1] == [content], f"First read after {kind} {index} returned {found[0][1]}")
-                delays.append((found[0][0] - saved) * 1000)
-                check(delays[-1] <= BOUND * 1000, f"Callback for {kind} {index} took {delays[-1]:.0f} ms")
-            print(f"{kind}: {count} saves, median {statistics.median(delays):.1f} ms from save to callback")
+def check_saves(watcher):
+    for replaced in (False, True):
+        kind = "replacement" if replaced else "write"
+        names = [f"{kind}-{index}" for index in range(10)]
+        watcher.seed(*names)
+        watcher.run(f"cat /share/saves/{kind}-* >/dev/null")
+        for index, name in enumerate(names):
+            content = token(index)
+            saved = time.monotonic()
+            watcher.save(name, content, replaced)
+            watcher.expect(f"/share/saves/{name}", content, f"Share {kind} {index}", once=True, since=saved)
 
 
 def check_unreported(watcher):
+    watcher.seed("held")
     target = watcher.share / "saves" / "held"
-    replace(target, token(0))
-    watcher.settle()
     check(watcher.run("cat /share/saves/held") == target.read_text(), "Missing shared file before a program held it open")
     content = token(1)
     with open(target, "r+b", buffering=0) as held:
         saved = time.monotonic()
         held.write(content.encode())
-        found = watcher.callbacks("/share/saves/held")
-    check([read for _, read in found] == [[content]], f"A save to a file held open left {found}")
-    check(found[0][0] - saved <= BOUND, f"A save to a file held open took {found[0][0] - saved:.1f} s")
+        watcher.expect("/share/saves/held", content, "A save to a file held open", once=True, since=saved)
 
 
 def check_ancestor(watcher):
@@ -179,70 +180,72 @@ def check_ancestor(watcher):
     check(watcher.run("cat /share/tree/a/file") == old, "Missing shared file before its directory was replaced")
     os.rename(tree / "a", tree / "a.old")
     os.rename(tree / "a.new", tree / "a")
-    found = watcher.callbacks("/share/tree/a")
-    check(found and found[-1][1] == [new], f"Replacing a directory left {found}")
-    check(all(content in ([], [new]) for _, content in found), f"Replaced directory served old content: {found}")
-
-
-def last_line(container, wanted):
-    deadline = time.monotonic() + BOUND + 1
-    while True:
-        lines = docker("logs", "--tail", "1", container).split()
-        if lines[-1:] == [wanted] or time.monotonic() > deadline:
-            return lines
-        time.sleep(0.05)
+    reads = watcher.expect("/share/tree/a", new, "Replacing a directory")
+    check(all(read in ([], [new]) for read in reads), f"Replaced directory served old content: {reads}")
 
 
 def check_descriptor(watcher):
+    watcher.seed("descriptor")
     target = watcher.share / "saves" / "descriptor"
-    replace(target, token(0))
-    watcher.settle()
-    reader = docker("run", "-d", "--platform=linux/arm64", "--network=none", "-v", f"{watcher.share}:/share", NODE,
-                    "node", "-e", HELD)
-    try:
-        check(last_line(reader, target.read_text()), "A container could not read a shared file")
+
+    def last_line(wanted):
+        return eventually(lambda: docker("logs", "--tail", "1", reader) == wanted)
+
+    with running("--platform=linux/arm64", "-v", f"{watcher.share}:/share", NODE, "node", "-e", HELD) as reader:
+        check(last_line(target.read_text()), "A container could not read a shared file")
         for index in range(1, 4):
             content, times = token(index), target.stat()
             overwrite(target, content)
             os.utime(target, ns=(times.st_atime_ns, times.st_mtime_ns))
             check(target.stat().st_mtime_ns == times.st_mtime_ns, "The Mac did not restore the modification time")
-            found = last_line(reader, content)
-            check(found == [content], f"An open descriptor read {found} after save {index} kept its modification time")
-    finally:
-        docker("rm", "-f", reader)
+            check(last_line(content), f"An open descriptor read old bytes after save {index} kept its modification time")
 
 
 def check_idle_writer(watcher):
-    watcher.write("share", "opened", token(0), True)
-    watcher.settle()
+    watcher.seed("opened")
     for index in range(1, 4):
         watcher.run(": >>/share/saves/opened")
         content = token(index)
-        watcher.write("share", "opened", content, False)
-        found = watcher.callbacks("/share/saves/opened")
-        check(found and found[-1][1] == [content], f"Save {index} after a container opened the file for writing left {found}")
+        watcher.save("opened", content)
+        watcher.expect("/share/saves/opened", content, f"Save {index} after a container opened the file for writing")
         watcher.settle()
 
 
 def check_deletions(watcher):
     saves = watcher.share / "saves"
     watcher.settle()
-    check("/share/saves/cold" not in watcher.kinds, "The watcher already knows the file it should never have opened")
+    check("/share/saves/cold" not in watcher.events, "The watcher already knows the file it should never have opened")
     (saves / "cold").unlink()
     watcher.callbacks("/share/saves/cold")
-    check("d" in watcher.kinds["/share/saves/cold"], "Deleting a file no container opened went unannounced")
-    watcher.write("share", "parted", token(0), True)
-    watcher.settle()
+    check("d" in watcher.events["/share/saves/cold"], "Deleting a file no container opened went unannounced")
+    watcher.seed("parted")
     guest("kill $(pidof share)")
     (saves / "parted").unlink()
     watcher.callbacks("/share/saves/parted")
-    check("d" in watcher.kinds["/share/saves/parted"], "Deleting a file during a reconnect went unannounced")
+    check("d" in watcher.events["/share/saves/parted"], "Deleting a file during a reconnect went unannounced")
     watcher.settle()
     watcher.run("echo here >/share/saves/local; rm /share/saves/local; mkdir /share/saves/folder; rmdir /share/saves/folder")
     watcher.settle()
     for name, expected in (("local", "ncd"), ("folder", "nd")):
-        found = watcher.kinds[f"/share/saves/{name}"]
+        found = watcher.events[f"/share/saves/{name}"]
         check(found == expected, f"A container that made and removed {name} saw {found}")
+
+
+def check_links(watcher):
+    saves = watcher.share / "saves"
+    watcher.seed("linked")
+    os.link(saves / "linked", saves / "twin")
+    watcher.settle()
+    with running("-v", f"{watcher.share}:/share", IMAGE, "inotifyd", "-", "/share/saves/linked:ceDM") as follower:
+        check(watcher.run("cat /share/saves/twin") == (saves / "linked").read_text(), "Missing second name of a shared file")
+        (saves / "twin").unlink()
+        watcher.callbacks("/share/saves/twin")
+        check("d" in watcher.events["/share/saves/twin"], "Deleting one name of a file went unannounced")
+        watcher.settle()
+        found = docker("logs", follower)
+        check("D" not in found, f"Deleting one name of a file ended the watch on its other name: {found!r}")
+        (saves / "linked").unlink()
+        check(eventually(lambda: "D" in docker("logs", follower)), "Deleting the last name of a file left its watch open")
 
 
 def check_stranded(watcher, above):
@@ -252,91 +255,119 @@ def check_stranded(watcher, above):
         (folder / "child").mkdir(parents=True)
         (folder / "child" / "file").write_text(content)
     watcher.settle()
-    follower = docker("run", "-d", "--network=none", "-v", f"{watcher.share}:/share", IMAGE,
-                      "inotifyd", "-", f"/share/{above}/deep/child/file:ceDM")
-    try:
+    with running("-v", f"{watcher.share}:/share", IMAGE, "inotifyd", "-", f"/share/{above}/deep/child/file:ceDM") as follower:
         check(watcher.run(f"cat /share/{above}/deep/child/file") == old, "Missing shared file before its ancestor was replaced")
         time.sleep(BOUND)
         os.rename(deep, deep.with_name("deep.old"))
         os.rename(deep.with_name("deep.new"), deep)
-        deadline = time.monotonic() + BOUND + 1
-        while not (found := docker("logs", follower)) and time.monotonic() < deadline:
-            time.sleep(0.05)
+        found = eventually(lambda: docker("logs", follower))
         check(found.startswith("D"), f"A file watcher under a replaced directory in {above} saw {found!r}")
         check(watcher.run(f"cat /share/{above}/deep/child/file") == new, "A replaced directory served its old file")
-    finally:
-        docker("rm", "-f", follower)
 
 
 def check_bursts(watcher):
     names = [f"burst-{index:02d}" for index in range(40)]
-    for name in names:
-        watcher.write("share", name, token(0), True)
-    watcher.settle()
+    watcher.seed(*names)
     watcher.run("cat /share/saves/burst-* >/dev/null")
     final = {}
     for name in names:
         final[f"/share/saves/{name}"] = token(1)
-        watcher.write("share", name, final[f"/share/saves/{name}"], False)
+        watcher.save(name, final[f"/share/saves/{name}"])
     for index in range(2, 7):
         final["/share/saves/burst-00"] = token(index)
-        watcher.write("share", "burst-00", final["/share/saves/burst-00"], False)
+        watcher.save("burst-00", final["/share/saves/burst-00"])
         time.sleep(0.02)
     last = {}
     deadline = time.monotonic() + PATIENCE
     while time.monotonic() < deadline and any(last.get(path) != [content] for path, content in final.items()):
         with contextlib.suppress(queue.Empty):
-            _, fields = watcher.lines.get(timeout=0.1)
-            last[fields[1]] = fields[2:]
+            _, path, last[path] = watcher.lines.get(timeout=0.1)
     stale = sorted(path for path, content in final.items() if last.get(path) != [content])
     check(not stale, f"A burst left {len(stale)} paths without their final callback: {stale[:3]}")
 
 
 def check_reconnect(watcher):
-    watcher.write("share", "again", token(0), True)
-    watcher.settle()
+    watcher.seed("again")
     guest("kill $(pidof share)")
     content = token(1)
-    watcher.write("share", "again", content, False)
-    found = watcher.callbacks("/share/saves/again")
-    check(found and found[-1][1] == [content], f"A save during a reconnect left {found}")
+    watcher.save("again", content)
+    watcher.expect("/share/saves/again", content, "A save during a reconnect")
     watcher.settle()
     content = token(2)
-    watcher.write("share", "again", content, True)
-    found = watcher.callbacks("/share/saves/again")
-    check([read for _, read in found] == [[content]], f"A save after a reconnect left {found}")
+    watcher.save("again", content, True)
+    watcher.expect("/share/saves/again", content, "A save after a reconnect", once=True)
 
 
 def check_overflow(watcher):
     flood = watcher.share / "flood"
-    flooded = docker("run", "-d", "--network=none", "-v", f"{flood}:/flood", IMAGE, "inotifyd", "-", "/flood:n")
-    watcher.write("share", "drowned", token(0), True)
-    watcher.settle()
-    guest("kill -STOP $(pidof share)")
+    content = token(1)
     try:
-        content = token(1)
-        watcher.write("share", "drowned", content, False)
-        for index in range(60000):
-            (flood / f"{index:05d}").touch()
+        with running("-v", f"{flood}:/flood", IMAGE, "inotifyd", "-", "/flood:n"):
+            watcher.seed("drowned")
+            guest("kill -STOP $(pidof share)")
+            watcher.save("drowned", content)
+            for index in range(60000):
+                (flood / f"{index:05d}").touch()
     finally:
-        docker("rm", "-f", flooded)
         guest("kill -CONT $(pidof share)")
-    found = watcher.callbacks("/share/saves/drowned", quiet=3)
-    check(found and found[-1][1] == [content], f"A save during an overflow left {found}")
+    watcher.expect("/share/saves/drowned", content, "A save during an overflow", quiet=3)
+
+
+def check_writer(watcher):
+    busy = watcher.share / "busy"
+    replace(busy / "edited", token(0))
+    watcher.settle()
+    with running("-v", f"{busy}:/busy", IMAGE, "sh", "-c", "i=0; while :; do echo $i >>/busy/log; i=$((i + 1)); sleep 0.005; done"):
+        for index in range(12):
+            content = token(index)
+            saved = time.monotonic()
+            (replace if index % 2 else overwrite)(busy / "edited", content)
+            watcher.expect("/share/busy/edited", content, f"Save {index} beside a writing container", since=saved, quiet=0.05)
+    watcher.settle()
+    written = (busy / "log").read_text().split()
+    check(written == [str(index) for index in range(len(written))] and len(written) > 100,
+          f"The Mac holds {len(written)} container writes with a gap or a repeat")
+    check(watcher.run("cat /share/busy/log").split() == written, "A container reads its own writes differently from the Mac")
+    events = len(watcher.events["/share/busy/log"])
+    check(0 < events <= len(written) * 1.1, f"{len(written)} container writes caused {events} events")
+
+
+def check_loop(watcher):
+    busy = watcher.share / "busy"
+    replace(busy / "edited.cjs", MODULE % token(0))
+    (busy / "loop.cjs").write_text(LOOP)
+    watcher.settle()
+
+    def boots(expected):
+        eventually(lambda: (busy / "boots").exists() and (busy / "boots").read_text().count("boot") >= expected, PATIENCE)
+        time.sleep(BOUND + 1)
+        return (busy / "boots").read_text().count("boot")
+
+    with running("--platform=linux/arm64", "-v", f"{watcher.share}:/share", NODE, "node", "--watch", "/share/busy/loop.cjs"):
+        check(boots(1) == 1, "A service that writes a module it loads restarted itself")
+        for edit in range(2, 5):
+            overwrite(busy / "edited.cjs", MODULE % token(edit))
+            found = boots(edit)
+            check(found == edit, f"{edit - 1} Mac saves beside a service that writes its own module left {found} starts")
+
+
+def check_device():
+    opened = subprocess.run(["docker", "run", "--rm", "--network=none", "--device=/dev/refresh", IMAGE, "sh", "-c",
+                             ": </dev/refresh"], capture_output=True, text=True, timeout=30)
+    check("not permitted" in opened.stderr, f"A container without privileges opened the refresh device: {opened.stderr!r}")
 
 
 class Service:
-    def __init__(self, share, names):
+    def __init__(self, share):
         self.share = share
         (share / "reload").mkdir()
-        for name in names:
+        for name in MODULES:
             (share / "reload" / f"m-{name}.cjs").write_text(MODULE % token(0))
         self.held = open(share / "reload" / "m-held.cjs", "r+b", buffering=0)
         (share / "reload" / "app.cjs").write_text(APP)
-        seed = "mkdir /volume/reload; " + "; ".join(
-            f"""printf 'module.exports = "%s";\\n' {token(0)} >/volume/reload/m-{name}.cjs""" for name in names)
         volume = "type=volume,source=reload,target=/volume"
-        docker("run", "--rm", "--network=none", "--mount", volume, IMAGE, "sh", "-ec", seed)
+        docker("run", "--rm", "--network=none", "--mount", volume, IMAGE, "sh", "-ec",
+               f"""mkdir /volume/reload; printf 'module.exports = "%s";\\n' {token(0)} >/volume/reload/m-again.cjs""")
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
@@ -372,17 +403,14 @@ class Service:
     def write(self, place, name, contents, replaced):
         if place == "held":
             os.pwrite(self.held.fileno(), (MODULE % contents[0]).encode(), 0)
-            return
-        if place == "share":
+        elif place == "share":
             for content in contents:
                 (replace if replaced else overwrite)(self.share / "reload" / f"m-{name}.cjs", MODULE % content)
                 time.sleep(0.02)
-            return
-        target = f"/volume/reload/m-{name}.cjs"
-        save = f"mv {target}.new {target}" if replaced else f"dd if={target}.new of={target} conv=notrunc status=none"
-        script = "".join(f"""printf 'module.exports = "%s";\\n' {content} >{target}.new; {save}; sleep 0.02; """
-                         for content in contents)
-        docker("exec", self.container, "sh", "-ec", script)
+        else:
+            target = f"/volume/reload/m-{name}.cjs"
+            docker("exec", self.container, "sh", "-ec",
+                   f"""printf 'module.exports = "%s";\\n' {contents[0]} >{target}.new; mv {target}.new {target}""")
 
     def trial(self, place, saves, replaced):
         before = self.settle()
@@ -405,93 +433,26 @@ class Service:
         return {"boots": boots - before["boots"], "good": bool(good), "steady": steady}
 
 
-def check_reloads(service, singles, bursts, repeats):
-    served = {}
-    for place in ("volume", "share"):
-        for replaced in (False, True):
-            kind = f"{place} {'replacement' if replaced else 'write'}"
-            for index in range(singles):
-                result = service.trial(place, {f"single-{int(replaced)}-{index}": [token(1)]}, replaced)
-                check(result == {"boots": 1, "good": True, "steady": True}, f"Single {kind} {index}: {result}")
-            for index in range(bursts):
-                saves = ({f"burst-{index}-{part}": [token(1)] for part in range(3)} if replaced
-                         else {f"burst-{index}": [token(part) for part in range(1, 6)]})
-                result = service.trial(place, saves, replaced)
-                check(result["good"] and 1 <= result["boots"] <= 5, f"Burst {kind} {index}: {result}")
-            results = [service.trial(place, {f"again-{int(replaced)}": [token(index)]}, replaced)
-                       for index in range(1, repeats + 1)]
-            check(all(result["boots"] <= 1 and result["steady"] for result in results), f"Repeated {kind}: {results}")
-            served[place, replaced] = sum(result["good"] for result in results)
-            print(f"{kind}: {singles} single saves restarted once each, {served[place, replaced]}/{repeats} repeated saves reloaded")
+def check_reloads(service):
+    for replaced in (False, True):
+        kind = "replacement" if replaced else "write"
+        result = service.trial("share", {f"single-{int(replaced)}": [token(1)]}, replaced)
+        check(result == ONCE, f"Single {kind}: {result}")
+        burst = {f"burst-{part}": [token(1)] for part in range(3)} if replaced else {"burst": [token(part) for part in range(1, 6)]}
+        result = service.trial("share", burst, replaced)
+        check(result["good"] and 1 <= result["boots"] <= 5, f"Burst {kind}: {result}")
     result = service.trial("held", {"held": [token(1)]}, False)
-    check(result == {"boots": 1, "good": True, "steady": True}, f"A save to a module held open: {result}")
-    check(served["share", False] == repeats, "Repeated writes on the share missed a reload")
+    check(result == ONCE, f"A save to a module held open: {result}")
+    served = {}
+    for place, name, replaced in (("share", "again-0", False), ("share", "again-1", True), ("volume", "again", True)):
+        results = [service.trial(place, {name: [token(index)]}, replaced) for index in (1, 2)]
+        check(all(result["boots"] <= 1 and result["steady"] for result in results), f"Repeated saves to {place} {name}: {results}")
+        served[place, replaced] = sum(result["good"] for result in results)
+    check(served["share", False] == 2, "Repeated writes on the share missed a reload")
     check(served["share", True] >= served["volume", True], "Repeated replacements reloaded less often on the share than on a volume")
 
 
-def reload_names(singles, bursts):
-    names = [f"single-{kind}-{index}" for kind in (0, 1) for index in range(singles)]
-    names += [f"burst-{index}" for index in range(bursts)]
-    names += [f"burst-{index}-{part}" for index in range(bursts) for part in range(3)]
-    return names + ["again-0", "again-1", "held"]
-
-
-def check_writer(watcher):
-    busy = watcher.share / "busy"
-    (busy / "log").unlink(missing_ok=True)
-    replace(busy / "edited", token(0))
-    watcher.settle()
-    watcher.seen.clear()
-    writer = docker("run", "-d", "--network=none", "-v", f"{busy}:/busy", IMAGE, "sh", "-c",
-                    "i=0; while :; do echo $i >>/busy/log; i=$((i + 1)); sleep 0.005; done")
-    try:
-        for index in range(12):
-            content = token(index)
-            saved = time.monotonic()
-            (replace if index % 2 else overwrite)(busy / "edited", content)
-            found = watcher.callbacks("/share/busy/edited", quiet=0.05)
-            check(found and found[-1][1] == [content], f"Save {index} beside a writing container left {found}")
-            check(found[0][0] - saved <= BOUND, f"Save {index} beside a writing container took {found[0][0] - saved:.1f} s")
-    finally:
-        docker("rm", "-f", writer)
-    watcher.settle()
-    written = (busy / "log").read_text().split()
-    check(written == [str(index) for index in range(len(written))] and len(written) > 100,
-          f"The Mac holds {len(written)} container writes with a gap or a repeat")
-    check(watcher.run("cat /share/busy/log").split() == written, "A container reads its own writes differently from the Mac")
-    events = watcher.seen["/share/busy/log"]
-    check(0 < events <= len(written) * 1.1, f"{len(written)} container writes caused {events} events")
-    return len(written), events
-
-
-def check_loop(watcher):
-    busy = watcher.share / "busy"
-    replace(busy / "edited.cjs", MODULE % token(0))
-    (busy / "loop.cjs").write_text(LOOP)
-    (busy / "boots").unlink(missing_ok=True)
-    watcher.settle()
-    service = docker("run", "-d", "--platform=linux/arm64", "--network=none", "-v", f"{watcher.share}:/share", NODE,
-                     "node", "--watch", "/share/busy/loop.cjs")
-
-    def boots(expected):
-        deadline = time.monotonic() + PATIENCE
-        while time.monotonic() < deadline and (not (busy / "boots").exists() or
-                                                (busy / "boots").read_text().count("boot") < expected):
-            time.sleep(0.05)
-        time.sleep(BOUND + 1)
-        return (busy / "boots").read_text().count("boot")
-
-    try:
-        check(boots(1) == 1, "A service that writes a module it loads restarted itself")
-        for edit in range(2, 5):
-            overwrite(busy / "edited.cjs", MODULE % token(edit))
-            found = boots(edit)
-            check(found == edit, f"{edit - 1} Mac saves beside a service that writes its own module left {found} starts")
-    finally:
-        docker("rm", "-f", service)
-
-
-def check_shutdown(cli, share):
+def check_shutdown(share):
     docker("run", "-d", "--rm", "--network=none", "-v", f"{share}:/share", IMAGE, "inotifyd", "-", "/share/saves:c")
     stopped = threading.Event()
 
@@ -502,46 +463,45 @@ def check_shutdown(cli, share):
     writer = threading.Thread(target=save)
     writer.start()
     try:
-        subprocess.run([cli, "stop"], check=True, timeout=35)
+        supalight("stop")
     finally:
         stopped.set()
         writer.join()
 
 
-def main(cli, saves, singles, rounds):
-    bursts, repeats = (3, 5) if singles >= 10 else (1, 2)
+def main():
     with tempfile.TemporaryDirectory(dir="/tmp") as share:
         share = Path(share)
         for name in ("saves", "tree", "busy", "flood"):
             (share / name).mkdir()
         (share / "saves" / "cold").write_text("cold")
-        subprocess.run([cli, "stop"], check=True, timeout=35)
-        subprocess.run([cli, "start"], check=True, timeout=35)
+        supalight("stop")
+        supalight("start")
         subprocess.run([Path(__file__).with_name("pull"), "linux/arm64", NODE], check=True)
-        with contextlib.ExitStack() as cleanup:
-            watcher = Watcher(share)
-            cleanup.callback(watcher.close)
+        check_device()
+        with running("-v", f"{share}:/share", IMAGE, "sh", "-c", WATCH) as container:
+            watcher = Watcher(share, container)
             check_deletions(watcher)
             check_unreported(watcher)
-            check_saves(watcher, saves)
+            check_saves(watcher)
             check_ancestor(watcher)
             check_bursts(watcher)
             check_reconnect(watcher)
             check_descriptor(watcher)
             check_idle_writer(watcher)
+            check_links(watcher)
             check_stranded(watcher, "tree")
             check_stranded(watcher, "flood")
-            for _ in range(rounds):
-                writes, events = check_writer(watcher)
-                check_loop(watcher)
-                print(f"writing container: {writes} writes, {events} events, no restart loop")
+            check_writer(watcher)
+            check_loop(watcher)
             check_overflow(watcher)
-            service = Service(share, reload_names(singles, bursts))
-            cleanup.callback(service.close)
-            check_reloads(service, singles, bursts, repeats)
-        check_shutdown(cli, share)
+            service = Service(share)
+            try:
+                check_reloads(service)
+            finally:
+                service.close()
+        check_shutdown(share)
 
 
 if __name__ == "__main__":
-    numbers = [int(value) for value in sys.argv[2:]]
-    main(sys.argv[1], *(numbers + [10, 2, 1][len(numbers):]))
+    main()

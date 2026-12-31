@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from idle import check
 from network import IMAGE, docker
 
 COMPOSE = f"""
@@ -18,11 +19,6 @@ services:
 volumes:
   cache:
 """
-
-
-def check(condition, message):
-    if not condition:
-        raise RuntimeError(message)
 
 
 def run(*args, cwd=None):
