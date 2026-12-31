@@ -127,7 +127,7 @@ priv fn entrance() -> i32 needs { Linux } fails { std.os.Errno } {
     let fd = Linux.socket(INET.to_i32(), STREAM | NONBLOCK | CLOEXEC, 0)?
     let _ = Linux.set(fd, SOCKET, KEEPALIVE, [1, 0, 0, 0], 4)?
     let _ = Linux.set(fd, SOCKET, REUSE, [1, 0, 0, 0], 4)?
-    let local = internet(.V4(std.sys.Ipv4Addr { addr: 0xc00002fe }), NETWORK.to_u16())
+    let local = internet(.V4(std.sys.Ipv4Addr { addr: GATEWAY }), NETWORK.to_u16())
     let _ = Linux.bind(fd, local.bytes, local.size)?
     let _ = Linux.listen(fd, 256)?
     fd

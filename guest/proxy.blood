@@ -9,7 +9,6 @@ priv const CONFIRM: u8 = 2
 priv const GATEWAY: u32 = 0xc00002fe
 priv const LISTENERS: u64 = 0
 priv const SIDES: u64 = 2
-priv const CLIENT: u64 = 0
 priv const TARGET: u64 = 1
 
 priv struct Side {

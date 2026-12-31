@@ -36,7 +36,7 @@ priv fn command(mut out: std.bytes.Bytes, kind: u16, flags: u16, family: u8, res
     out.push_bytes(body)
 }
 
-priv fn Routes.element(s: Routes, port: u16, target: Option<[u8; 8]>) -> bool needs { Linux } {
+priv fn change(port: u16, target: Option<[u8; 8]>) -> std.bytes.Bytes {
     let (key, data, item, list, body, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
     attribute(mut key, 1, [(port >> 8).to_u8(), port.to_u8()])
     attribute(mut item, NESTED | 1, key)
@@ -51,7 +51,12 @@ priv fn Routes.element(s: Routes, port: u16, target: Option<[u8; 8]>) -> bool ne
     command(mut out, BEGIN, REQUEST, 0, 10, [])
     command(mut out, if target is .Some(_) { ADD } else { DELETE }, if target is .Some(_) { REQUEST | ACKNOWLEDGE | CREATE } else { REQUEST | ACKNOWLEDGE }, INET.to_u8(), 0, body)
     command(mut out, END, REQUEST, 0, 10, [])
-    if (Linux.send(s.rules, out, 0) ?? 0) != out.len().to_i64() { return false }
+    out
+}
+
+priv fn Routes.element(s: Routes, port: u16, target: Option<[u8; 8]>) -> bool needs { Linux } {
+    let request = change(port, target)
+    if (Linux.send(s.rules, request, 0) ?? 0) != request.len().to_i64() { return false }
     let reply: [u8; 4096] = [0; 4096]
     let accepted = false
     while (try Linux.receive(s.rules, mut reply, DONTWAIT)) is .Ok(size) {

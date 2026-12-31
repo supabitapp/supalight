@@ -1,5 +1,5 @@
 #import "transport.h"
-#include "../guest/network.h"
+#include "network.h"
 #include <arpa/inet.h>
 #include <unistd.h>
 

@@ -4,7 +4,7 @@ Run Docker Engine in a small Linux VM on Apple silicon. Supalight serves a priva
 
 ## Try it
 
-Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.28, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to compile the kernel and assemble the guest. It also downloads a pinned LLVM archiver and linker, about 52 MB, to build the guest's Blood programs on the Mac against the C library of the guest's Alpine release. Once built, Supalight runs independently. The [benchmarks](bench/README.md) cover macOS 27.0 and 27.2.1.
+Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.28, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to compile the kernel and assemble the guest. It also downloads a pinned LLVM archiver and linker, about 52 MB, to build the guest's Blood program on the Mac against the C library of the guest's Alpine release. Once built, Supalight runs independently. The [benchmarks](bench/README.md) cover macOS 27.0 and 27.2.1.
 
 ```sh
 make
@@ -80,7 +80,7 @@ A first `stop --force` also starts a graceful shutdown. Only a later `.build/sup
 
 Blood manages the CLI, instance lock, data disk and sockets. It starts a separate worker that boots Linux through Apple's Virtualization framework. The worker is also a Blood program. Blood parses its settings, assembles the VM configuration and decides when the VM listens, sleeps and stops. Objective-C sources compiled into the worker keep Apple's objects, delegates and completion handlers. Only that worker loads the framework and has the virtualization entitlement. Keep `supalight`, `supalight-vm` and the `guest` directory together when moving a build. Each instance retains its own MAC address and releases its DHCP lease on normal shutdown.
 
-Docker API connections cross between the Mac and the guest over one framed stream each. The [stream package](stream) decides framing, credit, flow control and close ordering for both ends. It is Blood. The worker takes it as a package dependency. The [guest relay](guest/network.c) links the same package as a static library built for `aarch64-linux-musl`. Native code on each side keeps the sockets, the event loop and shutdown.
+Docker API connections cross between the Mac and the guest over one framed stream each. The [stream package](stream) decides framing, credit, flow control and close ordering for both ends. It is Blood. The worker takes it as a package dependency. So does the guest's [own program](guest), which is Blood as well. On the Mac, Objective-C keeps the sockets, the event loop and shutdown.
 
 The guest boots Supalight's [own Linux kernel](#kernel-maintenance). The read-only Alpine system runs Alpine's packaged `dockerd`, containerd shim and runc, unmodified, with [embedded containerd](https://docs.docker.com/engine/daemon/embedded-containerd/) and integrated BuildKit. This experimental Docker feature runs containerd in the daemon process. It keeps the containerd image store and omits the Kubernetes CRI service. The default OCI runtime is crun 1.32. Use `docker run --runtime=runc` to select runc.
 
