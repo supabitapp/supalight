@@ -96,7 +96,7 @@ def instance(cli):
     home = tempfile.mkdtemp(prefix="supalight-latency.", dir="/tmp")
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("SUPALIGHT_", "DOCKER_")) and key != "BUILDX_BUILDER"}
-    env["SUPALIGHT_HOME"] = home
+    env |= {"SUPALIGHT_HOME": home, "SUPALIGHT_CPUS": "4", "SUPALIGHT_MEMORY_MIB": "4096"}
     subprocess.run([cli, "start"], env=env, check=True)
     try:
         yield subprocess.check_output([cli, "socket"], env=env, text=True).strip()

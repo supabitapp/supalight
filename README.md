@@ -96,7 +96,7 @@ The Mac worker [follows the directories](host/share.m) that containers watch and
 
 Docker publishes TCP and UDP ports on the Mac at the address you give. `-p 8080:80` listens on every Mac interface over IPv4 and IPv6, so other machines on your network can reach it. `-p 127.0.0.1:8080:80` and `-p [::1]:8080:80` listen on loopback only. Any other Mac address listens on that address alone. Both fixed and dynamically allocated ports work. Try `docker run --rm -p 127.0.0.1:8080:80 nginx:alpine` with the instance's Docker socket selected.
 
-A port already in use, or an address the Mac does not have, fails container startup. The error names the address and port, as in `bind 127.0.0.1:8080 on the Mac: Address in use`. macOS lets another program hold a port on one address while Supalight takes the same port on every interface. The more specific listener then receives the traffic for its address.
+When you leave the Mac port to Docker, as in `-p 80`, it comes from 40000 to 60999. Other engines count up from 32768, so both can run at once. A port already in use, or an address the Mac does not have, fails container startup. The error names the address and port, as in `bind 127.0.0.1:8080 on the Mac: Address in use`. macOS lets another program hold a port on one address while Supalight takes the same port on every interface. The more specific listener then receives the traffic for its address.
 
 Ports below 1024 work on every interface, as in `-p 80:80`. macOS refuses them on one specific address without root, so `-p 127.0.0.1:80:80` fails with `Permission denied`. Supalight has no privileged helper. With the macOS firewall on, macOS decides whether `supalight-vm` may accept connections from other machines. We have not tested that prompt.
 
@@ -232,8 +232,8 @@ Set these before starting a stopped VM. Use the same home for each command that 
 | --- | --- | --- |
 | `SUPALIGHT_HOME` | `~/.supalight` | Private absolute directory for the disk, sockets, locks, and `machine.log`. Supalight creates it with mode 0700. |
 | `SUPALIGHT_HOST_PORTS` | `all` | Mac loopback TCP ports allowed through the gateway. Use `none` or a comma-separated list to restrict callbacks. |
-| `SUPALIGHT_CPUS` | `4` | Virtual CPU count |
-| `SUPALIGHT_MEMORY_MIB` | `4096` | Guest memory limit in MiB |
+| `SUPALIGHT_CPUS` | Every core | Virtual CPU count, at most 64 |
+| `SUPALIGHT_MEMORY_MIB` | Half the Mac's memory, at most `8192` | Guest memory limit in MiB |
 | `SUPALIGHT_IDLE_SECONDS` | `60` | Seconds to wait before checking for idle. Use `0` to keep the VM running. |
 | `SUPALIGHT_DISK_SYNC` | `fsync` | Use `full` to flush the drive's internal cache on guest sync requests. |
 
