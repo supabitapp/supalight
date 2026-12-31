@@ -136,10 +136,10 @@ priv fn State.has(s: State, target: Target) -> bool {
 pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
     if s.waiting() { return false }
     let .Some(reply) = parse(raw) else { return false }
+    let detail = purpose is .Logs { .. } | .Inspect { .. } | .Stats { .. }
+    if detail && s.detail_request() != .Some(purpose.clone()) { return false }
     s.engine = .Running
-    if purpose is .Logs { id } | .Inspect { id } | .Stats { id } {
-        if s.open != .Some(id.clone()) { return false }
-    } else if reply.status >= 400 {
+    if !detail && reply.status >= 400 {
         s.problem = problem(reply)
         return false
     }
@@ -149,6 +149,15 @@ pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
             if move list is .Some(found) {
                 s.containers = arranged(move found)
                 s.loaded = true
+                if s.open.is_some() && s.opened().is_none() {
+                    s.open = .None
+                    s.tab = .Logs
+                    s.logs.clear()
+                    s.info = InfoState {}
+                    s.stats = StatsState {}
+                    s.log_view = LogState {}
+                    s.files = FileState {}
+                }
             }
         }
         .Images => {

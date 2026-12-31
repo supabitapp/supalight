@@ -12,17 +12,18 @@ fn copy_pending(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs
     }
 }
 
-fn refresh_detail(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
-    let .Some(open) = s.open else { return }
-    let id = open.clone()
+fn State.detail_request(s: State) -> Option<Purpose> {
+    let .Some(c) = s.opened() else { return .None }
     match s.tab {
-        .Info => { let _ = call(mut s, .Inspect { id }) }
-        .Logs => { let _ = call(mut s, .Logs { id }) }
-        .Stats => {
-            if s.opened() is .Some(c) && c.running() { let _ = call(mut s, .Stats { id }) }
-        }
-        _ => {}
+        .Info => .Some(.Inspect { id: c.id.clone() })
+        .Logs => .Some(.Logs { id: c.id.clone() })
+        .Stats if c.running() => .Some(.Stats { id: c.id.clone() })
+        _ => .None
     }
+}
+
+fn refresh_detail(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+    if s.detail_request() is .Some(purpose) { let _ = call(mut s, move purpose) }
 }
 
 fn cancel_detail(mut s: State) needs { std.os.Libc, std.sys.Net } {
