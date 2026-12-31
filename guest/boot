@@ -57,13 +57,13 @@ if grep -qw supalight.rosetta /proc/cmdline; then
         rm -f "$socket"
         /rosetta/rosettad daemon "$cache" &
         echo $! >/run/rosettad.pid
-        for _ in $(seq 100); do
+        for _ in $(seq 1000); do
             if [ -S "$socket" ]; then
                 chmod 0666 "$socket"
                 cp /etc/rosetta.json /run/cdi/
                 break
             fi
-            sleep .01
+            sleep .001
         done
     fi
 fi
