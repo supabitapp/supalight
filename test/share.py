@@ -424,6 +424,7 @@ def main(cli, saves, singles, rounds):
         share = Path(share)
         for name in ("saves", "tree", "busy", "flood"):
             (share / name).mkdir()
+        subprocess.run([cli, "stop"], check=True, timeout=35)
         subprocess.run([cli, "start"], check=True, timeout=35)
         subprocess.run([Path(__file__).with_name("pull"), "linux/arm64", NODE], check=True)
         with contextlib.ExitStack() as cleanup:
