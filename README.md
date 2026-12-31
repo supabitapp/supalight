@@ -4,7 +4,7 @@ Run Docker Engine in a small Linux VM on Apple silicon. Supalight serves a priva
 
 ## Try it
 
-Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.28, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to compile the kernel and assemble the guest. It also downloads a pinned LLVM archiver, about 52 MB, to package the stream library for the guest. Once built, Supalight runs independently. The [benchmarks](bench/README.md) cover macOS 27.0 and 27.2.1.
+Use an Apple silicon Mac with the Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.28, and the Docker CLI with Buildx. The first build needs a working ARM64 Linux builder to compile the kernel and assemble the guest. It also downloads a pinned LLVM archiver and linker, about 52 MB, to build the guest's Blood programs on the Mac against the C library of the guest's Alpine release. Once built, Supalight runs independently. The [benchmarks](bench/README.md) cover macOS 27.0 and 27.2.1.
 
 ```sh
 make
@@ -90,7 +90,7 @@ Existing disks keep their format. Disks with fast commits enabled remain at risk
 
 The guest uses NAT for outbound traffic. The Docker API stays on Unix sockets and vsock.
 
-The Mac worker [follows the directories](host/share.m) that containers watch and sends changed paths to the guest over vsock. A small [Linux module](guest/refresh.c) looks each path up again, drops its cached pages and notifies its watchers. It leaves a file alone while a container has it open for writing. The module also lists the watched paths, which the guest sends to the Mac every second, and it notes the files containers change so that their own writes are not announced twice.
+The Mac worker [follows the directories](host/share.m) that containers watch and sends changed paths to the guest over vsock. A small [Linux module](guest/refresh.c) looks each path up again, drops its cached pages and notifies its watchers. It leaves a file alone while a container has it open for writing. The module also lists the watched paths, which a [Blood program](guest/share.blood) in the guest sends to the Mac every second, and it notes the files containers change so that their own writes are not announced twice.
 
 ## Networking
 

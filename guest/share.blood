@@ -1,0 +1,118 @@
+namespace supalight.guest.share
+
+priv const PORT: u32 = 2381
+priv const BATCH: u64 = 65536
+priv const CHECK: u64 = 1000000000
+priv const HOST: u32 = 2
+priv const ANY: u32 = 0xffffffff
+priv const VSOCK: u16 = 40
+priv const STREAM: i32 = 1
+priv const CLOEXEC: i32 = 0x80000
+priv const READ_WRITE: i32 = 2
+priv const READABLE: i16 = 1
+
+@derive(Copy)
+@repr(C)
+priv struct Address {
+    family: u16 = VSOCK
+    reserved: u16 = 0
+    port: u32 = 0
+    cid: u32 = 0
+    flags: u8 = 0
+    zero: [u8; 3] = [0; 3]
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Wait { fd: i32, events: i16, ready: i16 }
+
+priv extern service Linux {
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, address: Address, size: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn accept(fd: i32, mut peer: Address, mut size: u32, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
+    fn poll(mut wait: Wait, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn read(fd: i32, mut data: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, data: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+priv fn moved(move result: Result<i64, std.os.Errno>) -> Option<u64> {
+    match result {
+        .Ok(count) => if count > 0 { .Some(count.to_u64()) } else { .None },
+        .Err(error) => if error.code == std.os.EINTR { .Some(0) } else { .None },
+    }
+}
+
+priv fn receive(fd: i32, mut data: [u8]) -> Option<()> needs { Linux } {
+    let at: u64 = 0
+    while at < data.len() { at = at + moved(try Linux.read(fd, mut data[at..]))? }
+    .Some(())
+}
+
+priv fn send(fd: i32, data: [u8]) -> Option<()> needs { Linux } {
+    let at: u64 = 0
+    while at < data.len() { at = at + moved(try Linux.write(fd, data[at..]))? }
+    .Some(())
+}
+
+priv fn ask(host: i32, device: i32, mut batch: [u8]) -> Option<()> needs { Linux } {
+    loop {
+        let size = (Linux.read(device, mut batch) ?? 0).to_u64()
+        let header: [u8; 4] = [0; 4]
+        std.bytes.store_u32_be_slice(mut header, 0, size.to_u32())
+        send(host, header)?
+        if size == 0 { return .Some(()) }
+        send(host, batch[0..size])?
+    }
+}
+
+priv fn serve(host: i32, device: i32, mut batch: [u8]) -> Option<()> needs { Linux, std.sys.Clock, std.sys.Stdio } {
+    let wire = Wait { fd: host, events: READABLE, ready: 0 }
+    let next = std.sys.Clock.now()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= next {
+            ask(host, device, mut batch)?
+            next = std.sys.Clock.now() + CHECK
+            continue
+        }
+        let ready = Linux.poll(mut wire, 1, ((next - now + 999999) / 1000000).to_i32()) catch {
+            error => if error.code == std.os.EINTR { 0 } else { return .None },
+        }
+        if ready == 0 { continue }
+        let header: [u8; 4] = [0; 4]
+        receive(host, mut header)?
+        let size = std.bytes.load_u32_be(header, 0).to_u64()
+        if size == 0 || size > BATCH { return .None }
+        receive(host, mut batch[0..size])?
+        if (try Linux.write(device, batch[0..size])) is .Err(error) {
+            std.sys.Stdio.eprintln("refresh shared paths: ${error.message()}")
+        }
+    }
+}
+
+priv fn listen() needs { Linux, std.sys.Clock, std.sys.Stdio } fails { std.os.Errno } {
+    let device = Linux.open(c"/dev/refresh", READ_WRITE | CLOEXEC)?
+    let listener = Linux.socket(VSOCK.to_i32(), STREAM | CLOEXEC, 0)?
+    let _ = Linux.bind(listener, Address { port: PORT, cid: ANY }, 16)?
+    let _ = Linux.listen(listener, 1)?
+    let batch = std.bytes.Bytes.zeroed(BATCH)
+    loop {
+        let peer = Address {}
+        let size: u32 = 16
+        let host = Linux.accept(listener, mut peer, mut size, CLOEXEC) catch {
+            error => if error.code == std.os.EINTR { continue } else { fail error },
+        }
+        if peer.cid == HOST { let _ = serve(host, device, mut batch.slice_mut(0, BATCH)) }
+        let _ = Linux.close(host)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Linux } {
+        listen() catch { error => std.sys.Stdio.eprintln("share changes: ${error.message()}") }
+        1
+    }
+}

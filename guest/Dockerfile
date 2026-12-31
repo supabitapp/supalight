@@ -16,14 +16,20 @@ RUN tar -xJf /linux.tar.xz --strip-components=1 && \
 COPY Kbuild flow.c refresh.c share.h /src/
 RUN make -s M=/src modules && strip --strip-debug /src/*.ko
 
+FROM base AS musl
+RUN apk add --no-cache gcc musl-dev && mkdir -p /out/usr/lib/aarch64-linux-musl && cd /usr/lib/gcc/*/* && \
+    cp /usr/lib/crt1.o /usr/lib/crti.o /usr/lib/crtn.o /usr/lib/libc.a /usr/lib/libm.a \
+        crtbeginT.o crtend.o libgcc.a libgcc_eh.a /out/usr/lib/aarch64-linux-musl/
+
+FROM scratch AS sysroot
+COPY --from=musl /out/ /
+
 FROM base AS network
 RUN apk add --no-cache gcc musl-dev linux-headers libevent-dev nftables-dev json-c-dev
 COPY --from=stream stream.h stream_abi.h io.c /
 COPY --from=blood libstream.a /
 COPY network.c network.h datagram.c routes.c /
 RUN cc -Os -std=c17 -Wall -Wextra -Werror -s -Wl,--gc-sections /network.c /datagram.c /routes.c /io.c /libstream.a -levent_core -lnftables -ljson-c -o /network
-COPY share.c share.h /
-RUN cc -Os -std=c17 -Wall -Wextra -Werror -s /share.c -o /share
 
 FROM base AS system
 RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs ca-certificates curl jq libevent
@@ -33,7 +39,7 @@ COPY --from=kernel /boot/ /boot/
 COPY --from=kernel /lib/modules/ /lib/modules/
 COPY --from=kernel /src/flow.ko /src/refresh.ko /lib/
 COPY --from=network /network /sbin/network
-COPY --from=network /share /sbin/share
+COPY --from=programs --chmod=755 share /sbin/share
 COPY inittab rosetta.json /etc/
 COPY --chmod=755 boot shutdown lease idle /sbin/
 
