@@ -29,8 +29,6 @@ The Files tab also works with stopped containers and images without a shell. In 
 
 ## Projects and resources
 
-These controls are available when you [build from source](development.md#build). The 0.2.0 download includes the five container tabs above.
-
 - **Containers** → click a Compose project name. Start or stop its services, open a container, or choose **Combined logs** to follow messages from multiple services in time order. Each line identifies its source.
 - **Images** → click an image to see its configuration and layers. **History** shows the build steps. **Run** creates a container using the image’s default command. Leave the name blank for an automatic name. To publish a TCP port on this Mac only, choose a Mac port from 1024 to 65535 and enter the port the server listens on inside the container.
 - **Volumes** → open a volume, then choose **Browse files**. You can preview text files up to 1 MB and download individual files, even if no container uses the volume. Supalight mounts the volume read-only in a temporary container without network access.

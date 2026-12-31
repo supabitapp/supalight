@@ -10,7 +10,7 @@ Drag Supalight to Applications and open it there. Requires macOS 15 or later.
 
 Open a container to inspect its configuration, follow logs, run a shell, edit files or watch resource usage. Press **⌘F** to search the current list or logs.
 
-[Build from source](./docs/development.md#build) to try the [project dashboard, image and volume browsers, network controls and disk cleanup](./docs/usage.md#projects-and-resources).
+The app also includes a [project dashboard, image and volume browsers, network controls and disk cleanup](./docs/usage.md#projects-and-resources).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/stats-dark.png">
