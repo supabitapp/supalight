@@ -1,0 +1,78 @@
+namespace supalight.app
+
+priv const STEP_LONGEST: u64 = 4000
+
+@derive(std.Json)
+pub struct BuildStep {
+    @std.Json(rename: "CreatedBy") command: str = ""
+    @std.Json(rename: "Comment") comment: str = ""
+    @std.Json(rename: "Size") size: i64 = 0
+    @std.Json(rename: "Created") created: i64 = 0
+}
+
+pub struct StepText { verb: str, body: str }
+
+priv fn after(text: str, prefix: str) -> str { text[prefix.len()..text.len()].trim() }
+
+priv fn step_lines(text: str) -> str {
+    let whole = text.len() <= STEP_LONGEST
+    let kept = if whole { text.clone() } else { text[0..text.floor_char_boundary(STEP_LONGEST)].clone() }
+    let lines: Vec<str> = []
+    for line in kept.split("\n") {
+        for part in info_one_line(line).split("  ") { if part.trim() != "" { lines.push(part.trim()) } }
+    }
+    let shown = std.text.join(lines, "\n  ")
+    if whole { shown } else { "$shown…" }
+}
+
+priv fn shell_script(text: str) -> str {
+    if text.starts_with("/bin/sh -c ") { return after(text, "/bin/sh -c ") }
+    if text.starts_with("|") && text.contains(" /bin/sh -c ") {
+        let args = text.split(" /bin/sh -c ")[0].clone()
+        return after(text, "$args /bin/sh -c ")
+    }
+    text.clone()
+}
+
+pub fn BuildStep.text(step: BuildStep) -> StepText {
+    let raw = step.command.trim()
+    if raw.ends_with("# buildkit") { raw = raw[0..raw.len() - "# buildkit".len()].trim() }
+    if raw == "" {
+        let comment = step.comment.trim()
+        return StepText { verb: "Step", body: if comment == "" { "No command recorded" } else { step_lines(comment) } }
+    }
+    let legacy = "/bin/sh -c #(nop)"
+    if raw.starts_with(legacy) { raw = after(raw, legacy) }
+    else if shell_script(raw) != raw { return StepText { verb: "RUN", body: step_lines(shell_script(raw)) } }
+    let verb = raw.split(" ")[0].clone()
+    let known = verb.len() > 1 && std.slice.all(std.bytes.of_str(verb), { b => b >= 'A' && b <= 'Z' })
+    if !known { return StepText { verb: "Step", body: step_lines(raw) } }
+    let rest = after(raw, verb)
+    StepText { verb: verb.clone(), body: step_lines(if verb == "RUN" { shell_script(rest) } else { rest }) }
+}
+
+fn image_history(s: State, l: Look, mut v: ui.View<Msg>, i: ImagePanel) {
+    let .Some(steps) = i.history else { return image_missing(s, l, mut v, i, .ImageHistory { id: i.id.clone() }, "history") }
+    if steps.is_empty() { return empty(l, mut v, "No history", "This image does not record how it was built.", "") }
+    v.scroll("history", ui.Box { pad: ui.Insets { left: PAD, top: 12.0, right: INFO_RIGHT, bottom: 16.0 }, ..ui.Box.fill() }) { mut v =>
+        words(mut v, "order", if steps.len() == 1 { "1 step" } else { "${steps.len()} steps, newest first" }, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
+        for n in 0..steps.len() {
+            if n > 0 { ui.kit.divider_h(mut v, "rule-$n", l.theme) }
+            history_step(s, l, mut v, steps[n], n)
+        }
+    }
+}
+
+priv fn history_step(s: State, l: Look, mut v: ui.View<Msg>, step: BuildStep, n: u64) {
+    let text = step.text()
+    v.col("$n", ui.Box { pad: ui.Insets { top: 6.0, bottom: 12.0 } }) { mut v =>
+        v.row("about", ui.Box { h: .Fixed { pt: ACTION }, gap: 10.0, align: .Center }) { mut v =>
+            words(mut v, "verb", text.verb, 12.0, ui.FACE_SEMIBOLD, l.t.text, .Hug)
+            words(mut v, "date", if step.created > 0 { age(step.created, s.now) } else { "" }, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
+            words(mut v, "size", bytes(step.size), 12.0, ui.FACE_REGULAR, if step.size > 0 { l.t.text } else { l.t.muted }, .Hug)
+            if step.command == "" { v.spacer("gap", .Fixed { pt: ACTION }, .Fixed { pt: ACTION }) }
+            else { icon_button(l, mut v, "copy", "Copy command", "doc.on.doc", .Copy { text: step.command.clone() }) }
+        }
+        if text.body != "" { words(mut v, "command", text.body, 11.5, ui.FACE_MONO, l.t.text, .Fill) }
+    }
+}

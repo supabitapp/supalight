@@ -1,0 +1,215 @@
+namespace supalight.app
+
+priv const IMAGE_ID: str = "sha256:0a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef"
+priv const IMAGE_LAYER: str = "sha256:e74975891812079bf71c870c65d949f23499399a9347ff0154c225fd8abdd498"
+priv const IMAGE_TAG: str = "registry.example.com/team/platform/service-with-a-long-name:2026.12.30-rc1"
+priv const IMAGE_INFO: str = r#"{"RepoTags":["registry.example.com/team/platform/service-with-a-long-name:2026.12.30-rc1"],"Architecture":"arm64","Variant":"v8","Os":"linux","Config":{"Entrypoint":["/start.sh"],"Cmd":["nginx","-g","daemon off;"],"WorkingDir":"","User":"","Env":["PATH=/usr/bin","TOKEN=one=two"],"ExposedPorts":{"8125/udp":{},"80/tcp":{}},"Volumes":null},"RootFS":{"Layers":["sha256:e74975891812079bf71c870c65d949f23499399a9347ff0154c225fd8abdd498"]}}"#
+
+priv fn image_open(page: ImagePage) -> State {
+    let s = preview.sample(true)
+    s.section = .Images
+    s.images = [Image { id: IMAGE_ID, tags: .Some([IMAGE_TAG]), created: 1799740800, size: 53100000 }]
+    s.image = .Some(ImagePanel { id: IMAGE_ID, title: IMAGE_TAG, size: 53100000, page })
+    s
+}
+
+priv fn image_loaded(page: ImagePage, info: str = IMAGE_INFO) -> State {
+    let s = image_open(page)
+    assert s.receive(.ImageInfo { id: IMAGE_ID }, preview.answer(info))
+    s
+}
+
+priv fn image_filled(s: State, name: str, host: str, guest: str) -> State {
+    let filled = s.clone()
+    if s.image is .Some(i) { filled.image = .Some(ImagePanel { name: name.clone(), host: host.clone(), guest: guest.clone(), ..i.clone() }) }
+    filled
+}
+
+priv fn image_id(path: str) -> ui.Id {
+    let id = ui.key("window").child("root").child("content")
+    for part in path.split("/") { id = id.child(part) }
+    id
+}
+
+priv fn image_waiting(s: State, purpose: Purpose) -> State {
+    let waiting = s.clone()
+    waiting.calls.push(Call { fd: -1, purpose: purpose.clone(), reply: std.bytes.Bytes.new() })
+    waiting
+}
+
+priv fn image_enter(s: State, field: str) -> Vec<Msg> {
+    let probe = Probe { s: s.clone(), sent: [] }
+    let scene = info_scene(s, 560.0)
+    scene.input_with(mut probe, .Focus { id: image_id("run/$field/value") }, paint, note)
+    scene.input_with(mut probe, .Key { key: .Enter }, paint, note)
+    let Probe { sent, .. } = move probe
+    sent
+}
+
+priv fn image_notes(s: State, name: str, host: str, guest: str) -> Vec<str> {
+    let filled = image_filled(s, name, host, guest)
+    let .Some(i) = filled.image else { return [] }
+    let said: Vec<str> = []
+    for n in filled.run_notes(i) {
+        let field = match n.field { .Name => "name", .Host => "host", .Guest => "guest", .Network => "network" }
+        said.push(if n.wrong { "$field wrong" } else { "$field unfinished" })
+    }
+    said
+}
+
+priv fn image_body(s: State, name: str, host: str, guest: str) -> str {
+    let filled = image_filled(s, name, host, guest)
+    let .Some(i) = filled.image else { return "" }
+    i.create().request()
+}
+
+test "running an image keeps its own command and publishes nothing by default" {
+    let sent = image_body(image_loaded(.Run), "", "", "")
+    let body = "{\"Image\":\"$IMAGE_TAG\",\"ExposedPorts\":{},\"HostConfig\":{\"PortBindings\":{}}}"
+    assert sent == "POST /containers/create HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+test "a published port listens on loopback only" {
+    let sent = image_body(image_loaded(.Run), "edge", "8080", "3000")
+    assert sent.starts_with("POST /containers/create?name=edge HTTP/1.0\r\n")
+    assert sent.ends_with(r#""ExposedPorts":{"3000/tcp":{}},"HostConfig":{"PortBindings":{"3000/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}}}"#)
+}
+
+test "an untagged image runs by its ID" {
+    let s = image_open(.Run)
+    s.image = .Some(ImagePanel { id: IMAGE_ID, title: short(IMAGE_ID), size: 1 })
+    assert image_body(s, "", "", "").contains("\"Image\":\"$IMAGE_ID\"")
+}
+
+test "the container port defaults to the only TCP port the image exposes" {
+    let s = image_loaded(.Run)
+    assert image_notes(s, "", "9000", "").is_empty()
+    assert image_body(s, "", "9000", "").contains(r#""80/tcp":[{"HostIp":"127.0.0.1","HostPort":"9000"}]"#)
+    let several = image_loaded(.Run, IMAGE_INFO.replace(r#""8125/udp""#, r#""443/tcp""#))
+    assert image_notes(several, "", "9000", "") == ["guest unfinished"]
+    assert image_notes(image_open(.Run), "", "9000", "") == ["guest unfinished"]
+}
+
+test "each form mistake is reported on its own field" {
+    let s = image_loaded(.Run)
+    assert image_notes(s, "", "", "").is_empty()
+    assert image_notes(s, "web-2.test_a", "1024", "1").is_empty()
+    assert image_notes(s, "", "65535", "65535").is_empty()
+    assert image_notes(s, "w", "", "") == ["name unfinished"]
+    assert image_notes(s, "", "", "80") == ["host unfinished"]
+    assert image_notes(s, "", "80", "80") == ["host unfinished"]
+    for name in ["-web", "my web", "web/1", "wéb", "é"] { assert image_notes(s, name, "", "") == ["name wrong"] }
+    for port in ["0", "09000", "80a", "+9000", " 9000", "65536", "99999999999"] {
+        assert image_notes(s, "", port, "80") == ["host wrong"]
+        assert image_notes(s, "", "9000", port) == ["guest wrong"]
+    }
+    assert image_notes(s, "my web", "80a", "0") == ["name wrong", "host wrong", "guest wrong"]
+}
+
+test "names and Mac ports that other containers use are refused before Docker is asked" {
+    let s = image_loaded(.Run)
+    assert image_notes(s, "redis-cache", "", "") == ["name wrong"]
+    assert image_notes(s, "", "8080", "80") == ["host wrong"]
+    assert image_notes(s, "", "5432", "80") == ["host wrong"]
+    for n in 0..s.containers.len() { s.containers[n].state = "exited" }
+    assert image_notes(s, "", "8080", "80").is_empty()
+}
+
+test "the button and Enter run the image only when the form is ready" {
+    let s = image_loaded(.Run)
+    let button = image_id("run/actions/start")
+    let ready = image_filled(s, "edge", "9000", "80")
+    let sent = info_press(ready, button)
+    assert sent.len() == 1 && sent[0] is .RunImage
+    for field in ["Container name", "Mac port", "Container port"] {
+        let entered = image_enter(ready, field)
+        assert entered.len() == 1 && entered[0] is .RunImage
+    }
+    let unready = image_filled(s, "edge", "9000", "0")
+    assert info_press(unready, button).is_empty() && image_enter(unready, "Mac port").is_empty()
+    assert info_press(image_waiting(ready, .CreateContainer { path: "", body: "" }), button).is_empty()
+}
+
+test "form fields are announced by their label" {
+    let spoken = info_scene(image_loaded(.Run), 560.0).a11y.speak(image_id("run/Mac port/value"))
+    assert spoken.contains("Mac port")
+}
+
+test "an image without a default command cannot be run" {
+    let s = image_loaded(.Run, r#"{"Config":{"Entrypoint":null,"Cmd":null}}"#)
+    assert s.image is .Some(i) && i.issue() != ""
+    assert info_scene(s, 560.0).rect_of(image_id("run/actions/start")).is_none()
+}
+
+test "a tag that moved to another image is not run from the old one" {
+    let s = image_loaded(.Run)
+    s.images[0].tags = .None
+    let sent = info_press(s, image_id("empty/action"))
+    assert sent.len() == 1 && sent[0] is .Back
+}
+
+test "a request that ended without an answer can be tried again" {
+    for (page, purpose) in [(ImagePage.Details, Purpose.ImageInfo { id: IMAGE_ID }), (ImagePage.History, Purpose.ImageHistory { id: IMAGE_ID })] {
+        let s = image_open(page)
+        assert info_press(image_waiting(s, purpose), image_id("empty/action")).is_empty()
+        let sent = info_press(s, image_id("empty/action"))
+        assert sent.len() == 1 && sent[0] is .Image { id, page: again } && id == IMAGE_ID && again == page
+    }
+}
+
+test "details show shortened values and copy whole ones" {
+    let s = image_loaded(.Details)
+    for (row, whole) in [("image/0", IMAGE_TAG), ("image/1", IMAGE_ID), ("starts/1", "nginx -g 'daemon off;'"), ("environment/1", "one=two"), ("layers/0", IMAGE_LAYER)] {
+        let sent = info_press(s, image_id("details/sections/$row/copy"))
+        assert sent.len() == 1 && sent[0] is .Copy { text } && text == whole
+    }
+    let scene = info_scene(s, 2000.0)
+    assert scene.a11y.speak(image_id("details/sections/image/2/value/text")).contains("linux/arm64/v8")
+    assert scene.a11y.speak(image_id("details/sections/environment/1/value/text")).contains("Hidden")
+}
+
+test "build steps read like the Dockerfile that made them" {
+    let cases: [(str, str, str); 12] = [
+        ("CMD [\"nginx\" \"-g\" \"daemon off;\"]", "CMD", "[\"nginx\" \"-g\" \"daemon off;\"]")
+        ("COPY a.sh /bin # buildkit", "COPY", "a.sh /bin")
+        ("RUN /bin/sh -c apk add curl # buildkit", "RUN", "apk add curl")
+        ("RUN |1 V=3 /bin/sh -c apk add curl # buildkit", "RUN", "apk add curl")
+        ("|2 A=1 B=2 /bin/sh -c echo hi", "RUN", "echo hi")
+        ("/bin/sh -c echo hi", "RUN", "echo hi")
+        ("/bin/sh -c echo a; /bin/sh -c echo b", "RUN", "echo a; /bin/sh -c echo b")
+        ("/bin/sh -c #(nop)  ENV A=1", "ENV", "A=1")
+        ("/bin/sh -c #(nop) WORKDIR /app", "WORKDIR", "/app")
+        ("RUN /bin/sh -c set -eux; \tapk add curl; \t\trm -rf /tmp/* # buildkit", "RUN", "set -eux;\n  apk add curl;\n  rm -rf /tmp/*")
+        ("RUN /bin/sh -c cat <<EOF\none\u{1b}[31m\nEOF # buildkit", "RUN", "cat <<EOF\n  one [31m\n  EOF")
+        ("bazel build ...", "Step", "bazel build ...")
+    ]
+    for (command, verb, body) in cases {
+        let text = BuildStep { command: command.clone() }.text()
+        assert text.verb == verb && text.body == body
+    }
+    assert BuildStep { comment: "Imported from -" }.text().body == "Imported from -"
+    assert BuildStep {}.text().body != ""
+}
+
+test "a very long build step is cut for display but copied whole" {
+    let command = "RUN echo é${"0123456789é".repeat(1000)}"
+    let step = BuildStep { command: command.clone() }
+    assert step.text().body.len() < 5000 && step.text().body.ends_with("…")
+    let s = image_open(.History)
+    s.receive(.ImageHistory { id: IMAGE_ID }, preview.answer("[${std.json.encode(step)}]"))
+    let sent = info_press(s, image_id("history/0/about/copy"))
+    assert sent.len() == 1 && sent[0] is .Copy { text } && text == command
+}
+
+test "image pages fit the smallest window" {
+    let s = image_loaded(.Run)
+    s.receive(.ImageHistory { id: IMAGE_ID }, preview.answer(r#"[{"CreatedBy":"RUN /bin/sh -c KEY=e09fa32f0a0eab2b879ccbbc4d0e4fb9751486eedda75e35fac65802cc9faa266425edf83e261137a2f4d16281ce2c1a5f4502930fe75154723da014214f0655","Size":43500000,"Created":1799740800}]"#))
+    for (page, last) in [(ImagePage.Details, "details/sections/image/0/copy"), (ImagePage.History, "history/0/about/copy"), (ImagePage.History, "history/0/command"), (ImagePage.Run, "run/Command/copy"), (ImagePage.Run, "run/Mac port/value")] {
+        if s.image is .Some(i) { s.image = .Some(ImagePanel { page, ..i.clone() }) }
+        let scene = info_scene(s, 360.0)
+        for path in ["top/size", last.clone()] {
+            let .Some(rect) = scene.rect_of(image_id(path)) else { fail std.NotFound {} }
+            assert rect.w > 0.0 && rect.x > SIDEBAR && rect.x + rect.w <= 620.0
+        }
+    }
+}

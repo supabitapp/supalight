@@ -1,0 +1,157 @@
+namespace supalight.app
+
+priv const FIRST_MAC_PORT: u32 = 1024
+
+@derive(std.Json)
+struct CreatedContainer { @std.Json(rename: "Id") id: str }
+
+@derive(std.Json)
+priv struct NewBinding {
+    @std.Json(rename: "HostIp") ip: str
+    @std.Json(rename: "HostPort") port: str
+}
+
+@derive(std.Json)
+priv struct NewHost { @std.Json(rename: "PortBindings") ports: Map<str, Vec<NewBinding>> }
+
+@derive(std.Json)
+priv struct NewContainer {
+    @std.Json(rename: "Image") image: str
+    @std.Json(rename: "ExposedPorts") exposed: Map<str, InspectExposed>
+    @std.Json(rename: "HostConfig") host: NewHost
+}
+
+pub struct FormNote { field: InputField, text: str, wrong: bool = false }
+
+priv struct FormRow { field: InputField, label: str, value: str, hint: str, help: str = "" }
+
+priv fn port_number(text: str) -> u32 {
+    let n = std.num.parse_u32(text) ?? 0
+    if n <= 65535 && "$n" == text { n } else { 0 }
+}
+
+priv fn ImagePanel.command(i: ImagePanel) -> Option<str> {
+    let .Some(info) = i.info else { return .None }
+    let cfg = info.config.clone() ?? ImageConfig {}
+    let args = cfg.entry.clone() ?? []
+    for arg in cfg.cmd ?? [] { args.push(arg.clone()) }
+    .Some(quoted_words(args))
+}
+
+priv fn ImagePanel.exposed(i: ImagePanel) -> Vec<u64> {
+    let .Some(info) = i.info else { return [] }
+    let .Some(cfg) = info.config else { return [] }
+    let ports = [info_number(name.split("/")[0]) for name in (cfg.ports.clone() ?? Map.new()).keys() if name.ends_with("/tcp")]
+    ports.retain({ port => port != 0 })
+    ports.sort()
+    ports
+}
+
+priv fn ImagePanel.inner(i: ImagePanel) -> str {
+    let exposed = i.exposed()
+    if i.guest == "" && i.host != "" && exposed.len() == 1 { "${exposed[0]}" } else { i.guest.clone() }
+}
+
+fn ImagePanel.notes(i: ImagePanel) -> Vec<FormNote> {
+    let notes: Vec<FormNote> = []
+    if i.name != "" {
+        if !valid_name(i.name[0..i.name.floor_char_boundary(1)]) {
+            notes.push(FormNote { field: .Name, text: "Start with a letter or number.", wrong: true })
+        } else if i.name.len() > 255 {
+            notes.push(FormNote { field: .Name, text: "Use 255 characters or fewer.", wrong: true })
+        } else if !valid_name(i.name) {
+            notes.push(FormNote { field: .Name, text: "Use letters, numbers, dots, hyphens and underscores.", wrong: true })
+        } else if i.name.len() < 2 {
+            notes.push(FormNote { field: .Name, text: "Use at least two characters." })
+        }
+    }
+    let inner = i.inner()
+    if i.host == "" && inner == "" { return notes }
+    let port = port_number(i.host)
+    if i.host == "" {
+        notes.push(FormNote { field: .Host, text: "Enter a Mac port to forward from." })
+    } else if port < FIRST_MAC_PORT {
+        notes.push(FormNote { field: .Host, text: "Use a port from 1024 to 65535. macOS reserves lower ports.", wrong: port == 0 })
+    }
+    if inner == "" {
+        notes.push(FormNote { field: .Guest, text: "Enter the port the app listens on." })
+    } else if port_number(inner) == 0 {
+        notes.push(FormNote { field: .Guest, text: "Use a port from 1 to 65535.", wrong: true })
+    }
+    notes
+}
+
+fn ImagePanel.issue(i: ImagePanel) -> str {
+    if i.command() == .Some("") { return "This image has no default command." }
+    let notes = i.notes()
+    if notes.is_empty() { "" } else { notes[0].text.clone() }
+}
+
+fn ImagePanel.create(i: ImagePanel) -> Purpose {
+    let exposed: Map<str, InspectExposed> = Map.new()
+    let ports: Map<str, Vec<NewBinding>> = Map.new()
+    if i.host != "" {
+        let port = "${i.inner()}/tcp"
+        exposed.insert(port.clone(), InspectExposed {})
+        ports.insert(move port, [NewBinding { ip: "127.0.0.1", port: i.host.clone() }])
+    }
+    let image = if i.title == short(i.id) { i.id.clone() } else { i.title.clone() }
+    .CreateContainer {
+        path: if i.name == "" { "/containers/create" } else { "/containers/create?name=${i.name}" }
+        body: std.json.encode(NewContainer { image: move image, exposed: move exposed, host: NewHost { ports: move ports } })
+    }
+}
+
+fn State.creating(s: State) -> bool { std.slice.any(s.calls, { c => c.purpose is .CreateContainer { .. } }) }
+
+fn State.still_tagged(s: State, i: ImagePanel) -> bool {
+    i.title == short(i.id) || std.slice.any(s.images, { image => image.id == i.id && image.tags is .Some(tags) && tags.contains(i.title) })
+}
+
+fn State.run_notes(s: State, i: ImagePanel) -> Vec<FormNote> {
+    let notes = i.notes()
+    for c in s.containers {
+        if i.name != "" && c.name() == i.name { notes.push(FormNote { field: .Name, text: "Another container has this name.", wrong: true }) }
+        let taken = c.published()
+        if c.running() && (taken.contains("localhost:${i.host}") || taken.contains("127.0.0.1:${i.host}")) {
+            notes.push(FormNote { field: .Host, text: "${c.name()} already uses this port.", wrong: true })
+        }
+    }
+    notes
+}
+
+priv fn form_field(l: Look, mut v: ui.View<Msg>, notes: [FormNote], row: FormRow) {
+    let at = std.slice.find_index(notes, { n => n.field == row.field })
+    let note = match at { .Some(n) => notes[n].clone(), .None => FormNote { field: row.field, text: row.help.clone() } }
+    resource_field(l, mut v, row.field, row.label, row.value, row.hint, if note.wrong { .Wrong } else if notes.is_empty() { .Ready } else { .Blocked })
+    v.row("${row.label} note", ui.Box { min_h: 28.0, max_w: FORM_WIDEST, pad: ui.Insets { left: FORM_LABEL + FORM_GAP, top: 5.0, bottom: 8.0 } }) { mut v =>
+        words(mut v, "text", note.text, 12.0, ui.FACE_REGULAR, if note.wrong { l.danger } else { l.t.muted }, .Fill)
+        if at.is_some() { v.describe_live_polite() }
+    }
+}
+
+fn image_run(s: State, l: Look, mut v: ui.View<Msg>, i: ImagePanel) {
+    if !s.still_tagged(i) { return empty(l, mut v, "This image lost its tag", "Another build or pull may have replaced it. Open the current one from the list.", "Back to images", .Back) }
+    let command = i.command()
+    if command == .Some("") { return empty(l, mut v, "This image has no default command", "Run it from Terminal and name the command to start.", "") }
+    let notes = s.run_notes(i)
+    let exposed = i.exposed()
+    let listed = std.text.join(["$port" for port in exposed], ", ")
+    let inner = i.inner()
+    v.scroll("run", ui.Box { pad: ui.Insets.all(PAD), ..ui.Box.fill() }) { mut v =>
+        form_field(l, mut v, notes, FormRow { field: .Name, label: "Container name", value: i.name.clone(), hint: "Automatic" })
+        form_field(l, mut v, notes, FormRow {
+            field: .Host, label: "Mac port", value: i.host.clone(), hint: "Optional"
+            help: if i.host == "" { "Only this Mac can connect to it." } else { "Forwards 127.0.0.1:${i.host} to port $inner in the container." }
+        })
+        form_field(l, mut v, notes, FormRow {
+            field: .Guest, label: "Container port", value: i.guest.clone(), hint: if exposed.len() == 1 { listed.clone() } else { "Optional" }
+            help: if exposed.is_empty() { "" } else if exposed.len() == 1 { "The image exposes port $listed." } else { "The image exposes ports $listed." }
+        })
+        if command is .Some(text) { resource_line(l, mut v, "Command", text) } else { v.spacer("command", .Fill, .Fixed { pt: ACTION }) }
+        v.row("actions", ui.Box { pad: ui.Insets { left: FORM_LABEL + FORM_GAP, top: 16.0 } }) { mut v =>
+            let busy = s.creating()
+            ui.kit.button(mut v, "start", if busy { "Starting container…" } else { "Run container" }, ui.kit.ButtonStyle { disabled: busy || !notes.is_empty() }, l.theme, .RunImage)
+        }
+    }
+}

@@ -1,11 +1,18 @@
 namespace supalight.app
 
+priv const FORM_LABEL: f32 = 116.0
+priv const FORM_GAP: f32 = 12.0
+priv const FORM_WIDEST: f32 = 480.0
+
 @derive(std.Json)
 pub struct ImageConfig {
     @std.Json(rename: "Entrypoint") entry: Option<Vec<str>> = .None
     @std.Json(rename: "Cmd") cmd: Option<Vec<str>> = .None
     @std.Json(rename: "WorkingDir") dir: str = ""
     @std.Json(rename: "User") user: str = ""
+    @std.Json(rename: "Env") env: Option<Vec<str>> = .None
+    @std.Json(rename: "ExposedPorts") ports: Option<Map<str, InspectExposed>> = .None
+    @std.Json(rename: "Volumes") volumes: Option<Map<str, InspectExposed>> = .None
 }
 
 @derive(std.Json)
@@ -13,24 +20,17 @@ pub struct ImageRoot { @std.Json(rename: "Layers") layers: Option<Vec<str>> = .N
 
 @derive(std.Json)
 pub struct ImageInfo {
+    @std.Json(rename: "RepoTags") tags: Option<Vec<str>> = .None
     @std.Json(rename: "Architecture") arch: str = ""
+    @std.Json(rename: "Variant") variant: str = ""
     @std.Json(rename: "Os") os: str = ""
     @std.Json(rename: "Config") config: Option<ImageConfig> = .None
     @std.Json(rename: "RootFS") root: Option<ImageRoot> = .None
 }
 
-@derive(std.Json)
-pub struct BuildStep {
-    @std.Json(rename: "CreatedBy") command: str = ""
-    @std.Json(rename: "Size") size: i64 = 0
-    @std.Json(rename: "Created") created: i64 = 0
-}
-
-@derive(std.Json)
-struct CreatedContainer { @std.Json(rename: "Id") id: str }
-
 @derive(Copy, Eq) pub enum ImagePage { Details, History, Run }
 @derive(Copy, Eq) pub enum InputField { Name, Host, Guest, Network }
+@derive(Copy, Eq) pub enum FieldState { Ready, Blocked, Wrong }
 
 pub struct ImagePanel {
     id: str
@@ -44,26 +44,32 @@ pub struct ImagePanel {
     guest: str = ""
 }
 
-fn resource_field(l: Look, mut v: ui.View<Msg>, field: InputField, label: str, value: str, hint: str) {
-    v.row(label, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
-        words(mut v, "name", label, 12.0, ui.FACE_MEDIUM, l.t.text, .Fixed { pt: 116.0 })
+fn resource_field(l: Look, mut v: ui.View<Msg>, field: InputField, label: str, value: str, hint: str, state: FieldState = .Ready) {
+    v.row(label, ui.Box { align: .Center, gap: FORM_GAP, max_w: FORM_WIDEST }) { mut v =>
+        words(mut v, "name", label, 12.0, ui.FACE_MEDIUM, l.t.text, .Fixed { pt: FORM_LABEL })
         let st = v.style(ui.Style {
             font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-            radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), bg: .Some(l.t.surface)
-            border: .Some(l.t.border), border_w: 1.0, color: .Some(if value == "" { l.t.muted } else { l.t.text })
+            radius: 6.0
+            pad: ui.Insets.xy(8.0, 0.0)
+            bg: .Some(l.t.surface)
+            border: .Some(if state == .Wrong { l.danger } else { l.t.border })
+            border_w: 1.0
+            color: .Some(if value == "" { l.t.muted } else { l.t.text })
+            caret_ink: .Some(l.t.text)
         })
         v.field("value", hint, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: st }) { move text => .Input { field, text: move text } }
+        v.describe_label(label)
+        if state == .Ready { v.on_key(ui.KeyIn.Enter, ui.Mods {}, if field == .Network { .AddNetwork } else { .RunImage }) }
     }
 }
 
 fn resource_line(l: Look, mut v: ui.View<Msg>, label: str, text: str) {
-    let font = ui.Font.sized(12.0, ui.FACE_MONO)
-    let room = v.width() - SIDEBAR - 212.0
-    let value = clipped(mut v, text, font, room)
-    v.row(label, ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        words(mut v, "name", label, 12.0, ui.FACE_REGULAR, l.t.muted, .Fixed { pt: 116.0 })
-        words(mut v, "value", value, 12.0, ui.FACE_MONO, l.t.text, .Fill)
-        v.describe_label(text)
+    let room = v.width() - SIDEBAR - 1.0 - PAD * 2.0 - FORM_LABEL - FORM_GAP * 2.0 - ACTION
+    let value = info_fitted(mut v, info_one_line(text), INFO_CODE, room)
+    v.row(label, ui.Box { gap: FORM_GAP, align: .Center }) { mut v =>
+        words(mut v, "name", label, 12.0, ui.FACE_REGULAR, l.t.muted, .Fixed { pt: FORM_LABEL })
+        words(mut v, "value", value, 11.5, ui.FACE_MONO, l.t.text, .Fill)
+        if value != text { v.describe_label(text) }
         icon_button(l, mut v, "copy", "Copy $label", "doc.on.doc", .Copy { text: text.clone() })
     }
 }
@@ -78,36 +84,83 @@ fn valid_name(name: str) -> bool {
     true
 }
 
-priv fn port_number(text: str) -> bool {
-    let n = std.num.parse_u32(text) ?? 0
-    n > 0 && n <= 65535 && "$n" == text
+fn post_json(path: str, body: str) -> str {
+    "POST $path HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
 }
 
-fn ImagePanel.issue(i: ImagePanel) -> str {
-    if i.name != "" && !valid_name(i.name) { return "Start the name with a letter or number. Use letters, numbers, dots, hyphens or underscores." }
-    if i.host != "" || i.guest != "" {
-        if !port_number(i.host) || !port_number(i.guest) { return "Enter both TCP ports from 1 to 65535." }
+fn quoted_words(args: [str]) -> str { std.text.join([info_quoted(arg) for arg in args], " ") }
+
+priv fn ImagePanel.sections(i: ImagePanel, info: ImageInfo) -> Vec<InfoSection> {
+    let cfg = info.config.clone() ?? ImageConfig {}
+    let about: Vec<InfoRow> = [info_code("Tag", tag) for tag in info.tags ?? [] if tag != "<none>:<none>"]
+    about.push(InfoRow { label: "ID", value: .Code { text: short(i.id) }, copy: .Some(i.id.clone()) })
+    let platform = [part.clone() for part in [info.os.clone(), info.arch.clone(), info.variant.clone()] if part != ""]
+    if !platform.is_empty() { about.push(InfoRow { label: "Platform", value: .Text { text: std.text.join(platform, "/") } }) }
+
+    let entry = cfg.entry.clone() ?? []
+    let cmd = cfg.cmd.clone() ?? []
+    let starts: Vec<InfoRow> = []
+    if !entry.is_empty() { starts.push(info_code("Entrypoint", quoted_words(entry))) }
+    if !cmd.is_empty() { starts.push(info_code("Command", quoted_words(cmd))) }
+    if entry.is_empty() && cmd.is_empty() { starts.push(InfoRow { label: "Command", value: .Quiet { text: "None" } }) }
+    if cfg.dir != "" { starts.push(info_code("Working folder", cfg.dir)) }
+    starts.push(if cfg.user == "" { InfoRow { label: "User", value: .Quiet { text: "root" } } } else { info_code("User", cfg.user) })
+    let ports = (cfg.ports.clone() ?? Map.new()).keys()
+    ports.sort_by({ (a: str, b: str) -> std.Ordering => info_port_order(a).cmp(info_port_order(b)) })
+    for port in ports { starts.push(InfoRow { label: "Port", value: .Text { text: port.clone() } }) }
+    let volumes = (cfg.volumes.clone() ?? Map.new()).keys()
+    volumes.sort()
+    for path in volumes { starts.push(info_code("Volume", path)) }
+
+    let environment: Vec<InfoRow> = []
+    for entry in cfg.env ?? [] {
+        let at = entry.find_byte_from(0, { b => b == '=' }) ?? entry.len()
+        let value = if at < entry.len() { entry[at + 1..entry.len()].clone() } else { "" }
+        environment.push(InfoRow {
+            label: entry[0..at].clone()
+            value: if value == "" { .Quiet { text: "Empty" } } else { .Secret { text: info_one_line(value) } }
+            copy: if value == "" { .None } else { .Some(value.clone()) }
+        })
     }
-    ""
+    let digests = match info.root { .Some(root) => root.layers.clone() ?? [], .None => [] }
+    let layers = [InfoRow { label: "Layer ${n + 1}", value: .Code { text: short(digests[n]) }, copy: .Some(digests[n].clone()) } for n in 0..digests.len()]
+    [
+        InfoSection { key: "image", title: "Image", none: "", rows: move about }
+        InfoSection { key: "starts", title: "Container defaults", none: "", rows: move starts }
+        InfoSection { key: "environment", title: "Environment", none: "No variables", rows: move environment }
+        InfoSection { key: "layers", title: "Layers", none: "No layers", rows: move layers }
+    ]
 }
 
-fn ImagePanel.create(i: ImagePanel) -> Purpose {
-    let path = if i.name.is_empty() { "/containers/create" } else { "/containers/create?name=${i.name}" }
-    let body = std.text.join([r#"{"Image":"#, std.json.encode(i.id)], "")
-    if i.host != "" {
-        let port = std.json.encode("${i.guest}/tcp")
-        body.push(std.text.join([r#","ExposedPorts":{"#, port.clone(), r#":{}},"HostConfig":{"PortBindings":{"#, port, r#":[{"HostIp":"127.0.0.1","HostPort":"#, std.json.encode(i.host), "}]}}"], ""))
+fn image_missing(s: State, l: Look, mut v: ui.View<Msg>, i: ImagePanel, purpose: Purpose, what: str) {
+    if s.asks(purpose) { return empty(l, mut v, "Loading $what…", "", "") }
+    empty(l, mut v, "Could not load the $what", "Docker did not return an answer the app can read.", "Try again", .Image { id: i.id.clone(), page: i.page })
+}
+
+priv fn image_details(s: State, l: Look, mut v: ui.View<Msg>, i: ImagePanel) {
+    let .Some(info) = i.info else { return image_missing(s, l, mut v, i, .ImageInfo { id: i.id.clone() }, "details") }
+    v.scroll("details", ui.Box { pad: ui.Insets { left: PAD, top: 4.0, right: INFO_RIGHT, bottom: 16.0 }, ..ui.Box.fill() }) { mut v =>
+        v.col("sections", ui.Box { max_w: INFO_WIDEST }) { mut v =>
+            for section in i.sections(info) { info_section(s, l, mut v, section) }
+        }
     }
-    body.push("}")
-    .CreateContainer { path: move path, body: move body }
+}
+
+priv fn image_note(s: State, i: ImagePanel) -> str {
+    for image in s.images { if image.id == i.id && image.created > 0 { return "${bytes(i.size)}  ·  ${age(image.created, s.now)}" } }
+    bytes(i.size)
 }
 
 fn image_panel(s: State, l: Look, mut v: ui.View<Msg>, i: ImagePanel) {
     v.row("top", ui.Box { h: .Fixed { pt: 56.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         icon_button(l, mut v, "back", "Back to images", "chevron.left", .Back)
-        let title = clipped(mut v, i.title, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), v.width() - SIDEBAR - 164.0)
+        let note = image_note(s, i)
+        let taken = v.measure_text(note, ui.Font.sized(12.0, ui.FACE_REGULAR)) + ACTION + 48.0
+        let title = info_fitted(mut v, i.title, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), v.width() - SIDEBAR - taken)
         words(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
-        words(mut v, "size", bytes(i.size), 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
+        v.describe_heading()
+        if title != i.title { v.describe_label(i.title) }
+        words(mut v, "size", note, 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
     }
     v.row("tabs", ui.Box { gap: 4.0, pad: ui.Insets { left: 16.0, bottom: 8.0 } }) { mut v =>
         panel_button(l, mut v, "Details", i.page == .Details, .ImagePage { page: .Details })
@@ -116,46 +169,8 @@ fn image_panel(s: State, l: Look, mut v: ui.View<Msg>, i: ImagePanel) {
     }
     ui.kit.divider_h(mut v, "rule", l.theme)
     match i.page {
-        .Details => v.scroll("details", ui.Box { gap: 4.0, pad: ui.Insets.all(PAD), ..ui.Box.fill() }) { mut v =>
-            resource_line(l, mut v, "Image ID", i.id)
-            let .Some(info) = i.info else { return }
-            resource_line(l, mut v, "Platform", "${info.os}/${info.arch}")
-            if info.config is .Some(cfg) {
-                if cfg.entry is .Some(args) { resource_line(l, mut v, "Entrypoint", std.text.join(args, " ")) }
-                if cfg.cmd is .Some(args) { resource_line(l, mut v, "Command", std.text.join(args, " ")) }
-                if cfg.dir != "" { resource_line(l, mut v, "Working folder", cfg.dir) }
-                if cfg.user != "" { resource_line(l, mut v, "User", cfg.user) }
-            }
-            if info.root is .Some(root) && root.layers is .Some(layers) {
-                ui.kit.divider_h(mut v, "layers", l.theme)
-                for n in 0..layers.len() { resource_line(l, mut v, "Layer ${n + 1}", layers[n]) }
-            }
-        }
-        .History => v.scroll("history", ui.Box { gap: 14.0, pad: ui.Insets.all(PAD), ..ui.Box.fill() }) { mut v =>
-            let .Some(steps) = i.history else { return }
-            for n in 0..steps.len() {
-                let step = steps[n]
-                v.col("$n", ui.Box { gap: 4.0 }) { mut v =>
-                    words(mut v, "date", "${age(step.created, s.now)}  ·  ${bytes(step.size)}", 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-                    words(mut v, "command", step.command, 12.0, ui.FACE_MONO, l.t.text, .Fill)
-                }
-                ui.kit.divider_h(mut v, "rule-$n", l.theme)
-            }
-        }
-        .Run => v.scroll("run", ui.Box { gap: 12.0, pad: ui.Insets.all(PAD), ..ui.Box.fill() }) { mut v =>
-            resource_field(l, mut v, .Name, "Container name", i.name, "Automatic")
-            resource_field(l, mut v, .Host, "Mac port", i.host, "Optional")
-            resource_field(l, mut v, .Guest, "Container port", i.guest, "Optional")
-            let issue = i.issue()
-            words(mut v, "note", if issue != "" { issue } else { "Uses the image’s default command. Published ports are available only on this Mac." }, 12.0, ui.FACE_REGULAR, if issue == "" { l.t.muted } else { l.danger }, .Fill)
-            if s.creating() { words(mut v, "progress", "Starting container…", 13.0, ui.FACE_MEDIUM, l.t.text, .Fill) }
-            else if issue == "" { ui.kit.button(mut v, "start", "Run container", ui.kit.ButtonStyle {}, l.theme, .RunImage) }
-        }
+        .Details => image_details(s, l, mut v, i)
+        .History => image_history(s, l, mut v, i)
+        .Run => image_run(s, l, mut v, i)
     }
 }
-
-fn post_json(path: str, body: str) -> str {
-    "POST $path HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
-}
-
-fn State.creating(s: State) -> bool { std.slice.any(s.calls, { c => c.purpose is .CreateContainer { .. } }) }
