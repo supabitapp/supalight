@@ -1,4 +1,10 @@
 Workspace {
     members: [".", "host", "stream", "app", "guest"]
     toolchain: "0.0.28"
+    grants: [
+        Grant { via: ["ui.terminal", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["ui.terminal", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["ui.terminal", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["ui.terminal", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
 }

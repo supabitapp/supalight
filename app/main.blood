@@ -250,7 +250,7 @@ priv fn setup() -> str needs { std.sys.Process } {
 }
 
 pub fn main() -> u8 fails { std.NotFound } {
-    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.desktop.Host.Live } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, ui.WindowHost, ui.desktop.Host.Live } {
         let home = std.sys.Env.var_non_empty("SUPALIGHT_HOME") ?? std.path.join(std.os.env("HOME")?, ".supalight")
         let state = State { home, dark: dark() }
         let child: Option<std.sys.IoChild> = .None
@@ -258,19 +258,28 @@ pub fn main() -> u8 fails { std.NotFound } {
         begin(mut state, mut child)
         state.problem = move problem
         provide { Updates } { Updates.start() }
+        let terminals = Terminals.new(resource("bin/docker") ?? "", state.home)
+        defer close_terminals(move terminals)
         let runner = ui.app.Runner.open<ui.app.Main, Msg>()
         defer runner.close()
         let jobs = FileJobs {}
         defer close_files(move jobs)
         while runner.next(
             mut state,
-            { s, mut shell => declare(s, mut shell) },
+            { s, mut shell =>
+                declare(s, mut shell)
+                watch_terminals(terminals, mut shell)
+            },
             { _, s, mut v => draw(s, mut v) },
-            { mut s, move msg, mut _cmds => update(mut s, move msg, mut child) },
+            { mut s, move msg, mut cmds =>
+                update(mut s, move msg, mut child)
+                focus_terminal(mut s, mut cmds)
+            },
         ) {
             if drive_files(mut state, mut jobs) { runner.invalidate(ui.app.MAIN) }
             copy_pending(mut runner, mut state)
             follow(mut runner, mut state)
+            drive_terminals(mut runner, mut state, mut terminals)
         }
         abandon(move child)
         0
