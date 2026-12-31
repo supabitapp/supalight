@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+umask 022
+
+app=$1
+image=$2
+stage=$(mktemp -d "$PWD/.build/disk.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage/volume" "$stage/volume/.background"
+ditto "$app" "$stage/volume/Supalight.app"
+ln -s /Applications "$stage/volume/Applications"
+cp app/disk/layout "$stage/volume/.DS_Store"
+cp app/disk/background.tiff "$stage/volume/.background/"
+hdiutil create -quiet -volname "Install Supalight" -srcfolder "$stage/volume" -fs HFS+ -format ULMO "$stage/image.dmg"
+hdiutil verify -quiet "$stage/image.dmg"
+mv "$stage/image.dmg" "$image"

@@ -5,6 +5,7 @@ if [[ ${GITHUB_ACTIONS:-} != true ]]; then exec ./scripts/dispatch release; fi
 
 archive=$1
 sources=$2
+image=${archive%.zip}.dmg
 commit=$(git rev-parse HEAD)
 clean() {
     if [[ -n $(git status --porcelain) || $(git rev-parse HEAD) != "$commit" ]]; then
@@ -16,7 +17,8 @@ clean
 token=${OP_SERVICE_ACCOUNT_TOKEN:?Missing release environment token}
 unset OP_SERVICE_ACCOUNT_TOKEN
 stage=$(mktemp -d "$PWD/.build/release.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
+disk=$(mktemp -d "$PWD/.build/release-disk.XXXXXXXX")
+trap 'rm -rf "$stage" "$disk"' EXIT
 app=$stage/Supalight.app
 ditto .build/Supalight.app "$app"
 
@@ -40,25 +42,27 @@ awk '
 ' guest/Dockerfile > "$licenses/Guest.txt"
 
 OP_SERVICE_ACCOUNT_TOKEN="$token" fnox --config .github/fnox.toml --profile apple --no-defaults --non-interactive \
-    --no-daemon --if-missing error exec -- ./scripts/sign "$app"
+    --no-daemon --if-missing error exec -- ./scripts/sign "$app" "$disk/$image"
 
-xcrun stapler staple "$app"
 ditto -c -k --keepParent "$app" "$stage/$archive"
 ditto -x -k "$stage/$archive" "$stage/check"
 app=$stage/check/Supalight.app
-for item in "$app" "$app/Contents/Frameworks/Sparkle.framework" "$app"/Contents/Resources/engine/{supalight,supalight-vm} "$app"/Contents/Resources/bin/docker*; do
+for item in "$disk/$image" "$app" "$app/Contents/Frameworks/Sparkle.framework" "$app"/Contents/Resources/engine/{supalight,supalight-vm} "$app"/Contents/Resources/bin/docker*; do
     codesign --verify --strict --verbose=2 -R='anchor apple generic and certificate leaf[subject.OU] = "9ZLSJ2GN2B" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$item"
 done
 xcrun stapler validate "$app"
 spctl --assess --type execute --verbose=2 "$app"
+xcrun stapler validate "$disk/$image"
+spctl --assess --type open --context context:primary-signature --verbose=2 "$disk/$image"
+(cd "$disk" && shasum -a 256 "$image" > "$image.sha256")
 (cd "$stage" && shasum -a 256 "$archive" > "$archive.sha256")
 version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
 [[ $archive == "supalight-$version-arm64.zip" ]]
 OP_SERVICE_ACCOUNT_TOKEN="$token" fnox --config .github/fnox.toml --profile updates --no-defaults --non-interactive \
     --no-daemon --if-missing error exec -- ./scripts/appcast "$stage" "$version" "$archive"
 clean
-mv "$stage/$archive" "$stage/$archive.sha256" "$stage/appcast.xml" .build/release/
+mv "$stage/$archive" "$stage/$archive.sha256" "$stage/appcast.xml" "$disk/$image" "$disk/$image.sha256" .build/release/
 cd .build/release
-shasum -a 256 -c "$archive.sha256" "$sources.sha256"
-shasum -a 256 "$archive" "$archive.sha256" "$sources" "$sources.sha256" appcast.xml > "$stage/manifest"
+shasum -a 256 -c "$image.sha256" "$archive.sha256" "$sources.sha256"
+shasum -a 256 "$image" "$image.sha256" "$archive" "$archive.sha256" "$sources" "$sources.sha256" appcast.xml > "$stage/manifest"
 mv "$stage/manifest" "$commit.sha256"

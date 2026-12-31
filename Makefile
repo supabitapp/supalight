@@ -57,13 +57,15 @@ sanitize: .build/stream/check-asan .build/stream/check-ubsan
 smoke: all
 	./test/smoke
 
-.PHONY: compat
+.PHONY: compat disk
 compat: all .build/docker-tools/.ready
 	python3 test/compat.py $(SUITE)
 
 app: $(SIGNED)
 
 bundle: .build/$(ARCHIVE)
+
+disk: .build/$(ARCHIVE:.zip=.dmg)
 
 release-check: test app-check
 	SUPALIGHT_BIN="$(CURDIR)/$(APP)/Contents/Resources/engine/supalight" ./test/smoke
@@ -177,6 +179,9 @@ $(SIGNED): .build/docker-tools/.ready app/setup app/authorize.applescript app/sy
 	cp $(ENGINE) $(APP)/Contents/Resources/engine/
 	cp -c .build/guest/Image .build/guest/system.erofs $(APP)/Contents/Resources/engine/guest/
 	codesign --force --sign - $(APP)
+
+.build/$(ARCHIVE:.zip=.dmg): $(SIGNED) scripts/disk-image $(wildcard app/disk/*)
+	./scripts/disk-image $(APP) $@
 
 .build/$(ARCHIVE): $(SIGNED)
 	rm -rf $@.tmp .build/unpacked

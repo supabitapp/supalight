@@ -3,6 +3,7 @@ set -euo pipefail
 umask 077
 
 app=$1
+image=$2
 private=$(mktemp -d "$RUNNER_TEMP/supalight-signing.XXXXXXXX")
 keychain=$private/signing.keychain-db
 keychains=()
@@ -53,14 +54,22 @@ for item in "$framework"/Versions/B/{XPCServices/*.xpc,Autoupdate,Updater.app} "
     "${sign[@]}" "$item"
 done
 "${sign[@]}" "$app"
-security delete-keychain "$keychain"
 codesign --verify --strict --deep "$app"
 
-ditto -c -k --keepParent "$app" "$private/upload.zip"
 auth=(--key "$private/key.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
-xcrun notarytool submit "$private/upload.zip" "${auth[@]}" --wait --output-format json | tee "$private/result.json"
-if [[ $(plutil -extract status raw "$private/result.json") != Accepted ]]; then
-    id=$(plutil -extract id raw "$private/result.json")
-    xcrun notarytool log "$id" "${auth[@]}"
-    exit 1
-fi
+notarize() {
+    local id
+    xcrun notarytool submit "$1" "${auth[@]}" --wait --output-format json | tee "$private/result.json"
+    if [[ $(plutil -extract status raw "$private/result.json") != Accepted ]]; then
+        id=$(plutil -extract id raw "$private/result.json")
+        xcrun notarytool log "$id" "${auth[@]}"
+        exit 1
+    fi
+    xcrun stapler staple "$2"
+}
+ditto -c -k --keepParent "$app" "$private/upload.zip"
+notarize "$private/upload.zip" "$app"
+./scripts/disk-image "$app" "$image"
+/usr/bin/codesign --sign "$identity" --timestamp --identifier app.supabit.supalight.disk "$image"
+security delete-keychain "$keychain"
+notarize "$image" "$image"

@@ -197,13 +197,15 @@ The script checks response bodies, the hash and file contents. A failed target o
 
 ## Package
 
-`make app` builds `.build/Supalight.app` with the engine and command-line tools inside and signs it ad hoc. [scripts/docker-tools](../scripts/docker-tools) downloads the Apple silicon binaries and license files at build time and checks their SHA-256 hashes. `make bundle` zips the app into `.build/supalight-VERSION-arm64.zip`, unpacks the archive again, verifies the signatures of the app and the worker, and writes the checksum beside the archive. The version comes from `package.blood`.
+`make app` builds `.build/Supalight.app` with the engine and command-line tools inside and signs it ad hoc. [scripts/docker-tools](../scripts/docker-tools) downloads the Apple silicon binaries and license files at build time and checks their SHA-256 hashes. `make bundle` zips the app into `.build/supalight-VERSION-arm64.zip`, unpacks the archive again, verifies the signatures of the app and the worker, and writes the checksum beside the archive. `make disk` builds `.build/supalight-VERSION-arm64.dmg` with [scripts/disk-image](../scripts/disk-image). The version comes from `package.blood`.
+
+`app/disk/layout` is the `.DS_Store` file that places the icons and background in the disk image window. It refers to the background by volume name, so keep **Install Supalight** as the name.
 
 Bundled software keeps its own licenses. See `Contents/Resources/Licenses` in the app and the separate source archive in each release.
 
 ### System links
 
-The installed app offers system setup once. [app/authorize.applescript](../app/authorize.applescript) asks macOS for administrator approval. [app/system-links](../app/system-links) links missing commands, saves a displaced socket link in `/var/run` and installs `/Library/LaunchDaemons/app.supabit.supalight.socket.plist`. At boot, the job runs `/bin/ln` once to recreate the socket link if the path is free. Removing system links restores the saved link if it still exists and Supalight still owns the path.
+[app/install.m](../app/install.m) offers system setup once when the app runs from Applications. It runs [app/authorize.applescript](../app/authorize.applescript) inside the app so that the administrator prompt names Supalight. `supalight setup` runs the same script with `osascript`. [app/system-links](../app/system-links) links missing commands, saves a displaced socket link in `/var/run` and installs `/Library/LaunchDaemons/app.supabit.supalight.socket.plist`. At boot, the job runs `/bin/ln` once to recreate the socket link if the path is free. Removing system links restores the saved link if it still exists and Supalight still owns the path.
 
 ### Sign a release
 
@@ -214,7 +216,7 @@ Use the [Release workflow](../.github/workflows/release.yml) on `main`. GitHub A
 
 The [dispatch script](../scripts/dispatch) runs `make release-check` before publication because the hosted macOS runners lack nested virtualization. It records `supalight/vm` on the tested commit and starts the workflow. The workflow checks that status and the version before building. If `main` advances before publication, run `make publish` again from the new commit.
 
-The ARM Linux job builds the guest and [collects sources](../scripts/sources.py). The macOS job builds and tests the app, then [signs it](../scripts/sign) with a temporary keychain and submits it to Apple. The [release script](../scripts/release) staples the ticket and checks the unpacked ZIP with Gatekeeper. The [publish job](../scripts/publish) verifies the five files against the commit manifest, refuses an existing tag and marks the new GitHub release as Latest.
+The ARM Linux job builds the guest and [collects sources](../scripts/sources.py). The macOS job builds and tests the app, then [signs it](../scripts/sign) with a temporary keychain, builds the disk image and notarizes both. The [release script](../scripts/release) checks the unpacked ZIP and the disk image with Gatekeeper. The [publish job](../scripts/publish) verifies the seven files against the commit manifest, refuses an existing tag and marks the new GitHub release as Latest.
 
 The GitHub `release` environment accepts only the `main` branch. Its `OP_SERVICE_ACCOUNT_TOKEN` grants read access to the **Supalight Releases** vault. When rotating credentials, update **Supalight Apple Signing** in that vault. The [fnox profiles](../.github/fnox.toml) refer to the vault and items by ID.
 
