@@ -138,7 +138,7 @@ static void receive(VZVirtioSocketConnection *guest, VZVirtioSocketDevice *devic
     struct sl_request request;
     [data getBytes:&request length:length];
     BOOL tcp = request.operation == SL_TCP4 || request.operation == SL_TCP6;
-    if (request.version != SL_VERSION || !request.port) return;
+    if (!request.port) return;
     if (request.operation == SL_CONNECT && [allowed containsIndex:ntohs(request.port)]) {
         connectLoopback(request.port, guest);
     } else if (request.operation == SL_UDP4 || request.operation == SL_UDP6 ||

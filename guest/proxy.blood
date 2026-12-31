@@ -33,6 +33,7 @@ struct Proxy {
     poller: std.sys.Poller
     target: Address
     lease: i32 = -1
+    gateway: bool = false
     sides: Vec<Side> = []
     links: Vec<Link> = []
     free: Vec<u64> = []
@@ -220,16 +221,14 @@ priv fn Proxy.expire(mut s: Proxy, now: u64) -> u64 needs { Linux, std.sys.Poll 
     next
 }
 
-priv fn Proxy.accept(mut s: Proxy, listener: i32, request: Option<[u8; 28]>, now: u64) needs { Linux, std.sys.Poll } {
+priv fn Proxy.accept(mut s: Proxy, listener: i32, now: u64) needs { Linux, std.sys.Poll } {
     loop {
         let peer = Address {}
         let fd = Linux.accept(listener, mut peer.bytes, mut peer.size, NONBLOCK) ?? -1
         if fd < 0 { return }
-        let greeting = request ?? [0; 28]
-        if request is .Some(_) {
-            let wanted = Address { size: 16 }
+        let wanted = Address { size: 16 }
+        if s.gateway {
             let found = try Linux.get(fd, IP, ORIGINAL_TARGET, mut wanted.bytes, mut wanted.size)
-            std.slice.copy_from(mut greeting[2..4], wanted.bytes[2..4])
             if found is .Err(_) || std.bytes.load_u32_be(wanted.bytes, 4) != GATEWAY { let _ = Linux.close(fd); continue }
         }
         if peer.family() == VSOCK && !peer.from_host() { let _ = Linux.close(fd); continue }
@@ -254,12 +253,12 @@ priv fn Proxy.accept(mut s: Proxy, listener: i32, request: Option<[u8; 28]>, now
             if error.code != std.os.EINPROGRESS { s.close(link); continue }
             s.sides[link << 1 | TARGET].ready = false
         }
-        if request is .Some(_) { s.sides[link << 1 | TARGET].pending.push_bytes(greeting) }
+        if s.gateway { s.sides[link << 1 | TARGET].pending.push_bytes(Request { operation: CONNECT, port: wanted.port() }.bytes()) }
         s.settle(link)
     }
 }
 
-fn Proxy.serve(mut s: Proxy, listeners: [i32], request: Option<[u8; 28]>, move routes: Routes) -> u8 needs { Linux, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+fn Proxy.serve(mut s: Proxy, listeners: [i32], move routes: Routes) -> u8 needs { Linux, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     for at in 0..listeners.len() {
         std.sys.Poll.register(mut s.poller, listeners[at], std.sys.Token { raw: at << 4 | LISTENERS }, interest(READ))?
     }
@@ -275,7 +274,7 @@ fn Proxy.serve(mut s: Proxy, listeners: [i32], request: Option<[u8; 28]>, move r
             let kind = event.token.raw & 15
             if kind == STOP { return 0 }
             if kind == LISTENERS {
-                s.accept(listeners[event.token.raw >> 4], request, now)
+                s.accept(listeners[event.token.raw >> 4], now)
             } else if kind == SIDES {
                 s.turn(event, mut buffer.slice_mut(0, BUFFER), now)
             } else {

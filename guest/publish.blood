@@ -1,13 +1,25 @@
 namespace supalight.guest
 
 priv const NETWORK: u32 = 2378
-priv const VERSION: u8 = 4
 priv const CONNECT: u8 = 1
 priv const TCP4: u8 = 2
 priv const UDP4: u8 = 4
 priv const STATUS: i32 = 3
 priv const LISTENER: i32 = 4
 priv const DOCKER_PROXY: str = "/usr/bin/docker-proxy"
+
+@derive(Copy)
+struct Request { operation: u8, port: u16, service: u32 = 0, direct: u32 = 0, address: [u8; 16] = [0; 16] }
+
+fn Request.bytes(r: Request) -> [u8; 28] {
+    let bytes: [u8; 28] = [0; 28]
+    bytes[0] = r.operation
+    std.bytes.store_u16_be_slice(mut bytes, 2, r.port)
+    std.bytes.store_u32_be_slice(mut bytes, 4, r.service)
+    std.bytes.store_u32_be_slice(mut bytes, 8, r.direct)
+    std.slice.copy_from(mut bytes[12..28], r.address)
+    bytes
+}
 
 priv fn refuse(reason: str, error: std.os.Errno) -> u8 needs { Linux } {
     let _ = Linux.write(STATUS, "1\n$reason: ${message(error)}\n") ?? 0
@@ -46,14 +58,14 @@ priv fn refusal(reply: u8) -> std.os.Errno {
     } }
 }
 
-priv fn offer(target: Address, mut request: [u8]) -> i32 needs { Linux, std.os.Libc } fails { std.os.Errno } {
+priv fn offer(target: Address, mut request: Request) -> i32 needs { Linux, std.os.Libc } fails { std.os.Errno } {
     let fd = service(ANY, NONBLOCK)?
     let local = Address {}
     let _ = Linux.name(fd, mut local.bytes, mut local.size)?
     std.os.fcntl_nonblocking(LISTENER, true)?
     let _ = Linux.listen(LISTENER, 4096)?
-    std.bytes.store_u32_be_slice(mut request, 4, std.bytes.load_u32_le(local.bytes, 4))
-    if target.family() == INET { std.bytes.store_u32_be_slice(mut request, 8, route(target)) }
+    request.service = std.bytes.load_u32_le(local.bytes, 4)
+    if target.family() == INET { request.direct = route(target) }
     fd
 }
 
@@ -72,7 +84,7 @@ priv fn run(lease: i32, target: Address, listeners: [i32]) -> u8 needs { Linux, 
     let _ = Linux.close(STATUS)
     if listeners.is_empty() { return datagrams(move poller, lease, target)? }
     let proxy = Proxy { poller, target, lease }
-    proxy.serve(listeners, .None, Routes {})?
+    proxy.serve(listeners, Routes {})?
 }
 
 fn publish(args: [str]) -> u8 needs { Linux, std.os.Libc, std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
@@ -85,11 +97,8 @@ fn publish(args: [str]) -> u8 needs { Linux, std.os.Libc, std.sys.Env, std.sys.P
     }
     if (!udp && protocol != "tcp") || named is .Err(_) { return refuse("exec docker-proxy", replace(DOCKER_PROXY, args)) }
     let v4 = bound.family() == INET
-    let request: [u8; 28] = [0; 28]
-    request[0] = VERSION
-    request[1] = (if udp { UDP4 } else { TCP4 }) + (if v4 { 0 } else { 1 })
-    std.slice.copy_from(mut request[2..4], bound.bytes[2..4])
-    std.slice.copy_from(mut request[12..28], if v4 { bound.bytes[4..20] } else { bound.bytes[8..24] })
+    let request = Request { operation: (if udp { UDP4 } else { TCP4 }) + (if v4 { 0 } else { 1 }), port: bound.port() }
+    std.slice.copy_from(mut request.address, if v4 { bound.bytes[4..20] } else { bound.bytes[8..24] })
     let invalid = std.os.Errno { code: std.os.EINVAL }
     let .Ok(address) = try std.sys.IpAddr.parse(ip) else { return refuse("invalid container address", invalid) }
     let number = std.num.parse_u64(port) ?? 0
@@ -98,7 +107,7 @@ fn publish(args: [str]) -> u8 needs { Linux, std.os.Libc, std.sys.Env, std.sys.P
     let listeners: Vec<i32> = if udp { [] } else {
         [LISTENER, offer(target, mut request) catch { error => return refuse("listen for published port", error) }]
     }
-    let fd = lease(request) catch { error => return refuse("contact Mac port service", error) }
+    let fd = lease(request.bytes()) catch { error => return refuse("contact Mac port service", error) }
     let reply: [u8; 1] = [0]
     match try Linux.read(fd, mut reply) {
         .Ok(1) => {},
@@ -106,15 +115,9 @@ fn publish(args: [str]) -> u8 needs { Linux, std.os.Libc, std.sys.Env, std.sys.P
         .Err(error) => return refuse("contact Mac port service", error),
     }
     if reply[0] != 0 {
-        let port = bound.port()
-        let name = if v4 {
-            "${std.sys.format_ipv4([request[12], request[13], request[14], request[15]])}:$port"
-        } else {
-            let address: [u8; 16] = [0; 16]
-            std.slice.copy_from(mut address, request[12..28])
-            "[${std.sys.format_ipv6(address)}]:$port"
-        }
-        return refuse("bind $name on the Mac", refusal(reply[0]))
+        let host = request.address
+        let name = if v4 { std.sys.format_ipv4([host[0], host[1], host[2], host[3]]) } else { "[${std.sys.format_ipv6(host)}]" }
+        return refuse("bind $name:${request.port} on the Mac", refusal(reply[0]))
     }
     let reason = if udp { "listen for datagrams" } else { "listen for published port" }
     run(fd, target, listeners) catch {
@@ -143,12 +146,9 @@ fn gateway() -> u8 needs { Linux, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
         std.sys.Stdio.eprintln("host gateway: ${message(error)}")
         return 1
     } }
-    let request: [u8; 28] = [0; 28]
-    request[0] = VERSION
-    request[1] = CONNECT
     let served = try {
-        let proxy = Proxy { poller: std.sys.Poll.open()?, target: vsock(HOST, NETWORK) }
-        proxy.serve([listener], .Some(request), move routes)?
+        let proxy = Proxy { poller: std.sys.Poll.open()?, target: vsock(HOST, NETWORK), gateway: true }
+        proxy.serve([listener], move routes)?
     }
     if served is .Err(error) { std.sys.Stdio.eprintln("host gateway: $error") }
     1
