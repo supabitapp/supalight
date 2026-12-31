@@ -61,8 +61,8 @@ void sl_relay(int client, int guest, dispatch_block_t finished) {
     pump(client, guest, group, nil, 0);
     pump(guest, client, group, nil, 0);
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-        close(client);
         finished();
+        close(client);
     });
 }
 

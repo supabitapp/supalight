@@ -60,13 +60,19 @@ def lease():
 
 def echo(port):
     with socket.create_connection(("127.0.0.1", port), timeout=10) as client:
-        payload = os.urandom(4 * 1024 * 1024 + 37)
+        payload = os.urandom(8 * 1024 * 1024 + 37)
         with client.makefile("rb") as response, ThreadPoolExecutor(1) as pool:
             received = pool.submit(response.read)
             client.sendall(payload)
             client.shutdown(socket.SHUT_WR)
             if received.result() != payload:
                 raise RuntimeError("TCP stream corrupted or truncated")
+
+
+def direct():
+    chain = json.loads(nft("-j", "list", "chain", "ip", "supalight", "incoming"))
+    return sum(part["counter"]["packets"] for entry in chain["nftables"]
+               for part in entry.get("rule", {}).get("expr", []) if "counter" in part)
 
 
 def half_close(container, host, expected):
@@ -136,7 +142,13 @@ def main():
         ip = docker("inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", container)
         port = int(docker("port", container, "8080").rsplit(":", 1)[1])
         route, = [key for key, target in routes().items() if target == [ip, 8080]]
+        nft(f"insert rule ip supalight incoming tcp dport {route} counter")
         echo(port)
+        if direct():
+            raise RuntimeError("the first connection did not use virtio sockets")
+        echo(port)
+        if direct() != 1:
+            raise RuntimeError("a port that moved a large transfer did not take the direct route")
         nft(f"delete element ip supalight ports {{ {route} }}")
         try:
             echo(port)

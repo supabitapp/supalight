@@ -132,6 +132,8 @@ def main():
         targets = {"direct": serve("direct", "127.0.0.1"), "vsock": serve("vsock", "::1", "--network", NETWORK)}
         payload = os.urandom(64 << 20) * 16
         digest = hashlib.sha256(payload).hexdigest()
+        for target in targets.values():
+            download(target)
         for trial in range(args.rounds):
             for name in names:
                 print(f"{name} round {trial}: download {download(targets[name]):.0f} MiB/s, "

@@ -103,7 +103,7 @@ docker --host "$host" pull --platform linux/arm64 node:22.23.3-bookworm-slim
 python3 bench/ports.py "Supalight=$host" --rounds 120 > ports.csv
 ```
 
-`bench/paths.py` compares the two TCP paths on one instance. It publishes one server on the default bridge, which the direct route serves, and one on an IPv6-only network, which always uses virtio sockets. It moves 1 GiB each way with a SHA-256 check and opens new HTTP connections one after another. Each reply carries the peer address the container saw, so the output shows which path every connection took. Run it with `DOCKER_HOST` set to the instance socket.
+`bench/paths.py` compares the two TCP paths on one instance. It publishes one server on the default bridge, which the direct route serves, and one on an IPv6-only network, which always uses virtio sockets. One download first moves the port to the direct route. It moves 1 GiB each way with a SHA-256 check and opens new HTTP connections one after another. Each reply carries the peer address the container saw, so the output shows which path every connection took. Run it with `DOCKER_HOST` set to the instance socket.
 
 On an Apple M5 Max with macOS 27.2.1, four virtual CPUs and the Mac in normal use, three rounds gave these ranges.
 
@@ -113,6 +113,8 @@ On an Apple M5 Max with macOS 27.2.1, four virtual CPUs and the Mac in normal us
 | 1 GiB upload, MiB/s | 1,443 to 4,985 | 282 to 352 |
 | New connection, median | about 1.0 ms | 0.39 to 0.40 ms |
 | 1,000 new connections, per second | about 1,000 | 2,359 to 2,452 |
+
+A published port starts on virtio sockets and takes the direct route after a connection has moved 16 MiB. A small HTTP request on a new connection then takes 0.36 ms instead of 1.07 ms, and the first large transfer runs at virtio speed.
 
 The direct figures for new connections come from the first 100 connections of a run and from the 99th percentile of a mixed run, because the budget moves the rest to virtio sockets. Before the guest stopped asking the Mac to confirm each new virtio connection, that path ran at 1,768 to 2,001 connections a second.
 

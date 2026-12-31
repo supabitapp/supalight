@@ -100,9 +100,11 @@ When you leave the Mac port to Docker, as in `-p 80`, it comes from 40000 to 609
 
 Ports below 1024 work on every interface, as in `-p 80:80`. macOS refuses them on one specific address without root, so `-p 127.0.0.1:80:80` fails with `Permission denied`. Supalight has no privileged helper. With the macOS firewall on, macOS decides whether `supalight-vm` may accept connections from other machines. We have not tested that prompt.
 
-For TCP, the Mac looks up this VM's DHCP lease and opens a connection on the matching virtual bridge. Linux routes that connection to the published container through Docker's firewall. The route accepts traffic only from the Mac gateway and disappears when the port closes. If the lease or route is unavailable, or a burst exceeds the direct connection budget, Supalight uses virtio sockets. Applications may see different source addresses on the two paths.
+A TCP connection reaches the container on one of two paths. Virtio sockets open a connection about three times faster. The direct route carries a large transfer more than ten times faster. Every published port starts on virtio sockets. Once one of its connections has moved 16 MiB, later connections to that port take the direct route. Applications may see different source addresses on the two paths.
 
-The budget is 256 direct connections, refilled at 48 a second. A new connection opens faster on virtio sockets and a large transfer runs many times faster on the direct route, so a storm of new connections stays on virtio sockets. The [path comparison](bench/README.md#published-tcp-ports) has the numbers.
+For the direct route, the Mac looks up this VM's DHCP lease and opens a connection on the matching virtual bridge. Linux routes that connection to the published container through Docker's firewall. The route accepts traffic only from the Mac gateway and disappears when the port closes. If the lease or route is unavailable, Supalight uses virtio sockets.
+
+Direct connections have a budget of 256, refilled at 48 a second. A storm of new connections beyond it uses virtio sockets. The [path comparison](bench/README.md#published-tcp-ports) has the numbers.
 
 The build includes a small [Linux module](guest/flow.c) that restores segmentation information on large TCP packets from the virtual network. The guest keeps the bridge MTU and firewall in place. If the guest cannot load the module, Linux uses its usual packet processing. The module runs only in the VM.
 

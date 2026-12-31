@@ -2,6 +2,7 @@
 #include "../guest/network.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 
 static void connectLoopback(uint16_t port, VZVirtioSocketConnection *guest) {
@@ -46,7 +47,14 @@ static int bindPort(struct sl_request request, int family, int type) {
     return fd;
 }
 
-static void waitForContainer(int client, VZVirtioSocketConnection *guest, VZVirtioSocketConnection *lease) {
+static BOOL isLarge(int client) {
+    struct tcp_connection_info tcp;
+    socklen_t size = sizeof(tcp);
+    return !getsockopt(client, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcp, &size) &&
+        tcp.tcpi_rxbytes + tcp.tcpi_txbytes >= SL_TCP_LARGE;
+}
+
+static void waitForContainer(int client, VZVirtioSocketConnection *guest, VZVirtioSocketConnection *lease, dispatch_block_t finished) {
     int fd = guest.fileDescriptor;
     dispatch_queue_t queue = dispatch_get_main_queue();
     dispatch_source_t input = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, queue);
@@ -62,7 +70,7 @@ static void waitForContainer(int client, VZVirtioSocketConnection *guest, VZVirt
         dispatch_source_cancel(input);
     });
     dispatch_source_set_cancel_handler(input, ^{
-        if (ready && sl_pending(client, lease)) sl_forward(client, guest, ^{});
+        if (ready && sl_pending(client, lease)) sl_forward(client, guest, finished);
         else {
             [guest close];
             close(client);
@@ -87,17 +95,20 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
         sl_udp(fd, lease);
         return;
     }
+    __block BOOL large = NO;
     dispatch_source_t source = sl_listen(fd, ^(int client) {
-        sl_connect(client, mac, ntohl(request.direct), lease, ^{
+        dispatch_block_t connect = ^{
             if (!sl_pending(client, lease)) { close(client); return; }
             [device connectToPort:ntohl(request.service) completionHandler:^(VZVirtioSocketConnection *guest, NSError *__unused error) {
-                if (guest && sl_pending(client, lease)) waitForContainer(client, guest, lease);
+                if (guest && sl_pending(client, lease)) waitForContainer(client, guest, lease, ^{ large |= isLarge(client); });
                 else {
                     [guest close];
                     close(client);
                 }
             }];
-        });
+        };
+        if (large) sl_connect(client, mac, ntohl(request.direct), lease, connect);
+        else connect();
     });
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
     sl_ready(lease.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{
