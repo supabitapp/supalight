@@ -1,4 +1,6 @@
-.PHONY: all test smoke app bundle release sources app-check app-preview stream
+.DELETE_ON_ERROR:
+.PHONY: all guest deps lint test sanitize smoke app bundle release-check release publish sources app-check app-preview stream
+.PHONY: lint-blood lint-native lint-scripts lint-workflows
 
 VERSION := $(shell sed -n 's/^ *version: "\(.*\)"$$/\1/p' package.blood)
 ENGINE := .build/supalight .build/supalight-vm
@@ -6,16 +8,51 @@ GUEST := .build/guest/.ready
 APP := .build/Supalight.app
 SIGNED := $(APP)/Contents/_CodeSignature/CodeResources
 ARCHIVE := supalight-$(VERSION)-arm64.zip
-STREAM_BLOOD := $(wildcard stream/*.blood) workspace.blood
+SOURCES := supalight-$(VERSION)-sources.tar
+WORKSPACE := workspace.blood package.lock Makefile
+STREAM_BLOOD := $(wildcard stream/*.blood) $(WORKSPACE)
 STREAM_NATIVE := stream/stream.h stream/stream_abi.h stream/io.c
+STREAM_TEST := $(wildcard stream/test/*.c)
+WARNINGS := -std=c17 -Wall -Wextra -Werror
+SCRIPTS = $(shell find app scripts test -type f -exec grep -El '^\#!.*/(ba)?sh$$' {} +)
+ifeq ($(shell uname -s),Darwin)
 ZIG := zig-aarch64-macos-0.16.0
+LINKER := .build/toolchain/ld.lld
+endif
 
 all: $(ENGINE) $(GUEST)
 
-test: $(ENGINE) stream
-	blood test
-	blood check
-	blood lint
+guest: $(GUEST)
+
+deps:
+	blood pkg fetch
+
+lint: lint-blood lint-native lint-scripts lint-workflows
+
+lint-blood: deps
+	@report=$$(blood --frozen lint --dead 2>&1); result=$$?; printf '%s\n' "$$report"; \
+		test $$result -eq 0 && printf '%s\n' "$$report" | grep -Fxq 'ok: 0 lint findings'
+
+lint-native:
+	$(CC) $(WARNINGS) -fsyntax-only -fobjc-arc host/*.m app/*.m
+	$(CC) $(WARNINGS) -fsyntax-only stream/*.c $(STREAM_TEST)
+
+lint-scripts:
+	mise exec -- shellcheck --severity=warning $(SCRIPTS)
+	mise exec -- shellcheck --severity=warning --shell=busybox guest/boot guest/idle guest/lease guest/shutdown
+	mise exec -- ruff check scripts test
+
+lint-workflows:
+	mise exec -- arbitre --shellcheck=shellcheck .github/workflows/*.yml
+
+test: lint $(ENGINE) .build/supalight-app stream sanitize
+	blood --frozen pkg fetch
+	blood --frozen check
+	blood --frozen test
+
+sanitize: .build/stream/check-asan .build/stream/check-ubsan
+	.build/stream/check-asan
+	UBSAN_OPTIONS=halt_on_error=1 .build/stream/check-ubsan
 
 smoke: all
 	./test/smoke
@@ -24,12 +61,18 @@ app: $(SIGNED)
 
 bundle: .build/$(ARCHIVE)
 
-release: app .build/sparkle/.ready
-	./scripts/release $(ARCHIVE)
+release-check: test app-check
+	SUPALIGHT_BIN="$(CURDIR)/$(APP)/Contents/Resources/engine/supalight" ./test/smoke
+
+release:
+	./scripts/release $(ARCHIVE) $(SOURCES)
+
+publish:
+	./scripts/publish $(VERSION) $(ARCHIVE) $(SOURCES)
 
 sources: $(GUEST)
-	python3 scripts/sources.py .build/release/supalight-$(VERSION)-sources.tar
-	cd .build/release && shasum -a 256 supalight-$(VERSION)-sources.tar > supalight-$(VERSION)-sources.tar.sha256
+	python3 scripts/sources.py .build/release/$(SOURCES)
+	cd .build/release && shasum -a 256 $(SOURCES) > $(SOURCES).sha256
 
 app-check: app
 	./test/setup $(APP)
@@ -49,12 +92,12 @@ app-preview:
 stream: .build/stream/check
 	$<
 
-.build/supalight: $(wildcard *.blood)
+.build/supalight: $(wildcard *.blood) $(WORKSPACE)
 	mkdir -p $(@D)
 	blood build -o $@.tmp
 	mv $@.tmp $@
 
-.build/supalight-vm: workspace.blood $(wildcard host/* guest/*.h) $(STREAM_BLOOD) $(STREAM_NATIVE)
+.build/supalight-vm: $(wildcard host/* guest/*.h) $(STREAM_BLOOD) $(STREAM_NATIVE)
 	mkdir -p $(@D)
 	blood build supalight.vm.main -o $@.tmp
 	codesign --force --sign - --entitlements host/entitlements.plist $@.tmp
@@ -67,10 +110,10 @@ $(GUEST): $(wildcard guest/*) .build/linux/network
 	cd $(@D) && mv ../export/Image ../export/system.ext4 ../export/installed ../export/GPL-2.0 .
 	touch $@
 
-.build/linux/network: $(wildcard guest/*.blood) $(STREAM_BLOOD) .build/sysroot/.ready .build/toolchain/ld.lld
+.build/linux/network: $(wildcard guest/*.blood) $(STREAM_BLOOD) .build/sysroot/.ready $(LINKER) | deps
 	mkdir -p $(@D)
 	export BLOOD_MUSL_SYSROOT=$(abspath .build/sysroot) PATH="$(abspath .build/toolchain):$$PATH" && \
-		blood build supalight.guest.main --release --target aarch64-linux-musl -o $@.tmp
+		blood --frozen build supalight.guest.main --release --target aarch64-linux-musl -o $@.tmp
 	mv $@.tmp $@
 
 .build/sysroot/.ready: guest/Dockerfile
@@ -92,10 +135,15 @@ $(GUEST): $(wildcard guest/*) .build/linux/network
 	cd stream && blood build --release --emit staticlib --emit-header ../$(@D)/stream_abi.h -o ../$@
 	cmp $(@D)/stream_abi.h stream/stream_abi.h
 
-.build/stream/check: .build/stream/libstream.a $(wildcard stream/test/*.c stream/test/*.h)
-	$(CC) -O2 -std=c17 -Wall -Wextra -Werror -pthread $(wildcard stream/test/*.c) $< -o $@
+.build/stream/check: .build/stream/libstream.a $(STREAM_TEST) $(wildcard stream/test/*.h)
+	$(CC) -O2 $(WARNINGS) -pthread $(STREAM_TEST) $< -o $@
 
-.build/supalight-app: $(wildcard app/*.blood app/*.m) workspace.blood
+.build/stream/check-%: $(STREAM_BLOOD) $(STREAM_NATIVE) $(STREAM_TEST) $(wildcard stream/test/*.h)
+	mkdir -p $(@D)
+	cd stream && blood --frozen build --release --$* --emit staticlib -o ../$(@D)/libstream-$*.a
+	$(CC) -O1 -g $(WARNINGS) -pthread -fsanitize=address,undefined -fno-sanitize-recover=all $(STREAM_TEST) $(@D)/libstream-$*.a -o $@
+
+.build/supalight-app: $(wildcard app/*.blood app/*.m) $(WORKSPACE)
 	mkdir -p $(@D)
 	blood build supalight.app.main --release -o $@.tmp
 	mv $@.tmp $@

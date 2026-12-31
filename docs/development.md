@@ -61,7 +61,15 @@ The block and ext4 drivers are built in, so the kernel mounts the system image i
 
 ## Build
 
-You need the Xcode Command Line Tools, [Blood](https://github.com/anomalyco/blood) 0.0.28 and the Docker CLI with Buildx. The current Docker engine must support `linux/arm64` builds. If you use [mise](https://mise.jdx.dev/), run `mise install` for the [pinned tools](../mise.toml).
+On an Apple silicon Mac, install the Xcode Command Line Tools and [mise](https://mise.jdx.dev/). Run these commands from the repository root to install the [pinned tools](../mise.toml) and the [Git hooks](../hk.pkl).
+
+```sh
+mise trust
+mise install
+mise run hooks:install
+```
+
+Use `mise exec -- make test` if your shell does not activate mise. Building the guest also needs the Docker CLI with Buildx and an engine that supports `linux/arm64` builds.
 
 Run `make app` in the repository root to build `.build/Supalight.app`. The first build compiles the Linux kernel. Follow the [installation steps](./usage.md) to use the app.
 
@@ -75,9 +83,17 @@ Run `make app` in the repository root to build `.build/Supalight.app`. The first
 
 ## Test
 
+Before each commit, hk runs the lint checks that match the staged files. Before a push, it runs `make test`. Changes to the kernel configuration, modules, headers, Kbuild or Dockerfile also trigger `make guest`.
+
+[CI](../.github/workflows/ci.yml) runs on pull requests and pushes to `main`. Depot runs `make test` on macOS and builds the guest on ARM Linux with Clang and LLD. Both jobs reject lockfile changes. The VM checks run on the release Mac.
+
 | Command | What it does |
 | --- | --- |
-| `make test` | Runs `blood test`, `blood check` and `blood lint`, compiles the worker, and runs the `stream` harness on the Mac. |
+| `make lint` | Checks Blood lint and dead code, compiles Mac native sources with warnings as errors, and runs ShellCheck, Ruff and Arbitre. |
+| `make sanitize` | Runs the stream harness with AddressSanitizer and UndefinedBehaviorSanitizer in separate Blood builds. |
+| `make test` | Runs lint, type checks, Blood tests and the normal and sanitized stream harnesses. Builds the CLI, worker and app binary without starting a VM. |
+| `make guest` | Builds the Linux program, kernel, modules and system image. Module warnings fail the build. |
+| `make release-check` | Runs `make test`, `make app-check` and the smoke suite against the bundled engine without release credentials. |
 | `make smoke` | Runs `test/smoke` against a temporary VM with its own folder under `/tmp`. Needs Python 3.9 or later. |
 | `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM. |
 | `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
@@ -104,13 +120,13 @@ The installed app offers system setup once. [app/authorize.applescript](../app/a
 
 ### Sign a release
 
-Use a clean checkout of the release commit on an Apple silicon Mac with Xcode and a running engine. Check the version in [package.blood](../package.blood). The [mise configuration](../mise.toml) pins Blood, fnox and the 1Password CLI.
+Use a clean checkout under `/Users` on an Apple silicon Mac with Xcode and a running engine. The smoke suite checks bind mounts under `/Users`, `/tmp` and `/var/folders`. Check the version in [package.blood](../package.blood). The [mise configuration](../mise.toml) pins Blood, fnox and the 1Password CLI.
 
 1. Run `mise trust` and `mise install`.
 2. Connect the 1Password CLI to the desktop app. If you have multiple accounts, set `OP_ACCOUNT` to the account that holds the signing vault. You can put it under `[env]` in the ignored `mise.local.toml`.
-3. Run `mise run test`, then `mise run release`. Approve the 1Password prompt when it appears.
-4. Run `mise run sources` from the same commit.
-5. Create a GitHub release tagged `vVERSION` using the version in `package.blood`, for example `v0.1.0`. Attach the ZIP, source tar, both SHA-256 files and `appcast.xml` from `.build/release/`. Keep the filenames and file contents unchanged. Mark the release as Latest when it is ready for automatic checks.
+3. Run `mise exec -- make release`. It runs `make release-check` and collects sources before requesting signing credentials. Approve the 1Password prompt when it appears.
+4. Review the ZIP, source tar, both SHA-256 files and `appcast.xml` in `.build/release/`. The local manifest named after the Git commit records the hashes of all five files.
+5. To publish, authenticate the GitHub CLI and run `make publish` from the same commit. The [publish script](../scripts/publish) verifies the files against the manifest and refuses an existing version tag. It creates `vVERSION` on GitHub and marks the release as Latest for automatic updates.
 
 The [apple profile](../.github/fnox.toml) supplies the Developer ID certificate and App Store Connect key. The [signing script](../scripts/sign) imports the certificate into a temporary keychain, signs the CLI, worker, Docker tools, Sparkle and app, then submits the ZIP to Apple. Only the worker gets the virtualization entitlement.
 
@@ -118,6 +134,6 @@ The [release script](../scripts/release) staples the ticket to the app and build
 
 ### In-app updates
 
-Only `mise run release` bundles [Sparkle](https://sparkle-project.org/). The [updates profile](../.github/fnox.toml) reads the private key from the **Supalight Update Signing** item in 1Password. [scripts/appcast](../scripts/appcast) signs the final ZIP and feed, then verifies both signatures and the download URL.
+Only `make release` bundles [Sparkle](https://sparkle-project.org/). The [updates profile](../.github/fnox.toml) reads the private key from the **Supalight Update Signing** item in 1Password. [scripts/appcast](../scripts/appcast) signs the final ZIP and feed, then verifies both signatures and the download URL.
 
 The app reads `appcast.xml` from the latest GitHub release and verifies it with the public key in [app/Info.plist](../app/Info.plist). Each feed links to the ZIP under its matching version tag. Sparkle verifies the ZIP before extraction and offers to relaunch the app. Keep the same signing key across releases so installed copies can verify new updates.

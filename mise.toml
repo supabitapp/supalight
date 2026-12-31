@@ -5,17 +5,15 @@ locked = true
 
 [tools]
 "github:anomalyco/blood" = "0.0.28"
+hk = "2.18.0"
+"github:jdx/arbitre" = "3.1.0"
+ruff = "0.17.8"
+shellcheck = "0.11.0"
 fnox = "1.35.0"
 1password-cli = "2.39.0"
 
-[tasks.test]
-run = "make test"
+[env]
+HK_CONFIG_DIR = "{{config_root}}/.hk-config"
 
-[tasks.bundle]
-run = "make bundle"
-
-[tasks.release]
-run = "make release"
-
-[tasks.sources]
-run = "make sources"
+[tasks."hooks:install"]
+run = "hk install --force-local --mise"

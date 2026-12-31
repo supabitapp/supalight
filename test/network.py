@@ -7,7 +7,6 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-
 IMAGE = "alpine:3.23"
 SERVER = ["sh", "-ec", "while :; do echo ready | nc -l -p 8080; done"]
 

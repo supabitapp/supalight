@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 from network import docker, lan
 
-
 ECHO = """
 const server = require("node:dgram").createSocket("udp4")
 server.on("message", (data, peer) => server.send(data, peer.port, peer.address))

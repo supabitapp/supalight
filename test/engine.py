@@ -13,7 +13,6 @@ from idle import check, connect, get
 from network import IMAGE, docker
 from settings import restart
 
-
 SERVICE = ["sh", "-ec", "trap 'exit 0' TERM; while :; do sleep .1; done"]
 
 

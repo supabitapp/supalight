@@ -1,2 +1,2 @@
 obj-m := flow.o refresh.o
-ccflags-y := -I$(srctree)/fs/fuse
+ccflags-y := -Werror -I$(srctree)/fs/fuse

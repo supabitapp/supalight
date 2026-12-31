@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+
+tag=v$1
+archive=$2
+sources=$3
+commit=$(git rev-parse HEAD)
+cd .build/release
+assets=("$archive" "$archive.sha256" "$sources" "$sources.sha256" appcast.xml)
+if ! shasum -a 256 "${assets[@]}" | cmp - "$commit.sha256"; then
+    echo "Run make release from a clean checkout of $commit before publishing" >&2
+    exit 1
+fi
+existing=$(git ls-remote --tags origin "refs/tags/$tag")
+if [[ -n $existing ]]; then
+    echo "Tag $tag already exists" >&2
+    exit 1
+fi
+gh release create "$tag" --target "$commit" --generate-notes --latest "${assets[@]}"

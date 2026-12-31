@@ -1,0 +1,36 @@
+amends "package://github.com/jdx/hk/releases/download/v2.18.0/hk@2.18.0#/Config.pkl"
+
+hooks {
+  ["pre-commit"] {
+    stash = "git"
+    steps {
+      ["blood"] {
+        glob = List("**/*.blood", "package.lock", "mise.*", "Makefile")
+        check = "make lint-blood"
+      }
+      ["native"] {
+        glob = List("**/*.m", "**/*.h", "stream/**/*.c", "Makefile")
+        check = "make lint-native"
+      }
+      ["scripts"] {
+        glob = List("scripts/**", "test/**", "app/setup", "app/system-links", "guest/boot", "guest/idle", "guest/lease", "guest/shutdown", "ruff.toml", "Makefile")
+        check = "make lint-scripts"
+      }
+      ["workflows"] {
+        glob = List(".github/workflows/**", "Makefile")
+        check = "make lint-workflows"
+      }
+    }
+  }
+  ["pre-push"] {
+    steps {
+      ["test"] {
+        check = "make test"
+      }
+      ["guest"] {
+        glob = List("guest/*.c", "guest/*.h", "guest/Kbuild", "guest/kernel.config", "guest/Dockerfile")
+        check = "make guest"
+      }
+    }
+  }
+}
