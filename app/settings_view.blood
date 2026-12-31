@@ -1,0 +1,163 @@
+namespace supalight.app
+
+priv const SETTING_LABEL: f32 = 92.0
+priv const SETTING_VALUE: f32 = 92.0
+priv const SETTING_GAP: f32 = 12.0
+priv const SETTING_WIDEST: f32 = 320.0
+priv const SETTING_NOTE: f32 = 460.0
+priv const SETTING_KNOB: f32 = 16.0
+
+fn memory_text(mib: u64) -> str {
+    let tenths = (mib * 10 + 512) / 1024
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+priv fn setting(l: Look, mut v: ui.View<Msg>, label: str, note: str, body: |mut ui.View<Msg>, f32| -> ()) {
+    let room = v.width() - SIDEBAR - PAD * 2.0 - SETTING_LABEL - SETTING_GAP
+    v.row(label, ui.Box { gap: SETTING_GAP }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed { pt: SETTING_LABEL }, h: .Fixed { pt: 30.0 }, align: .Center }) { mut v =>
+            words(mut v, "text", label, 13.0, ui.FACE_MEDIUM, l.t.text, .Fill)
+        }
+        v.col("body", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("control", ui.Box { h: .Fixed { pt: 30.0 }, gap: SETTING_GAP, align: .Center }) { mut v => body(mut v, room) }
+            words(mut v, "note", note, 12.0, ui.FACE_REGULAR, l.t.muted, .Fixed { pt: std.num.min(room, SETTING_NOTE) })
+        }
+    }
+}
+
+priv fn setting_slider(l: Look, mut v: ui.View<Msg>, label: str, value: u64, range: ui.kit.SliderSpec, room: f32, text: str, pick: |u64| -> SettingsMsg) {
+    let width = std.num.min(room - SETTING_VALUE - SETTING_GAP, SETTING_WIDEST)
+    let spec = ui.kit.SliderSpec { width, ..range }
+    let at = value.to_f32()
+    let left = (width - SETTING_KNOB) * ui.kit.slider_ratio(at, spec)
+    v.stack("slider", ui.Box.fixed(width, 24.0)) { mut v =>
+        let owner = v.scope_id().child("action")
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.button_box("action", "", .Fill, .Fill, clear, .SettingsAction { action: pick(ui.kit.slider_step_by(at, 1, spec).to_u64()) })
+        v.describe_label(label)
+        v.describe(0, text)
+        v.on_drag { ev =>
+            if ev.kind is .Cancel { return .None }
+            let next = ui.kit.slider_from_ratio((ev.x - ev.rect.x - SETTING_KNOB / 2.0) / (ev.rect.w - SETTING_KNOB), spec)
+            if next == at { .None } else { .Some(.SettingsAction { action: pick(next.to_u64()) }) }
+        }
+        let steps: [(ui.KeyIn, i64); 6] = [(.Left, -1), (.Down, -1), (.Right, 1), (.Up, 1), (.PageDown, -10), (.PageUp, 10)]
+        for (key, by) in steps { v.on_key(key, ui.Mods {}, .SettingsAction { action: pick(ui.kit.slider_step_by(at, by, spec).to_u64()) }) }
+        v.on_key(.Home, ui.Mods {}, .SettingsAction { action: pick(ui.kit.slider_from_ratio(0.0, spec).to_u64()) })
+        v.on_key(.End, ui.Mods {}, .SettingsAction { action: pick(ui.kit.slider_from_ratio(1.0, spec).to_u64()) })
+        v.stack("visual", ui.Box.fill()) { mut v =>
+            v.decorative()
+            v.row("line", ui.Box { align: .Center, ..ui.Box.fill() }) { mut v =>
+                let used = v.style(ui.Style { corners: .Capsule, bg: .Some(l.t.text) })
+                v.rect("used", ui.Box { style: used, ..ui.Box.fixed(left + SETTING_KNOB / 2.0, 4.0) })
+                let rest = v.style(ui.Style { corners: .Capsule, bg: .Some(l.t.text.with_alpha(0.18)) })
+                v.rect("rest", ui.Box { style: rest, w: .Fill, h: .Fixed { pt: 4.0 } })
+            }
+            v.row("place", ui.Box { align: .Center, pad: ui.Insets { left }, ..ui.Box.fill() }) { mut v =>
+                let knob = v.style(ui.Style {
+                    corners: .Circle, bg: .Some(if l.theme is .Dark { l.t.text } else { l.t.bg }), focus_for: owner
+                    border_w: 1.0, border: .Some(l.t.text.with_alpha(0.22)), shadow_blur: 2.0, shadow_dy: 0.5, shadow_alpha: 0.24
+                })
+                v.rect("knob", ui.Box { style: knob, ..ui.Box.fixed(SETTING_KNOB, SETTING_KNOB) })
+            }
+        }
+    }
+    words(mut v, "value", text, 13.0, ui.FACE_REGULAR, l.t.text, .Fixed { pt: SETTING_VALUE })
+}
+
+priv fn fixed_setting(l: Look, mut v: ui.View<Msg>, label: str, text: str, name: str) {
+    setting(l, mut v, label, "Set by $name in the environment, which overrides the saved value.") { mut v, _room =>
+        words(mut v, "value", text, 13.0, ui.FACE_REGULAR, l.t.text, .Fill)
+    }
+}
+
+priv fn setting_controls(l: Look, mut v: ui.View<Msg>, p: Preferences, r: SettingsReport) {
+    let c = r.chosen
+    let cpus = p.cpus ?? c.cpus
+    let cpus_text = "$cpus of ${r.cores}"
+    if c.cpus_from == .Environment {
+        fixed_setting(l, mut v, "CPUs", cpus_text, "SUPALIGHT_CPUS")
+    } else {
+        setting(l, mut v, "CPUs", "The most cores containers can use at once.") { mut v, room =>
+            let spec = ui.kit.SliderSpec { min: 1.0, max: r.cores.to_f32(), step: 1.0 }
+            setting_slider(l, mut v, "CPUs", cpus, spec, room, cpus_text) { count => .Cpus { count } }
+        }
+    }
+    let memory = p.memory ?? c.memory
+    let memory_label = "${memory_text(memory)} of ${memory_text(r.physical)} GB"
+    if c.memory_from == .Environment {
+        fixed_setting(l, mut v, "Memory", memory_label, "SUPALIGHT_MEMORY_MIB")
+    } else {
+        setting(l, mut v, "Memory", "The most memory the engine can take from macOS and your other apps.") { mut v, room =>
+            let spec = ui.kit.SliderSpec { min: 1024.0, max: r.physical.to_f32(), step: 1024.0 }
+            setting_slider(l, mut v, "Memory", memory, spec, room, memory_label) { mib => .Memory { mib } }
+        }
+    }
+    let sync = p.sync ?? c.sync
+    let full = sync == "full"
+    if c.sync_from == .Environment {
+        fixed_setting(l, mut v, "Disk sync", if full { "Full" } else { "Standard" }, "SUPALIGHT_DISK_SYNC")
+    } else {
+        setting(l, mut v, "Disk sync", "Full also flushes the drive’s own cache. Writes are slower but safer if the Mac loses power.") { mut v, _room =>
+            ui.kit.segments(mut v, "modes", ["Standard", "Full"], if full { 1 } else { 0 }, 180.0, l.theme) { at =>
+                .SettingsAction { action: .Sync { mode: if at == 1 { "full" } else { "fsync" } } }
+            }
+        }
+    }
+    ui.kit.divider_h(mut v, "disk-rule", l.theme)
+    let (used, note) = match r.disk {
+        .Some(d) => ("${bytes(d.used)} used", "Holds images, containers and volumes. Grows as needed up to ${bytes(d.limit)}.")
+        .None => ("Not created yet", "The engine creates it on the first start.")
+    }
+    setting(l, mut v, "Data disk", note) { mut v, _room =>
+        words(mut v, "value", used, 13.0, ui.FACE_REGULAR, l.t.text, .Fill)
+    }
+}
+
+priv fn settings_state(s: State, l: Look, mut v: ui.View<Msg>, pending: bool) {
+    let (text, action) = match s.engine {
+        .Running if pending => ("The engine is still using its earlier settings. Stop it, then start it again to apply the saved ones. Stopping the engine stops running containers.", "Stop engine")
+        .Stopped => ("The engine is stopped. It uses the saved settings when it starts.", "Start engine")
+        .Failed { reason } => (reason.clone(), "Start engine")
+        _ => ("Saved changes apply the next time the engine starts.", "")
+    }
+    let room = v.width() - SIDEBAR - PAD * 2.0
+    words(mut v, "state", text, 12.0, ui.FACE_REGULAR, if s.engine is .Failed { .. } { l.danger } else { l.t.muted }, .Fixed { pt: std.num.min(room, SETTING_LABEL + SETTING_GAP + SETTING_NOTE) })
+    v.describe_live_polite()
+    if action != "" { ui.kit.button(mut v, "power", action, ui.kit.ButtonStyle { kind: .Secondary }, l.theme, .Power) }
+}
+
+priv fn save_button(l: Look, mut v: ui.View<Msg>, ready: bool) {
+    if !ready { return ui.kit.button(mut v, "save", "Save changes", ui.kit.ButtonStyle { kind: .Secondary, disabled: true }, l.theme, .SettingsAction { action: .Save }) }
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        color: .Some(l.t.bg)
+        bg: .Some(l.t.text)
+        hover_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.12))
+        pressed_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.22))
+    })
+    v.button_box("save", "Save changes", .Hug, .Fixed { pt: 32.0 }, st, .SettingsAction { action: .Save })
+}
+
+fn settings_view(s: State, l: Look, mut v: ui.View<Msg>) {
+    v.row("heading", ui.Box { align: .Center, h: .Fixed { pt: 52.0 }, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        words(mut v, "name", "Settings", 16.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
+    }
+    let p = s.preferences
+    v.scroll("settings", ui.Box { gap: 16.0, pad: ui.Insets { left: PAD, top: 6.0, right: PAD, bottom: PAD }, ..ui.Box.fill() }) { mut v =>
+        if p.report is .Some(r) { setting_controls(l, mut v, p, r) }
+        if p.problem != "" {
+            words(mut v, "problem", p.problem, 12.0, ui.FACE_REGULAR, l.danger, .Fill)
+            v.describe_live_polite()
+        }
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            if p.report.is_some() { save_button(l, mut v, !p.changes().is_empty()) }
+            if p.report.is_some() || p.problem != "" {
+                ui.kit.button(mut v, "reset", "Reset to defaults", ui.kit.ButtonStyle { kind: .Secondary, disabled: !p.resettable() }, l.theme, .SettingsAction { action: .Reset })
+            }
+        }
+        if p.report is .Some(r) { settings_state(s, l, mut v, r.pending) }
+    }
+}

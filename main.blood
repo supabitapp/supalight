@@ -205,6 +205,18 @@ priv fn status(home: str, host: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.
     1
 }
 
+priv fn private_home(home: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(home)? {
+        std.sys.Fs.create_dir_mode(home, 0o700) catch {
+            e => { if !(e.kind is .Exists) { fail e } },
+        }
+    }
+    let state = std.sys.Fs.stat(home)?
+    if state.kind is .Dir && (state.mode & 0o077) == 0 { return true }
+    std.sys.Stdio.eprintln("Supalight needs a private directory (mode 0700) at $home")
+    false
+}
+
 priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
     let host = "unix://$home/docker.sock"
     if !home.starts_with("/") || home.len() > 90 {
@@ -216,6 +228,11 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
         return 0
     }
     if command == "status" { return status(home, host)? }
+    if command == "settings" {
+        let args: Vec<str> = []
+        while std.sys.Env.arg(args.len() + 1) is .Some(arg) { args.push(arg) }
+        return configure(home, args, this_mac())?
+    }
     let option = std.sys.Env.arg(1)
     if command == "setup" && (option.is_none() || option == .Some("--remove")) && std.sys.Env.arg(2).is_none() {
         let path = std.sys.Process.self_path()?
@@ -234,26 +251,17 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
     let force = option == .Some("--force") && std.sys.Env.arg(2).is_none()
     let stopping = command == "stop" && (option.is_none() || force)
     if command != "serve" && !start && !stopping {
-        std.sys.Stdio.write_out("Usage: supalight start | status | socket | stop [--force] | setup [--remove]\n")?
+        std.sys.Stdio.write_out("Usage: supalight start | status | socket | stop [--force] | settings [NAME=VALUE ... | reset] [--json] | setup [--remove]\n")?
         return if command == "help" { 0 } else { 2 }
     }
-    if !std.sys.Fs.exists(home)? {
-        if command == "stop" { return 0 }
-        std.sys.Fs.create_dir_mode(home, 0o700) catch {
-            e => { if !(e.kind is .Exists) { fail e } },
-        }
-    }
-    let state = std.sys.Fs.stat(home)?
-    if !(state.kind is .Dir) || (state.mode & 0o077) != 0 {
-        std.sys.Stdio.eprintln("Supalight needs a private directory (mode 0700) at $home")
-        return 2
-    }
+    if command == "stop" && !std.sys.Fs.exists(home)? { return 0 }
+    if !private_home(home)? { return 2 }
     if command == "stop" {
         if std.sys.Fs.with_lock("$home/control.lock", .Exclusive, || { stop(home, force)? })? { return 0 }
         std.sys.Stdio.eprintln("Timed out waiting for the VM to stop. Shutdown may still be in progress. Check $home/machine.log. To end the remaining containers, repeat with stop --force. Unfinished writes can be lost.")
         return 1
     }
-    let settings = match requested() {
+    let settings = match requested(home, this_mac())? {
         .Ok(settings) => settings,
         .Err(reason) => {
             std.sys.Stdio.eprintln(reason)

@@ -14,16 +14,116 @@ priv const PAGE_SIZE: i32 = 29
 priv const PROCESSORS: i32 = 58
 priv const PAGES: i32 = 200
 
-priv fn size(cores: i64, pages: i64, page_size: i64) -> (u64, u64) {
-    let cpus = if cores < 1 { 1 } else if cores > 64 { 64 } else { cores }
-    let half = pages / 2 * page_size / 1048576
-    let memory = if half < 512 { 512 } else if half > 8192 { 8192 } else { half }
-    (cpus.to_u64(), memory.to_u64())
+priv const MIB: i64 = 1048576
+priv const GIB: u64 = 1073741824
+priv const MOST_CPUS: u64 = 64
+priv const LEAST_MEMORY: u64 = 512
+
+@derive(Copy)
+priv struct Mac { cores: u64, memory: u64 }
+
+priv fn mac(cores: i64, pages: i64, page_size: i64) -> Mac {
+    Mac {
+        cores: std.num.clamp(cores, 1, MOST_CPUS.to_i64()).to_u64()
+        memory: std.num.max(pages * page_size / MIB, LEAST_MEMORY.to_i64()).to_u64()
+    }
 }
 
-priv fn setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
-    let .Some(text) = std.sys.Env.var_non_empty(name) else { return fallback }
-    std.num.parse_u64(text) ?? 0
+priv fn Mac.share(m: Mac) -> u64 { std.num.clamp(m.memory / 2, LEAST_MEMORY, 8192) }
+
+priv fn this_mac() -> Mac needs { Machine } {
+    mac(Machine.sysconf(PROCESSORS), Machine.sysconf(PAGES), Machine.sysconf(PAGE_SIZE))
+}
+
+priv struct Choices { cpus: Option<u64> = .None, memory: Option<u64> = .None, sync: Option<str> = .None }
+
+priv const CHOICES: [str; 3] = ["SUPALIGHT_CPUS", "SUPALIGHT_MEMORY_MIB", "SUPALIGHT_DISK_SYNC"]
+
+priv fn Choices.put(mut c: Choices, name: str, value: str, mac: Mac) -> Result<(), str> {
+    if name == CHOICES[0] {
+        let cpus = std.num.parse_u64(value) ?? 0
+        if cpus < 1 || cpus > MOST_CPUS { return .Err("$name must be a number from 1 to $MOST_CPUS") }
+        c.cpus = .Some(cpus)
+    } else if name == CHOICES[1] {
+        let memory = std.num.parse_u64(value) ?? 0
+        if memory < LEAST_MEMORY || memory > mac.memory { return .Err("$name must be a number from $LEAST_MEMORY to ${mac.memory}") }
+        c.memory = .Some(memory)
+    } else if name == CHOICES[2] {
+        if value != "fsync" && value != "full" { return .Err("$name must be fsync or full") }
+        c.sync = .Some(value.clone())
+    } else {
+        return .Err("$name cannot be saved. Choose from ${std.text.join(CHOICES.to_vec(), ", ")}")
+    }
+    .Ok(())
+}
+
+priv fn Choices.parse(mut c: Choices, line: str, mac: Mac) -> Result<(), str> {
+    let .Ok(at) = try line.find("=") else { return .Err("Expected NAME=VALUE, not $line") }
+    c.put(line[0..at].clone(), line[at + 1..line.len()].clone(), mac)
+}
+
+priv fn Choices.record(c: Choices) -> str {
+    let out = ""
+    if c.cpus is .Some(cpus) { out.push("${CHOICES[0]}=$cpus\n") }
+    if c.memory is .Some(memory) { out.push("${CHOICES[1]}=$memory\n") }
+    if c.sync is .Some(sync) { out.push("${CHOICES[2]}=$sync\n") }
+    out
+}
+
+priv fn overrides(mac: Mac) -> Result<Choices, str> needs { std.sys.Env } {
+    let c = Choices {}
+    for name in CHOICES {
+        if std.sys.Env.var_non_empty(name) is .Some(value) { c.put(name, value, mac)? }
+    }
+    .Ok(move c)
+}
+
+priv fn saved(home: str, mac: Mac) -> Result<Choices, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$home/preferences"
+    let c = Choices {}
+    if !std.sys.Fs.exists(path)? { return .Ok(move c) }
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read(path)?).lines() {
+        if c.parse(line, mac) is .Err(reason) {
+            return .Err("Cannot use the saved settings. $reason. Run supalight settings reset to return to the defaults.")
+        }
+    }
+    .Ok(move c)
+}
+
+priv fn save(home: str, changes: Vec<str>, mac: Mac) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$home/preferences"
+    if changes == ["reset"] {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        return .Ok(())
+    }
+    let c = match saved(home, mac)? { .Ok(c) => c, .Err(reason) => { return .Err(reason) } }
+    for change in changes { c.parse(change, mac)? }
+    std.sys.write_text("$path.new", c.record())?
+    std.sys.Fs.rename("$path.new", path)?
+    .Ok(())
+}
+
+@derive(std.Json, Copy, Eq)
+priv enum Origin { Default, Saved, Environment }
+
+priv fn Origin.label(o: Origin) -> str { match o { .Default => "default", .Saved => "saved", .Environment => "environment" } }
+
+@derive(std.Json)
+priv struct Resources { cpus: u64, cpus_from: Origin, memory: u64, memory_from: Origin, sync: str, sync_from: Origin }
+
+priv fn pick<T: std.Clone>(override: Option<T>, saved: Option<T>, fallback: T) -> (T, Origin) {
+    if override is .Some(value) { return (value.clone(), .Environment) }
+    if saved is .Some(value) { return (value.clone(), .Saved) }
+    (fallback.clone(), .Default)
+}
+
+priv fn resources(home: str, mac: Mac) -> Result<Resources, str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let over = match overrides(mac) { .Ok(c) => c, .Err(reason) => { return .Err(reason) } }
+    let kept = match saved(home, mac)? { .Ok(c) => c, .Err(reason) => { return .Err(reason) } }
+    let (cpus, cpus_from) = pick(over.cpus, kept.cpus, mac.cores)
+    let (memory, memory_from) = pick(over.memory, kept.memory, mac.share())
+    let (sync, sync_from) = pick(over.sync, kept.sync, "fsync")
+    .Ok(Resources { cpus, cpus_from, memory, memory_from, sync, sync_from })
 }
 
 priv fn valid_ports(ports: str) -> bool {
@@ -36,18 +136,13 @@ priv fn valid_ports(ports: str) -> bool {
     true
 }
 
-priv fn requested() -> Result<Settings, str> needs { std.sys.Env, Machine } {
-    let (cores, half) = size(Machine.sysconf(PROCESSORS), Machine.sysconf(PAGES), Machine.sysconf(PAGE_SIZE))
-    let cpus = setting("SUPALIGHT_CPUS", cores)
-    let memory = setting("SUPALIGHT_MEMORY_MIB", half)
-    if cpus == 0 || memory < 512 || memory > 1048576 { return .Err("Invalid CPU count or memory size") }
-    let sync = std.sys.Env.var_non_empty("SUPALIGHT_DISK_SYNC") ?? "fsync"
-    if sync != "fsync" && sync != "full" { return .Err("SUPALIGHT_DISK_SYNC must be fsync or full") }
+priv fn requested(home: str, mac: Mac) -> Result<Settings, str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let chosen = match resources(home, mac)? { .Ok(chosen) => chosen, .Err(reason) => { return .Err(reason) } }
     let seconds: Option<u32> = try std.num.parse_u32(std.sys.Env.var_non_empty("SUPALIGHT_IDLE_SECONDS") ?? "60")
     let .Some(idle) = seconds else { return .Err("SUPALIGHT_IDLE_SECONDS must be a non-negative integer") }
     let ports = std.sys.Env.var("SUPALIGHT_HOST_PORTS") ?? "all"
     if !valid_ports(ports) { return .Err("SUPALIGHT_HOST_PORTS must be all, none, or comma-separated TCP ports") }
-    .Ok(Settings { cpus, memory, idle, sync, ports })
+    .Ok(Settings { cpus: chosen.cpus, memory: chosen.memory, idle, sync: chosen.sync.clone(), ports })
 }
 
 priv fn conflict(active: str, wanted: str) -> Option<str> {
@@ -72,11 +167,83 @@ priv fn grants(record: str) -> str {
     ""
 }
 
+@derive(std.Json, Copy)
+priv struct Disk { used: u64, limit: u64 }
+
+@derive(std.Json)
+priv struct Report { chosen: Resources, cores: u64, physical: u64, disk: Option<Disk>, saved: bool, pending: bool }
+
+priv fn disk_use(home: str) -> Option<Disk> needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$home/data.raw"
+    if !std.sys.Fs.exists(path)? { return .None }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.native_fd(fd).is_none() { return .None }
+    let state = fd.fstat() catch { std.os.Errno { code } => { fail std.sys.io_of(code, path) } }
+    .Some(Disk { used: std.sys.stat_blocks(state).to_u64() * 512, limit: std.sys.stat_size(state).to_u64() })
+}
+
+priv fn active(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = "$home/machine.lock"
+    if !std.sys.Fs.exists(lock)? { return "" }
+    std.sys.Fs.with_lock("$home/control.lock", .ExclusiveNonBlocking, || {
+        if locked(lock)? { std.sys.Fs.read_text("$home/settings") ?? "" } else { "" }
+    }) catch {
+        e => {
+            if !(e.kind is .WouldBlock) { fail e }
+            ""
+        },
+    }
+}
+
+priv fn Resources.pending(r: Resources, active: str) -> bool {
+    if active.is_empty() { return false }
+    let now = Choices { cpus: .Some(r.cpus), memory: .Some(r.memory), sync: .Some(r.sync.clone()) }
+    let running = active.lines()
+    std.slice.any(now.record().lines(), { line => !running.contains(line) })
+}
+
+priv fn gib(bytes: u64) -> str {
+    let tenths = (bytes * 10 + GIB / 2) / GIB
+    if tenths % 10 == 0 { "${tenths / 10} GiB" } else { "${tenths / 10}.${tenths % 10} GiB" }
+}
+
+priv fn Report.text(r: Report) -> str {
+    let c = r.chosen
+    let out = "${CHOICES[0]}=${c.cpus} (${c.cpus_from.label()})\n${CHOICES[1]}=${c.memory} (${c.memory_from.label()})\n${CHOICES[2]}=${c.sync} (${c.sync_from.label()})\n"
+    if r.disk is .Some(d) { out.push("Data disk: ${gib(d.used)} used, grows up to ${gib(d.limit)}\n") }
+    if r.pending { out.push("The active instance keeps its earlier settings. Run supalight stop, then supalight start to apply these.\n") }
+    out
+}
+
+priv fn configure(home: str, args: Vec<str>, mac: Mac) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let changes = [arg.clone() for arg in args if arg != "--json"]
+    if !changes.is_empty() {
+        if !private_home(home)? { return 2 }
+        if std.sys.Fs.with_lock("$home/preferences.lock", .Exclusive, || { save(home, changes, mac)? })? is .Err(reason) {
+            std.sys.Stdio.eprintln(reason)
+            return 2
+        }
+    }
+    let chosen = match resources(home, mac)? {
+        .Ok(chosen) => chosen,
+        .Err(reason) => {
+            std.sys.Stdio.eprintln(reason)
+            return 2
+        },
+    }
+    let pending = chosen.pending(active(home)?)
+    let report = Report { chosen: move chosen, cores: mac.cores, physical: mac.memory, disk: disk_use(home)?, saved: std.sys.Fs.exists("$home/preferences")?, pending }
+    std.sys.Stdio.write_out(if args.contains("--json") { "${std.json.encode(report)}\n" } else { report.text() })?
+    0
+}
+
 test "the VM gets every core and half the memory up to 8 GiB" {
-    assert size(18, 8388608, 16384) == (18, 8192)
-    assert size(8, 524288, 16384) == (8, 4096)
-    assert size(96, 33554432, 16384) == (64, 8192)
-    assert size(-1, -1, 16384) == (1, 512)
+    let macs: [(i64, i64, u64, u64); 4] = [(18, 8388608, 18, 8192), (8, 524288, 8, 4096), (96, 33554432, 64, 8192), (-1, -1, 1, 512)]
+    for (cores, pages, cpus, memory) in macs {
+        let mac = mac(cores, pages, 16384)
+        assert mac.cores == cpus && mac.share() == memory
+    }
 }
 
 test "the host callback policy accepts only explicit ports or a named policy" {
@@ -111,4 +278,69 @@ test "status describes the grants in the active record" {
     assert grants(open.record()) == "Host callback ports: all\n"
     assert grants(Settings { ports: "3000,8080", ..open.clone() }.record()) == "Host callback ports: 3000,8080\n"
     assert grants("") == ""
+}
+
+priv const SAMPLE: Mac = Mac { cores: 8, memory: 16384 }
+
+test "saved settings persist, keep each other and reset to the defaults" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        assert configure("/state", [], SAMPLE)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "SUPALIGHT_CPUS=8 (default)\nSUPALIGHT_MEMORY_MIB=8192 (default)\nSUPALIGHT_DISK_SYNC=fsync (default)\n"
+        assert !std.sys.Fs.exists("/state")?
+        assert configure("/state", ["SUPALIGHT_CPUS=4", "SUPALIGHT_DISK_SYNC=full"], SAMPLE)? == 0
+        assert configure("/state", ["SUPALIGHT_MEMORY_MIB=2048"], SAMPLE)? == 0
+        let .Ok(chosen) = requested("/state", SAMPLE)? else { fail std.Malformed { at: 0 } }
+        assert chosen.record() == "SUPALIGHT_CPUS=4\nSUPALIGHT_MEMORY_MIB=2048\nSUPALIGHT_IDLE_SECONDS=60\nSUPALIGHT_DISK_SYNC=full\nSUPALIGHT_HOST_PORTS=all\n"
+        for _ in 0..2u64 { assert configure("/state", ["reset"], SAMPLE)? == 0 }
+        let .Ok(back) = requested("/state", SAMPLE)? else { fail std.Malformed { at: 0 } }
+        assert back.cpus == 8 && back.memory == 8192 && back.sync == "fsync"
+    }
+}
+
+test "a rejected change saves nothing" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        assert configure("/state", ["SUPALIGHT_CPUS=4"], SAMPLE)? == 0
+        let refused: [str; 9] = [
+            "SUPALIGHT_CPUS=0", "SUPALIGHT_CPUS=65", "SUPALIGHT_CPUS=two", "SUPALIGHT_MEMORY_MIB=511", "SUPALIGHT_MEMORY_MIB=16385"
+            "SUPALIGHT_DISK_SYNC=none", "SUPALIGHT_HOST_PORTS=none", "reset", "SUPALIGHT_CPUS"
+        ]
+        for change in refused {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert configure("/state", ["SUPALIGHT_MEMORY_MIB=1024", change.clone()], SAMPLE)? == 2
+            assert std.sys.Stdio.Capture.stderr_text()? != ""
+        }
+        let .Ok(chosen) = requested("/state", SAMPLE)? else { fail std.Malformed { at: 0 } }
+        assert chosen.cpus == 4 && chosen.memory == 8192
+    }
+}
+
+test "the environment wins over saved settings without changing them" {
+    let env = std.sys.EnvMap.from([("SUPALIGHT_CPUS", "2"), ("SUPALIGHT_DISK_SYNC", "")])?
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+        assert configure("/state", ["SUPALIGHT_CPUS=4", "SUPALIGHT_DISK_SYNC=full"], SAMPLE)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "SUPALIGHT_CPUS=2 (environment)\nSUPALIGHT_MEMORY_MIB=8192 (default)\nSUPALIGHT_DISK_SYNC=full (saved)\n"
+        let .Ok(chosen) = requested("/state", SAMPLE)? else { fail std.Malformed { at: 0 } }
+        assert chosen.cpus == 2 && chosen.sync == "full"
+        assert std.sys.Fs.read_text("/state/preferences")?.contains("SUPALIGHT_CPUS=4")
+    }
+}
+
+test "unusable saved settings stop a start until they are reset" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/state")?
+        std.sys.write_text("/state/preferences", "SUPALIGHT_MEMORY_MIB=65536\n")?
+        assert requested("/state", SAMPLE)? is .Err(reason) && reason.contains("SUPALIGHT_MEMORY_MIB") && reason.contains("supalight settings reset")
+        assert configure("/state", ["SUPALIGHT_CPUS=4"], SAMPLE)? == 2
+        assert configure("/state", ["reset"], SAMPLE)? == 0
+        assert requested("/state", SAMPLE)? is .Ok(_)
+    }
+}
+
+test "a change waits for a restart only while an instance runs with other values" {
+    let chosen = Resources { cpus: 4, cpus_from: .Saved, memory: 4096, memory_from: .Default, sync: "fsync", sync_from: .Default }
+    let running = Settings { cpus: 4, memory: 4096, idle: 5, sync: "fsync", ports: "none" }
+    assert !chosen.pending("")
+    assert !chosen.pending(running.record())
+    assert chosen.pending(Settings { cpus: 8, ..running.clone() }.record())
+    assert chosen.pending(Settings { sync: "full", ..running.clone() }.record())
 }

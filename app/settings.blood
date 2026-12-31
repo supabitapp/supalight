@@ -1,7 +1,108 @@
 namespace supalight.app
-@derive(Copy) pub struct Preferences {}
-@derive(Copy) pub enum SettingsMsg { Save }
-fn update_settings(mut _s: State, move _a: SettingsMsg) {}
-fn settings_view(_s: State, _l: Look, mut _v: ui.View<Msg>) {}
-fn drive_settings(mut _s: State) -> bool { false }
-const SETTINGS_AVAILABLE: bool = false
+
+@derive(std.Json, Copy, Eq) pub enum SettingOrigin { Default, Saved, Environment }
+
+@derive(std.Json)
+pub struct ChosenSettings {
+    cpus: u64
+    cpus_from: SettingOrigin
+    memory: u64
+    memory_from: SettingOrigin
+    sync: str
+    sync_from: SettingOrigin
+}
+
+@derive(std.Json, Copy)
+pub struct DataDisk { used: i64, limit: i64 }
+
+@derive(std.Json)
+pub struct SettingsReport { chosen: ChosenSettings, cores: u64, physical: u64, disk: Option<DataDisk> = .None, saved: bool = false, pending: bool }
+
+pub struct Preferences {
+    report: Option<SettingsReport> = .None
+    cpus: Option<u64> = .None
+    memory: Option<u64> = .None
+    sync: Option<str> = .None
+    order: Option<Vec<str>> = .None
+    problem: str = ""
+    seen: Option<(bool, bool)> = .None
+}
+
+@derive(Eq) pub enum SettingsMsg {
+    Cpus { count: u64 }
+    Memory { mib: u64 }
+    Sync { mode: str }
+    Save
+    Reset
+}
+
+const SETTINGS_AVAILABLE: bool = true
+
+fn Preferences.changes(p: Preferences) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.cpus is .Some(count) { out.push("SUPALIGHT_CPUS=$count") }
+    if p.memory is .Some(mib) { out.push("SUPALIGHT_MEMORY_MIB=$mib") }
+    if p.sync is .Some(mode) { out.push("SUPALIGHT_DISK_SYNC=$mode") }
+    out
+}
+
+fn Preferences.resettable(p: Preferences) -> bool {
+    let .Some(r) = p.report else { return p.problem != "" }
+    r.saved || !p.changes().is_empty()
+}
+
+fn update_settings(mut s: State, move action: SettingsMsg) {
+    match move action {
+        .Cpus { count } => s.preferences.cpus = if s.preferences.report is .Some(r) && r.chosen.cpus == count { .None } else { .Some(count) }
+        .Memory { mib } => s.preferences.memory = if s.preferences.report is .Some(r) && r.chosen.memory == mib { .None } else { .Some(mib) }
+        .Sync { mode } => s.preferences.sync = if s.preferences.report is .Some(r) && r.chosen.sync == mode { .None } else { .Some(move mode) }
+        .Save => {
+            let changes = s.preferences.changes()
+            if !changes.is_empty() { s.preferences.order = .Some(move changes) }
+        }
+        .Reset => s.preferences.order = .Some(["reset"])
+    }
+}
+
+priv fn ask_engine(home: str, changes: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let program: Option<str> = try resource("engine/supalight")
+    let .Some(path) = move program else { return .Err("The app is incomplete. Install it again.") }
+    let command = std.sys.command("/usr/bin/env")
+    command.args = ["SUPALIGHT_HOME=$home", move path, "settings", "--json"]
+    command.args.append_cloned(changes)
+    command.timeout_ns = 5000000000
+    let output: Option<std.sys.Output> = try std.sys.Process.run_status(command)
+    let .Some(result) = move output else { return .Err("The engine settings could not be read. Try again.") }
+    if result.status == .Code(0) { return .Ok(std.text.from_utf8_lossy(result.stdout)) }
+    .Err(std.text.from_utf8_lossy(result.stderr).trim())
+}
+
+fn accept_settings(mut p: Preferences, saved: bool, answer: Result<str, str>) {
+    match answer {
+        .Ok(text) => {
+            p.report = try std.json.decode<SettingsReport>(text)
+            p.problem = if p.report.is_some() { "" } else { "The engine settings could not be read. Install the app again." }
+            if saved && p.report.is_some() {
+                p.cpus = .None
+                p.memory = .None
+                p.sync = .None
+            }
+        }
+        .Err(reason) => {
+            if !saved { p.report = .None }
+            p.problem = if reason == "" { "The engine settings could not be read. Try again." } else { reason.clone() }
+        }
+    }
+}
+
+fn drive_settings(mut s: State) -> bool needs { std.sys.Process } {
+    let shown = s.section == .Settings && s.focused
+    let phase = (s.engine is .Running, s.waiting())
+    if !shown { s.preferences.seen = .None }
+    let order = std.mem.replace(mut s.preferences.order, .None)
+    if order.is_none() && (!shown || s.preferences.seen == .Some(phase)) { return false }
+    let answer = ask_engine(s.home, order ?? [])
+    accept_settings(mut s.preferences, order.is_some(), answer)
+    s.preferences.seen = .Some(phase)
+    true
+}
