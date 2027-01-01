@@ -102,6 +102,40 @@ def half_close(container, host, expected):
                     raise RuntimeError(f"early half-close on {host} lost the one-shot response")
 
 
+def client_address():
+    network = docker("network", "create", f"client-{os.getpid()}")
+    try:
+        gateway = docker("network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", network)
+        container = docker("run", "-d", "--pull=never", "--network", network, "-p", "127.0.0.1::8080", IMAGE, "nc", "-ll", "-p", "8080", "-e",
+                           "sh", "-c", "netstat -tn | awk '$4 ~ /:8080$/ && $6 == \"ESTABLISHED\" { sub(/:[0-9]+$/, \"\", $5); print $5 }'")
+        try:
+            docker("exec", container, "sh", "-c", "until netstat -tln | grep -q ':8080 '; do sleep .05; done")
+            ip = docker("inspect", "-f", f'{{{{(index .NetworkSettings.Networks "client-{os.getpid()}").IPAddress}}}}', container)
+            port = int(docker("port", container, "8080").rsplit(":", 1)[1])
+            route, = [key for key, target in routes().items() if target == [ip, 8080]]
+
+            def seen():
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as client, client.makefile() as reply:
+                    return reply.read().strip().removeprefix("::ffff:")
+
+            nft(f"insert rule ip supalight incoming tcp dport {route} counter")
+            before = direct()
+            addresses = [seen()]
+            if direct() != before + 1:
+                raise RuntimeError("the client address check did not take the direct route")
+            nft(f"delete element ip supalight ports {{ {route} }}")
+            try:
+                addresses.append(seen())
+            finally:
+                nft(f"add element ip supalight ports {{ {route} : {ip} . 8080 }}")
+            if addresses != [gateway, gateway]:
+                raise RuntimeError(f"a container saw {addresses} on its two routes instead of its gateway {gateway}")
+        finally:
+            docker("rm", "-f", container)
+    finally:
+        docker("network", "rm", network)
+
+
 def early_listener():
     container = docker("run", "-d", "--pull=never", "-p", "127.0.0.1::8080", "-p", "127.0.0.1::8081",
                        IMAGE, "sh", "-ec", """
@@ -145,6 +179,7 @@ def main():
     lease()
     early_listener()
     bridge_listener()
+    client_address()
     container = docker("run", "-d", "--pull=never", "-p", "127.0.0.1::8080", IMAGE,
                        "nc", "-ll", "-p", "8080", "-e", "/bin/cat")
     try:
@@ -153,8 +188,9 @@ def main():
         port = int(docker("port", container, "8080").rsplit(":", 1)[1])
         route, = [key for key, target in routes().items() if target == [ip, 8080]]
         nft(f"insert rule ip supalight incoming tcp dport {route} counter")
+        before = direct()
         echo(port)
-        if direct() != 1:
+        if direct() != before + 1:
             raise RuntimeError("the first connection did not take the direct route")
         nft(f"delete element ip supalight ports {{ {route} }}")
         try:

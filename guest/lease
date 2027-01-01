@@ -6,7 +6,9 @@ routes() {
 add table ip supalight
 add map ip supalight ports { type inet_service : ipv4_addr . inet_service; }
 add chain ip supalight incoming { type nat hook prerouting priority -101; policy accept; }
+add chain ip supalight outgoing { type nat hook postrouting priority 99; policy accept; }
 flush chain ip supalight incoming
+flush chain ip supalight outgoing
 $1
 EOF
 }
@@ -38,7 +40,8 @@ case "$1" in
         echo "$address $gateway $interface" >"$lease"
         for server in $dns; do echo "nameserver $server"; done >/run/resolv.conf
         if busybox arping -qf -c 1 -w 1 -I "$interface" -s "$ip" "$gateway"; then
-            routes "add rule ip supalight incoming iifname \"eth0\" ip saddr $gateway ip daddr $ip ip protocol tcp dnat ip to tcp dport map @ports"
+            routes "add rule ip supalight incoming iifname \"eth0\" ip saddr $gateway ip daddr $ip ip protocol tcp dnat ip to tcp dport map @ports
+add rule ip supalight outgoing ip saddr $gateway ip protocol tcp ct status dnat masquerade"
         fi
         ;;
 esac
