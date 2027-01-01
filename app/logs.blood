@@ -108,7 +108,7 @@ priv fn without_log_escapes(text: [u8]) -> Vec<u8> {
             i = log_escape_end(text, i)
             continue
         }
-        if text[i] != 127 { out.push(text[i]) }
+        if text[i] == 9 { out.push_bytes("    ") } else if (text[i] >= 32 || text[i] == 10 || text[i] == 13) && text[i] != 127 { out.push(text[i]) }
         i += 1
     }
     out
@@ -161,7 +161,9 @@ priv fn last_log_text(line: str) -> str {
 
 fn readable_logs(body: [u8], framed: bool) -> Vec<str> {
     let text = if framed { without_log_escapes(unframed_logs(body)) } else { without_log_escapes(body) }
-    [if line.contains("\r") { last_log_text(line) } else { line.clone() } for line in log_lines(text, false)]
+    let lines = [last_log_text(line) for line in std.text.from_utf8_lossy(text).split("\n")]
+    if lines[lines.len() - 1] == "" { let _ = lines.pop() ?? "" }
+    lines
 }
 
 priv fn scan_logs(mut s: State) {

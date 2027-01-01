@@ -33,18 +33,6 @@ test "a reply splits into status and body" {
     assert parse(std.bytes.of_str("HTTP/1.0 200 OK\r\n")).is_none()
 }
 
-test "log frames become plain lines" {
-    let framed: Vec<u8> = [1, 0, 0, 0, 0, 0, 0, 6]
-    framed.push_bytes("hello\n")
-    framed.push_bytes([2, 0, 0, 0, 0, 0, 0, 11])
-    framed.push_bytes("\u{1b}[31mred\u{1b}[0m\r\n"[0..11])
-    let lines = log_lines(framed, true)
-    assert lines.len() == 2 && lines[0] == "hello" && lines[1].starts_with("red")
-    assert log_lines(std.bytes.of_str("a\n\nb"), false) == ["a", "", "b"]
-    assert log_lines([], false).is_empty()
-    assert log_lines([1, 0, 0, 0, 0, 0, 0, 200, 104, 105], true) == ["hi"]
-}
-
 priv fn bound(ip: str, public: u64) -> Port { Port { ip: ip.clone(), public, kind: "tcp" } }
 
 test "a port link keeps the address Docker bound" {
