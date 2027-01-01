@@ -16,7 +16,7 @@ Supalight is three programs on the Mac, one Linux system and one package that bo
 
 `test/` holds the smoke suite. The worker looks for the guest in a folder named `guest` next to itself, so `supalight`, `supalight-vm` and `guest` move together.
 
-The instance folder, `~/.supalight` by default, holds `data.raw` (the ext4 disk mounted at `/var/lib` in the guest), `docker.sock`, `stop.sock`, `probe.sock`, three lock files, `settings` (the values the running VM started with), `mac-address` and `machine.log` (the output of the supervisor, the worker and the guest console).
+The instance folder, `~/.supalight` by default, holds `data.raw` (the ext4 disk mounted at `/var/lib` in the guest), `docker.sock`, `stop.sock`, lock files, `settings` (the values the running VM started with), `mac-address` and `machine.log` (the output of the supervisor, the worker and the guest console).
 
 ## How a request travels
 
@@ -27,7 +27,7 @@ The instance folder, `~/.supalight` by default, holds `data.raw` (the ext4 disk 
 
 The worker counts connected clients. After `SUPALIGHT_IDLE_SECONDS` without one, it asks the guest on port 2377 whether Docker is idle (`guest/idle`). If so, it opens port 2376. The guest then stops `dockerd`, returns free disk blocks to the Mac, unmounts the disk and powers off (`guest/supervisor.blood`, `guest/shutdown`). The worker exits with status 2. The supervisor then waits on `docker.sock` and runs the worker again when a client connects, so the client that woke the VM gets its answer after the boot.
 
-`supalight status` reads `probe.sock`, which the worker serves without touching the idle timer. `supalight stop` connects to `stop.sock`.
+The worker holds `ready.lock` while Docker answers, and the supervisor holds `sleep.lock` while the VM sleeps. `supalight status` reads those locks, so it does not wake the VM or keep it awake. If the engine is already up, `supalight start` asks Docker itself, because the lock of a worker that just crashed stays held for a few milliseconds. `supalight stop` connects to `stop.sock`.
 
 ## Published ports
 

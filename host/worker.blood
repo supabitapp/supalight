@@ -124,7 +124,7 @@ priv fn work(args: [str]) -> u8 needs { Virtualization, Adapter, std.sys.Fs, std
     if !configure(config, settings, guest) { return 1 }
     let life = Life.new(settings.idle)
     if !Adapter.run(config, mut life, settings.api, settings.stop, settings.home, settings.host_ports) {
-        std.sys.Stdio.eprintln("Cannot listen at ${settings.home}/probe.sock")
+        std.sys.Stdio.eprintln("Cannot open ${settings.home}/ready.lock")
         return 1
     }
     Life.code(life)

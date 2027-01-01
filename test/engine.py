@@ -35,7 +35,7 @@ class Api(http.client.HTTPConnection):
 def check_sockets():
     home = Path(os.environ["SUPALIGHT_HOME"])
     found = sorted(path.name for path in home.iterdir() if path.is_socket())
-    check(found == ["docker.sock", "probe.sock", "stop.sock"], f"unexpected sockets: {found}")
+    check(found == ["docker.sock", "stop.sock"], f"unexpected sockets: {found}")
     for name in found:
         check((home / name).stat().st_mode & 0o777 == 0o600, f"{name} must be private")
 

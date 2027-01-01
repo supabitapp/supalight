@@ -130,11 +130,6 @@ pub fn vm_failed(mut life: Life) {
     life.failed = true
 }
 
-@export("sl_sleeping")
-pub fn sleeping(life: Life) -> bool {
-    life.sleeping && !life.failed
-}
-
 priv fn serving(idle: u32) -> Life {
     let life = Life.new(idle)
     assert life.serve() == (if idle == 0 { Step.Stay } else { Step.Arm })

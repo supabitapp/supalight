@@ -29,6 +29,19 @@ priv fn locked(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError }
     }
 }
 
+@derive(Copy, Eq)
+priv enum Phase { Stopped, Starting, Running, Sleeping }
+
+priv fn phase(home: str) -> Phase needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held: [bool; 3] = [false; 3]
+    let names: [str; 3] = ["machine", "ready", "sleep"]
+    for i in 0..3 {
+        let path = "$home/${names[i]}.lock"
+        held[i] = std.sys.Fs.exists(path)? && locked(path)?
+    }
+    if !held[0] { .Stopped } else if held[1] { .Running } else if held[2] { .Sleeping } else { .Starting }
+}
+
 priv fn wait_for_client(api: std.os.BorrowedFd, stop: std.os.BorrowedFd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
@@ -112,7 +125,7 @@ priv fn serve(home: str, record: str, move worker: std.sys.Command, move control
 
 priv const F_DUPFD: i32 = 0
 
-priv fn launch(home: str, path: str, deadline: u64, control: std.os.BorrowedFd) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn launch(home: str, deadline: u64, control: std.os.BorrowedFd) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let command = std.sys.command(std.sys.Process.self_path()?)
     let child = {
         let raw = std.os.Libc.fcntl(control.raw_fd(), F_DUPFD, 3) catch {
@@ -136,14 +149,11 @@ priv fn launch(home: str, path: str, deadline: u64, control: std.os.BorrowedFd) 
             let _ = child.close_exit()?
             return false
         }
-        match try ping(path, deadline) {
-            .Ok(.Unbound) => std.time.sleep(std.time.millis(20)),
-            .Ok(_) => {
-                ready = true
-                break
-            },
-            .Err(_) => break,
+        if (try phase(home)) is .Ok(.Running) {
+            ready = true
+            break
         }
+        std.time.sleep(std.time.millis(20))
     }
     match move child.detach() {
         .Ok(_) => (),
@@ -160,7 +170,6 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
     if !locked("$home/machine.lock")? {
         remove_socket("$home/docker.sock")?
         remove_socket("$home/stop.sock")?
-        remove_socket("$home/probe.sock")?
         std.sys.Fs.remove("$home/settings") ?? ()
         return true
     }
@@ -173,36 +182,39 @@ priv fn stop(home: str, force: bool) -> bool needs { std.sys.Fs, std.sys.Unix, s
     }
     let started = std.sys.Clock.now()
     while std.sys.Clock.now() - started < 30000000000 {
-        if !locked("$home/machine.lock")? {
-            remove_socket("$home/probe.sock")?
-            return true
-        }
+        if !locked("$home/machine.lock")? { return true }
         std.time.sleep(std.time.millis(20))
     }
     false
 }
 
-priv fn status(home: str, host: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn status(home: str, host: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let deadline = std.sys.Clock.now() + 5000000000
-    loop {
-        let health = try probe(home, deadline)
-        let effective = grants(std.sys.Fs.read_text("$home/settings") ?? "")
-        if health is .Ok(.Ready) {
-            std.sys.Stdio.write_out("Running at $host\n$effective")?
-            return 0
-        }
-        let asleep = std.sys.Fs.exists("$home/sleep.lock")? && locked("$home/sleep.lock")?
-        let now = std.sys.Clock.now()
-        if now >= deadline { break }
-        if asleep {
-            std.sys.Stdio.write_out("Sleeping at $host\n$effective")?
-            return 0
-        }
-        if !(health is .Ok(.Parking)) || deadline - now <= 20000000 || !std.sys.Fs.exists("$home/docker.sock")? { break }
+    let now = phase(home)?
+    while now == .Starting && std.sys.Clock.now() < deadline {
         std.time.sleep(std.time.millis(20))
+        now = phase(home)?
     }
-    std.sys.Stdio.write_out("Stopped or starting\n")?
-    1
+    if now == .Stopped || now == .Starting {
+        std.sys.Stdio.write_out("Stopped or starting\n")?
+        return 1
+    }
+    let word = if now == .Running { "Running" } else { "Sleeping" }
+    std.sys.Stdio.write_out("$word at $host\n${grants(std.sys.Fs.read_text("$home/settings") ?? "")}")?
+    0
+}
+
+priv fn wake(home: str, deadline: u64) -> bool needs { std.os.Libc, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "$home/docker.sock"
+    let client = std.sys.Unix.connect(path)?
+    defer { std.sys.Net.close(move client) ?? () }
+    std.sys.Net.send(client, "GET /_ping HTTP/1.0\r\n\r\n")?
+    let reply = std.bytes.Bytes.new()
+    let now = std.sys.Clock.now()
+    while now < deadline && std.sys.read_fd_within(client.borrow().raw_fd(), path, mut reply, deadline - now, false)? != 0 {
+        now = std.sys.Clock.now()
+    }
+    (reply.to_str() ?? "").starts_with("HTTP/1.0 200 ")
 }
 
 priv fn private_home(home: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -280,7 +292,6 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
         let control = control_lock(home, option)?
         return serve(home, record, move worker, move control)?
     }
-    let path = "$home/docker.sock"
     let control = control_lock(home, .None)?
     defer std.sys.Fs.close_quiet(move control)
     let running = locked("$home/machine.lock")?
@@ -296,9 +307,9 @@ priv fn cli(home: str, command: str) -> u8 needs { Machine, std.os.Libc, std.sys
                 std.sys.Stdio.eprintln(reason)
                 return 1
             }
-            (try ping(path, deadline)) is .Ok(.Ready)
+            (try wake(home, deadline)) is .Ok(true)
         } else {
-            launch(home, path, deadline, control.borrow())?
+            launch(home, deadline, control.borrow())?
         }
     }
     if !ready {
