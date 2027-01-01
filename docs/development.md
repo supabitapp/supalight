@@ -41,13 +41,21 @@ UDP ports use `host/datagram.m` and `guest/datagram.blood`.
 
 `host.docker.internal` resolves to 192.0.2.254 in the guest. That address and the DNS server's are on a dummy interface, which Docker ignores when it picks the address of a swarm. The same program, started without arguments, listens there and forwards each connection to the worker, which connects to the Mac's loopback if `SUPALIGHT_HOST_PORTS` allows the port.
 
+## Memory
+
+The Mac keeps every page the guest has used until the VM sleeps, even after the container that used it has exited. An idle VM with one container holds about 620 MiB. After a container allocates 3 GiB and exits, it holds about 3.7 GiB.
+
+Apple's framework allocates guest memory so that macOS counts each page as long as it is in physical memory. A memory balloon therefore does not lower the number in Activity Monitor. It marks the pages as disposable, and macOS can drop them without compressing them when it needs space. We have not confirmed that it does. A balloon that takes the pages back at once undoes even that. An engine with its own virtual machine monitor does not have this limit.
+
+Measure with `mise run benchmark supalight --suites memory` before you change anything here.
+
 ## File changes in shared folders
 
 The worker shares `/Users`, `/Volumes` and `/private` with the guest over virtiofs (`guest/share.h`, `host/configuration.m`). `guest/boot` mounts them at the same paths and binds `/tmp` and `/var/folders` from `/private`.
 
 When an editor replaces a file on the Mac, Linux can still have the old file cached under that name. On FAT32 and exFAT, a file also gets a new identity when it becomes empty or gets its first byte. In both cases the open returns `ENOENT` although the file exists. [The guest kernel patch](../guest/virtiofs-open.patch) then expires the cached entry and asks Linux to look up the path and open it once more. This works even when no process watches the directory. macOS also rejects an open that empties a file on those drives, after it has emptied the file. `refresh.c` makes Linux open the file first and empty it second. A failed open then changes nothing and is safe to repeat.
 
-Linux keeps the contents of a shared file in memory after it is closed. [A second patch](../guest/virtiofs-cache.patch) asks the Mac for the file's attributes at each open, so that a read does not stop at an old size, and keeps the contents only if the change time (`ctime`) is the same. Tools can set the modification time, so the patch does not rely on it. HFS+ and exFAT round the change time, so the patch reads files on those volumes again at each open. The patch also stops a read from expiring the file's attributes and lets a program close a file without waiting for the Mac, unless the file holds a lock. `refresh.c` turns this on for the shared folders only.
+Linux keeps the contents of a shared file in memory after it is closed. [A second patch](../guest/virtiofs-cache.patch) asks the Mac for the file's attributes at each open, so that a read does not stop at an old size, and keeps the contents only if the change time (`ctime`) is the same. The request for the attributes travels at the same time as the open, which makes opening a file about 30% faster than sending one after the other. Tools can set the modification time, so the patch does not rely on it. HFS+ and exFAT round the change time, so the patch reads files on those volumes again at each open. The patch also stops a read from expiring the file's attributes and lets a program close a file without waiting for the Mac, unless the file holds a lock. `refresh.c` turns this on for the shared folders only.
 
 [A third patch](../guest/virtiofs-mac.patch) covers more differences between macOS and Linux:
 
