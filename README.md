@@ -6,7 +6,7 @@ Run Docker containers on Apple silicon Macs.
 
 [Releases](https://github.com/supabitapp/supalight/releases) · [Build from source](./docs/development.md#build)
 
-Drag Supalight to Applications and open it there. Requires macOS 15 or later.
+Drag Supalight to Applications and open it there. Requires macOS 26 or later.
 
 Open a container to inspect its configuration, follow logs, run a shell, edit files or watch resource usage. Press **⌘F** to search the current list or logs.
 

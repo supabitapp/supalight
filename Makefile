@@ -2,6 +2,7 @@
 .PHONY: all guest deps lint test sanitize smoke app bundle release-check release publish sources app-check app-preview stream
 .PHONY: lint-blood lint-native lint-scripts lint-workflows
 
+export MACOSX_DEPLOYMENT_TARGET := 26.0
 VERSION := $(shell sed -n 's/^ *version: "\(.*\)"$$/\1/p' package.blood)
 ENGINE := .build/supalight .build/supalight-vm
 GUEST := .build/guest/.ready

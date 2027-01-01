@@ -1,6 +1,6 @@
 # Using Supalight
 
-On an Apple silicon Mac with macOS 15 or later, [build the app](./development.md#build) or download an arm64 build from [Releases](https://github.com/supabitapp/supalight/releases).
+On an Apple silicon Mac with macOS 26 or later, [build the app](./development.md#build) or download an arm64 build from [Releases](https://github.com/supabitapp/supalight/releases).
 
 1. Drag Supalight to Applications and open it there. If you open it from the disk image or Downloads, it offers to move itself.
 2. Choose **Skip** to run without administrator access or **Install** to add [system links](#system-links).
