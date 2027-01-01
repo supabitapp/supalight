@@ -1,0 +1,120 @@
+namespace supalight.vmm
+
+shareable extern service Threads {
+    fn attributes(mut attributes: Attributes) -> i32 = "pthread_attr_init"
+    fn set_stack(mut attributes: Attributes, size: u64) -> i32 = "pthread_attr_setstacksize"
+    fn create(mut thread: u64, attributes: Attributes, start: std.ffi.CFn<u64>, argument: u64) -> i32 = "pthread_create"
+    fn detach(thread: u64) -> i32 = "pthread_detach"
+    fn set_name(name: std.ffi.CStr) -> i32 = "pthread_setname_np"
+    fn set_quality(class: u32, less: i32) -> i32 = "pthread_set_qos_class_self_np"
+    @c_symbol("sl_vmm_thread") fn start() -> std.ffi.CFn<u64>
+    fn work(job: u64) -> bool = "sl_vmm_work"
+    fn build(config: Config) -> bool = "sl_vmm_build"
+    fn dial(port: u32) -> i32 = "sl_vmm_call"
+    fn last_trap() -> i32 = "blood_last_trap_code"
+    fn last_trap_text() -> std.ffi.CStr = "blood_last_trap_msg"
+}
+
+@derive(Copy)
+@repr(C)
+struct Attributes { words: [u64; 8] = [0; 8] }
+
+extern service Callback {
+    @indirect fn arrived(function: u64, context: u64, fd: i32)
+    @indirect fn stopped(function: u64, context: u64, status: i32)
+}
+
+linear struct Job { machine: Machine, part: Part }
+
+priv const STACK: u64 = 0x200000
+const USER_INTERACTIVE: u32 = 0x21
+/// How long the CPUs have to leave the guest after a thread failed, in tenths of a second.
+priv const PATIENCE: u64 = 50
+
+/// Starts a thread of its own for `part`.
+fn Machine.begin(m: Machine, part: Part) needs { Threads } fails { Problem } {
+    let attributes = Attributes {}
+    let _ = Threads.attributes(mut attributes)
+    let _ = Threads.set_stack(mut attributes, STACK)
+    let thread: u64 = 0
+    let code = Threads.create(mut thread, attributes, Threads.start(), packed(Job { machine: m.share(), part }))
+    if code != 0 { fail problem("start a thread", code) }
+    let _ = Threads.detach(thread)
+}
+
+/// A number that stands for a job, for the thread that is going to do it.
+priv fn packed(move job: Job) -> u64 {
+    loop {
+        match move std.hot.try_box_new_shared(move job) {
+            .Ok(number) => return number
+            .Err(back) => { job = move back }
+        }
+    }
+}
+
+/// A trap ends `sl_vmm_work` and nothing else, so this thread is left to end the machine.
+@export("sl_vmm_thread")
+fn start(number: u64) -> u64 {
+    provide { std.Unsafe, Callback, Mac, Hypervisor, Threads } {
+        let job = std.hot.box_take<Job>(number)
+        if !Threads.work(packed(Job { machine: job.machine.share(), part: job.part })) {
+            log("${job.part} failed: ${trap_text()}")
+            job.machine.stop(FAILED)
+            if job.part is .Cpu { .. } { job.machine.leave() }
+            job.machine.outlast()
+        } else if job.part is .Cpu { .. } {
+            job.machine.leave()
+        }
+        std.hot.box_put(number, move job)
+        0
+    }
+}
+
+@export("sl_vmm_work")
+fn work(number: u64) -> bool {
+    provide { std.Unsafe, Callback, Mac, Hypervisor, Vmnet, Threads } {
+        let job = std.hot.box_take<Job>(number)
+        let _ = Threads.set_quality(USER_INTERACTIVE, 0)
+        if (try job.machine.run(job.part)) is .Err(e) {
+            log("${job.part}: ${e.what}")
+            job.machine.stop(FAILED)
+        }
+        std.hot.box_put(number, move job)
+        true
+    }
+}
+
+priv fn Machine.run(m: Machine, part: Part) needs { Mac, Hypervisor, Callback, Vmnet } fails { Problem } {
+    match part {
+        .Cpu { n } => m.run_cpu(n)?
+        .Disk { n, .. } => m.disks[n].serve(m.ports[m.disks[n].slot])
+        .Network => m.network.serve(m.ports[m.network.slot])?
+        .Exchange => m.exchange.serve(m.ports[m.exchange.slot], m.owner)?
+    }
+}
+
+priv fn Machine.leave(m: Machine) needs { Callback } {
+    let running = m.fate.with { f => f.running.fetch_sub(1, .SeqCst) }
+    if running == 1 { m.tell() }
+}
+
+/// The CPUs may wait for the thread that failed, and then the last one never leaves.
+priv fn Machine.outlast(m: Machine) needs { Mac, Callback } {
+    for _ in 0..PATIENCE {
+        let told = m.fate.with { f => f.told.load(.SeqCst) }
+        if told { return }
+        let _ = Mac.sleep(100000)
+    }
+    m.tell()
+}
+
+priv fn Machine.tell(m: Machine) needs { Callback } {
+    let (first, status) = m.fate.with { f => (!f.told.swap(true, .SeqCst), f.status.load(.SeqCst)) }
+    if !first { return }
+    Callback.stopped(m.owner.stopped, m.owner.context, status)
+}
+
+/// Leaves a machine as it is for as long as the process lives.
+fn keep(move m: Machine) { let _ = packed(Job { machine: move m, part: .Cpu { n: 0 } }) }
+
+fn trap_text() -> str needs { Threads } { "trap ${Threads.last_trap()} ${Threads.last_trap_text().to_str() ?? ""}" }

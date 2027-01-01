@@ -1,0 +1,171 @@
+namespace supalight.vmm
+
+const GIC_DISTRIBUTOR: u64 = 0x08000000
+priv const DISTRIBUTOR_SIZE: u64 = 0x10000
+const GIC_REDISTRIBUTORS: u64 = 0x10000000
+/// macOS reserves this much for any number of CPUs.
+priv const REDISTRIBUTORS_SIZE: u64 = 0x2000000
+const CLOCK: u64 = 0x09010000
+const DEVICES: u64 = 0x0a000000
+const DEVICE_SIZE: u64 = 0x1000
+
+/// The interrupt controller numbers its first device interrupt 32.
+const FIRST_LINE: u32 = 32
+priv const CLOCK_LINE: u32 = 2
+priv const DEVICE_LINE: u32 = 16
+
+fn line_of(slot: u64) -> u32 { FIRST_LINE + DEVICE_LINE + slot.to_u32() }
+
+/// Where a CPU starts, and what it finds in its first register.
+@derive(Copy)
+struct Start { entry: u64, context: u64 }
+
+priv const IMAGE_HEADER: u64 = 64
+/// `ARM\x64`
+priv const IMAGE_MAGIC: u32 = 0x644d5241
+priv const SEED: u64 = 72
+
+fn load(memory: Memory, kernel: str, command_line: str, cpus: u32, devices: u64) -> Start needs { Mac } fails { Problem } {
+    let fd = Mac.open(ended(kernel).view_of(), O_RDONLY | O_CLOEXEC, 0, 0, 0, 0, 0, 0, 0) catch { e => fail problem("open the kernel", e.code) }
+    defer { let _ = Mac.close(fd) }
+    let size = file_size(fd) ?? fail Problem { what: "read the size of the kernel" }
+    let header: [u8; 64] = [0; 64]
+    let .Some(place) = memory.find(RAM, size) else { fail Problem { what: "the kernel does not fit in memory" } }
+    if size < IMAGE_HEADER || !read_whole(fd, Span { at: place.at, len: IMAGE_HEADER }) { fail Problem { what: "the kernel is too short" } }
+    read_bytes(place, mut header)
+    let offset = std.bytes.load_u64_le(header, 8)
+    let needed = std.num.max(std.bytes.load_u64_le(header, 16), size)
+    if std.bytes.load_u32_le(header, 56) != IMAGE_MAGIC || offset >= BLOCK || needed > memory.size {
+        fail Problem { what: "the kernel is not an arm64 image" }
+    }
+    let tree_at = (offset + needed + BLOCK - 1) / BLOCK * BLOCK
+    let .Some(image) = memory.find(RAM + offset, size) else { fail Problem { what: "the kernel does not fit in memory" } }
+    let .Some(tree_place) = memory.find(RAM + tree_at, BLOCK) else { fail Problem { what: "the kernel needs more memory" } }
+    if !read_whole(fd, image) { fail Problem { what: "read the kernel" } }
+
+    Mac.random(tree_place.at, SEED)
+    let seed: [u8; 72] = [0; 72]
+    read_bytes(tree_place, mut seed)
+    let tree = describe(memory.size, command_line, cpus, devices, seed)
+    if fill_front([tree_place], tree.view_of()) < tree.len() { fail Problem { what: "the device tree is too long" } }
+    Start { entry: RAM + offset, context: RAM + tree_at }
+}
+
+fn file_size(fd: i32) -> Option<u64> needs { Mac } {
+    let facts: [u8; 144] = [0; 144]
+    if (try Mac.stat_open(fd, mut facts)) is .Err(_) { return .None }
+    .Some(std.bytes.load_u64_le(facts, 96))
+}
+
+priv fn read_whole(fd: i32, place: Span) -> bool needs { Mac } {
+    let done: u64 = 0
+    while done < place.len {
+        let count = bytes_moved(try Mac.read_at(fd, place.at + done, place.len - done, done.cast_signed())) ?? 0
+        if count == 0 { return false }
+        done += count
+    }
+    true
+}
+
+priv const GIC_HANDLE: u32 = 1
+priv const TICK_HANDLE: u32 = 2
+priv const FROM_DEVICE: u32 = 0
+priv const FROM_CPU: u32 = 1
+priv const LEVEL_HIGH: u32 = 4
+
+priv fn describe(memory: u64, command_line: str, cpus: u32, devices: u64, seed: [u8]) -> std.bytes.Bytes {
+    let t = Tree {}
+    t.begin("")
+    t.texts("compatible", ["linux,dummy-virt"])
+    t.cells("#address-cells", [2])
+    t.cells("#size-cells", [2])
+    t.cells("interrupt-parent", [GIC_HANDLE])
+
+    t.begin("chosen")
+    t.texts("bootargs", [command_line.clone()])
+    t.bytes("kaslr-seed", seed[0..8])
+    t.bytes("rng-seed", seed[8..])
+    t.end()
+
+    t.begin("memory@${hex(RAM)}")
+    t.texts("device_type", ["memory"])
+    t.wide("reg", [RAM, memory])
+    t.end()
+
+    describe_cpus(mut t, cpus)
+
+    t.begin("interrupt-controller@${hex(GIC_DISTRIBUTOR)}")
+    t.texts("compatible", ["arm,gic-v3"])
+    t.cells("#interrupt-cells", [3])
+    t.flag("interrupt-controller")
+    t.wide("reg", [GIC_DISTRIBUTOR, DISTRIBUTOR_SIZE, GIC_REDISTRIBUTORS, REDISTRIBUTORS_SIZE])
+    t.cells("phandle", [GIC_HANDLE])
+    t.end()
+
+    t.begin("tick")
+    t.texts("compatible", ["fixed-clock"])
+    t.cells("#clock-cells", [0])
+    t.cells("clock-frequency", [24000000])
+    t.cells("phandle", [TICK_HANDLE])
+    t.end()
+
+    t.begin("rtc@${hex(CLOCK)}")
+    t.texts("compatible", ["arm,pl031", "arm,primecell"])
+    t.wide("reg", [CLOCK, DEVICE_SIZE])
+    t.cells("interrupts", [FROM_DEVICE, CLOCK_LINE, LEVEL_HIGH])
+    t.cells("clocks", [TICK_HANDLE])
+    t.texts("clock-names", ["apb_pclk"])
+    t.end()
+
+    for slot in 0..devices {
+        let at = DEVICES + slot * DEVICE_SIZE
+        t.begin("virtio@${hex(at)}")
+        t.texts("compatible", ["virtio,mmio"])
+        t.wide("reg", [at, DEVICE_SIZE])
+        t.cells("interrupts", [FROM_DEVICE, DEVICE_LINE + slot.to_u32(), LEVEL_HIGH])
+        t.flag("dma-coherent")
+        t.end()
+    }
+    t.end()
+    t.finish()
+}
+
+priv fn describe_cpus(mut t: Tree, cpus: u32) {
+    t.begin("cpus")
+    t.cells("#address-cells", [1])
+    t.cells("#size-cells", [0])
+    for n in 0..cpus {
+        let id = affinity(n)
+        t.begin("cpu@${hex(id.to_u64())}")
+        t.texts("device_type", ["cpu"])
+        t.texts("compatible", ["arm,armv8"])
+        t.texts("enable-method", ["psci"])
+        t.cells("reg", [id])
+        t.end()
+    }
+    t.end()
+
+    t.begin("psci")
+    t.texts("compatible", ["arm,psci-1.0", "arm,psci-0.2"])
+    t.texts("method", ["hvc"])
+    t.end()
+
+    t.begin("timer")
+    t.texts("compatible", ["arm,armv8-timer"])
+    let timers: Vec<u32> = []
+    for line in [13u32, 14, 11, 10] { timers.append_copy([FROM_CPU, line, LEVEL_HIGH]) }
+    t.cells("interrupts", timers)
+    t.flag("always-on")
+    t.end()
+}
+
+priv const CLOCK_IDENTITY: [u32; 8] = [0x31, 0x10, 0x04, 0x00, 0x0d, 0xf0, 0x05, 0xb1]
+
+/// A PL031 clock that only tells the time.
+fn read_clock(offset: u64) -> u32 needs { Mac } {
+    match offset {
+        0x000 => (Mac.clock(CLOCK_REALTIME) / 1000000000).to_u32()
+        0x00c => 1
+        _ => if offset >= 0xfe0 && offset <= 0xffc { CLOCK_IDENTITY[(offset - 0xfe0) / 4] } else { 0 }
+    }
+}

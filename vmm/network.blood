@@ -1,0 +1,250 @@
+namespace supalight.vmm
+
+shareable extern service Vmnet {
+    fn options(keys: u64, values: u64, count: u64) -> u64 = "xpc_dictionary_create"
+    fn set_number(options: u64, key: std.ffi.CStr, value: u64) = "xpc_dictionary_set_uint64"
+    fn set_flag(options: u64, key: std.ffi.CStr, value: bool) = "xpc_dictionary_set_bool"
+    fn release_options(options: u64) = "xpc_release"
+    fn quality(attributes: u64, class: u32, less: i32) -> u64 = "dispatch_queue_attr_make_with_qos_class"
+    fn queue(name: std.ffi.CStr, attributes: u64) -> u64 = "dispatch_queue_create"
+    fn suspend(queue: u64) = "dispatch_suspend"
+    fn resume(queue: u64) = "dispatch_resume"
+    fn start(options: u64, queue: u64, answer: u64) -> u64 = "vmnet_start_interface"
+    fn on_packets(interface: u64, events: u32, queue: u64, call: u64) -> u32 = "vmnet_interface_set_event_callback"
+    fn read(interface: u64, @ptr mut frames: [Frame], mut count: i32) -> u32 = "vmnet_read"
+    fn write(interface: u64, @ptr mut frames: [Frame], mut count: i32) -> u32 = "vmnet_write"
+    fn symbol(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn put_block(to: u64, block: Call, size: u64) -> u64 = "memcpy"
+    @c_symbol("sl_vmm_answered") fn answered() -> std.ffi.CFn<u64>
+    @c_symbol("sl_vmm_packets_arrived") fn packets_arrived() -> std.ffi.CFn<u64>
+}
+
+/// `struct vmpktdesc`, with the address of its spans.
+@derive(Copy)
+@repr(C)
+struct Frame { size: u64 = 0, spans: u64 = 0, count: u32 = 0, flags: u32 = 0 }
+
+/// The guest's network card, on a network that macOS shares with the guest. One thread serves it.
+@derive(Copy)
+struct Network { slot: u64, mac: [u8; 6], watch: Watch }
+
+priv const NETWORK_DEVICE: u32 = 1
+/// Checksums, segments of TCP and the address in both directions, and packets over several buffers.
+priv const NETWORK_FEATURES: u64 = 1 << 0 | 1 << 1 | 1 << 5 | 1 << 7 | 1 << 8 | 1 << 11 | 1 << 12 | 1 << 15
+/// In front of each packet, for the guest as well as for macOS.
+priv const FRAME_HEADER: u64 = 12
+priv const BUFFER_COUNT: u64 = 10
+priv const FRAME_MAX: u64 = 65562
+priv const FRAMES: u64 = 64
+priv const SPANS: u64 = 64
+
+priv const SHARED_MODE: u64 = 1001
+priv const SUCCESS: u32 = 1000
+priv const PACKETS_AVAILABLE: u32 = 1
+/// How often to offer packets that macOS has no room for.
+priv const TRIES: u64 = 20
+
+fn Network.new(slot: u64, mac: [u8; 6]) -> Network needs { Mac } fails { Problem } { Network { slot, mac, watch: Watch.new()? } }
+
+fn Network.model(n: Network) -> Model {
+    let config = std.bytes.Bytes.new()
+    config.push_bytes(n.mac)
+    Model { kind: NETWORK_DEVICE, features: NETWORK_FEATURES, queues: 2, largest: 1024, config }
+}
+
+/// An interface of macOS. Its queue stands still from when packets arrive until they were read, or it would say so all the time.
+@derive(Copy)
+priv struct Wire { interface: u64, queue: u64 }
+
+priv fn Network.plug_in(n: Network) -> Wire needs { Mac, Vmnet } fails { Problem } {
+    let options = Vmnet.options(0, 0, 0)
+    defer Vmnet.release_options(options)
+    Vmnet.set_number(options, c"vmnet_operation_mode", SHARED_MODE)
+    Vmnet.set_flag(options, c"vmnet_enable_tso", true)
+    Vmnet.set_flag(options, c"vmnet_enable_virtio_header", true)
+    let queue = Vmnet.queue(c"supalight.network", Vmnet.quality(0, USER_INTERACTIVE, 0))
+    let watch = n.watch
+    let interface = Vmnet.start(options, queue, new_block(Vmnet.answered(), watch, queue)?)
+    if interface == 0 { fail Problem { what: "macOS gave the guest no network" } }
+    let news: Vec<News> = []
+    let status: u32 = 0
+    while status == 0 {
+        watch.wait(mut news, FOREVER)
+        for told in news { if told.token == ANSWER { status = told.value } }
+    }
+    if status != SUCCESS { fail problem("macOS gave the guest no network", status.cast_signed()) }
+    let _ = Vmnet.on_packets(interface, PACKETS_AVAILABLE, queue, new_block(Vmnet.packets_arrived(), watch, queue)?)
+    Wire { interface, queue }
+}
+
+/// A block of C, as https://clang.llvm.org/docs/Block-ABI-Apple.html has it, and what its function needs. It is global, so that
+/// nobody copies or frees it.
+@derive(Copy)
+@repr(C)
+struct Call { class: u64, flags: u32, reserved: u32, function: u64, descriptor: u64, watch: Watch, queue: u64, no_reason: u64, size: u64 }
+
+priv const ANY_LIBRARY: i64 = -2
+priv const GLOBAL: u32 = 1 << 28
+priv const CALL_SIZE: u64 = 64
+priv const DESCRIPTOR_AT: u64 = 48
+priv const WATCH_AT: u64 = 32
+priv const QUEUE_AT: u64 = 40
+
+priv fn new_block(function: std.ffi.CFn<u64>, watch: Watch, queue: u64) -> u64 needs { Mac, Vmnet } fails { Problem } {
+    let at = scratch(CALL_SIZE)?
+    let class = Vmnet.symbol(ANY_LIBRARY, c"_NSConcreteGlobalBlock")
+    let _ = Vmnet.put_block(at, Call {
+        class, flags: GLOBAL, reserved: 0, function: function.raw(), descriptor: at + DESCRIPTOR_AT, watch, queue, no_reason: 0, size: DESCRIPTOR_AT
+    }, CALL_SIZE)
+    at
+}
+
+/// macOS calls this on its own thread.
+@export("sl_vmm_answered")
+fn answered(block: u64, status: u32, _facts: u64) {
+    provide { Mac } { Watch.at(block + WATCH_AT).tell(ANSWER, status) }
+}
+
+/// macOS calls this on its own thread.
+@export("sl_vmm_packets_arrived")
+fn packets_arrived(block: u64, _events: u32, _event: u64) {
+    provide { Mac, Vmnet } {
+        Vmnet.suspend(Mac.load_u64(block + QUEUE_AT, RELAXED))
+        Watch.at(block + WATCH_AT).tell(PACKETS, 0)
+    }
+}
+
+/// Packets for the guest that macOS gave us, from `next` on.
+priv struct Arrivals {
+    /// Room for `FRAMES` packets, and a span for each.
+    room: u64
+    spans: u64
+    frames: [Frame; 64] = [Frame {}; 64]
+    next: u64 = 0
+    count: u64 = 0
+    chains: Vec<Chain> = []
+}
+
+/// Packets that leave the guest, without copying them.
+priv struct Departures { spans: u64, frames: Vec<Frame> = [], chains: Vec<Chain> = [] }
+
+fn Network.serve(n: Network, port: Port) needs { Mac, Hypervisor, Vmnet } fails { Problem } {
+    let wire = n.plug_in()?
+    let arrivals = Arrivals { room: scratch(FRAMES * FRAME_MAX)?, spans: scratch(FRAMES * 16)? }
+    let departures = Departures { spans: scratch(FRAMES * SPANS * 16)? }
+    let news: Vec<News> = []
+    let (again, quiet) = (true, false)
+    while true {
+        n.watch.wait(mut news, if again { 0 } else { FOREVER })
+        for told in news { if told.token == PACKETS { quiet = true } }
+        let more = wire.receive(port, mut arrivals)
+        if quiet && arrivals.next == arrivals.count && !more {
+            quiet = false
+            Vmnet.resume(wire.queue)
+        }
+        again = wire.send(port, mut departures) || more
+    }
+}
+
+priv fn scratch(size: u64) -> u64 needs { Mac } fails { Problem } {
+    let at = Mac.mmap(0, size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if at == MAP_FAILED { fail Problem { what: "no memory for packets" } }
+    at
+}
+
+/// Passes packets on to the guest. Returns whether macOS may have more.
+priv fn Wire.receive(w: Wire, port: Port, mut a: Arrivals) -> bool needs { Mac, Hypervisor, Vmnet } {
+    if a.next == a.count { w.read(mut a) }
+    if a.count == 0 { return false }
+    let wanted = port.queues[TO_GUEST].with_mutex { mut q =>
+        while a.next < a.count && a.hand_over(mut q) { a.next += 1 }
+        // The guest rings when it has room again.
+        if a.next < a.count && q.listen() { while a.next < a.count && a.hand_over(mut q) { a.next += 1 } }
+        q.should_interrupt()
+    }
+    if wanted { port.interrupt() }
+    a.next == a.count && a.count == FRAMES
+}
+
+priv fn Wire.read(w: Wire, mut a: Arrivals) needs { Mac, Vmnet } {
+    for n in 0..FRAMES {
+        let place = a.spans + n * 16
+        put_spans(place, [Span { at: a.room + n * FRAME_MAX, len: FRAME_MAX }])
+        a.frames[n] = Frame { size: FRAME_MAX, spans: place, count: 1 }
+    }
+    let count = FRAMES.to_i32()
+    let status = Vmnet.read(w.interface, mut a.frames, mut count)
+    a.next = 0
+    a.count = if status == SUCCESS { std.num.max(count, 0).to_u64() } else { 0 }
+}
+
+priv fn put_spans(at: u64, spans: [Span]) needs { Mac } { let _ = Mac.copy_spans(at, spans, spans.len() * 16) }
+
+/// Copies the next packet into as many buffers as it takes. False if the guest does not have enough.
+priv fn Arrivals.hand_over(mut a: Arrivals, mut q: Queue) -> bool needs { Mac } {
+    let size = std.num.min(a.frames[a.next].size, FRAME_MAX)
+    if size < FRAME_HEADER { return true }
+    let (used, room): (u64, u64) = (0, 0)
+    while room < size {
+        if used == a.chains.len() { a.chains.push(Chain {}) }
+        if !q.pop(mut a.chains[used]) {
+            for _ in 0..used { q.unpop() }
+            return false
+        }
+        room += total(a.chains[used].writable)
+        used += 1
+    }
+    let from = a.room + a.next * FRAME_MAX
+    Mac.store_u16(from + BUFFER_COUNT, used.to_u16(), RELAXED)
+    let done: u64 = 0
+    for n in 0..used {
+        let start = done
+        for span in a.chains[n].writable {
+            let len = std.num.min(span.len, size - done)
+            let _ = Mac.copy(span.at, from + done, len)
+            done += len
+        }
+        q.push(a.chains[n].head, done - start)
+    }
+    true
+}
+
+/// Sends what the guest has to send. Returns whether there may be more.
+priv fn Wire.send(w: Wire, port: Port, mut d: Departures) -> bool needs { Mac, Hypervisor, Vmnet } {
+    d.frames.clear()
+    let taken: u64 = 0
+    let (wanted, more) = port.queues[FROM_GUEST].with_mutex { mut q =>
+        while taken < FRAMES {
+            if taken == d.chains.len() { d.chains.push(Chain {}) }
+            if !q.pop(mut d.chains[taken]) { break }
+            d.add(taken)
+            taken += 1
+        }
+        w.write(mut d.frames)
+        for n in 0..taken { q.push(d.chains[n].head, 0) }
+        (q.should_interrupt(), taken == FRAMES || q.listen())
+    }
+    if wanted { port.interrupt() }
+    more
+}
+
+/// Makes a packet from the chain at `n`, unless it cannot be one.
+priv fn Departures.add(mut d: Departures, n: u64) needs { Mac } {
+    let count = d.chains[n].readable.len()
+    let size = total(d.chains[n].readable)
+    if size <= FRAME_HEADER || size > FRAME_MAX || count > SPANS { return }
+    let place = d.spans + n * SPANS * 16
+    put_spans(place, d.chains[n].readable)
+    d.frames.push(Frame { size, spans: place, count: count.to_u32() })
+}
+
+priv fn Wire.write(w: Wire, mut frames: Vec<Frame>) needs { Mac, Vmnet } {
+    let sent: u64 = 0
+    for _ in 0..TRIES {
+        if sent == frames.len() { return }
+        let count = (frames.len() - sent).to_i32()
+        let _ = Vmnet.write(w.interface, mut frames.slice_mut(sent, frames.len()), mut count)
+        sent += std.num.clamp(count, 0, (frames.len() - sent).to_i32()).to_u64()
+        if sent < frames.len() { let _ = Mac.sleep(50) }
+    }
+}

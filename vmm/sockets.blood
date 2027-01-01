@@ -1,0 +1,122 @@
+namespace supalight.vmm
+
+@derive(Copy)
+@repr(C)
+struct Pair { ours: i32 = -1, theirs: i32 = -1 }
+
+priv const AF_UNIX: i32 = 1
+const SOCK_STREAM: i32 = 1
+const SOCK_DGRAM: i32 = 2
+priv const SOL_SOCKET: i32 = 0xffff
+priv const SO_NOSIGPIPE: i32 = 0x1022
+priv const BUFFERS: [i32; 2] = [0x1001, 0x1002]
+priv const ROOM: i32 = 1048576
+const SHUT_WRITE: i32 = 1
+priv const F_SETFD: i32 = 2
+priv const F_SETFL: i32 = 4
+priv const CLOSE_ON_EXEC: u64 = 1
+priv const NON_BLOCKING: u64 = 4
+
+const SOCKET_DEVICE: u32 = 19
+const TO_GUEST: u64 = 0
+const FROM_GUEST: u64 = 1
+/// Keys of streams are larger than this.
+priv const DIALS: u64 = 3
+
+fn would_block(e: std.os.Errno) -> bool { e.code == std.os.EAGAIN || e.code == std.os.EINTR }
+
+/// Two ends of a new connection. Ours never blocks.
+fn open_pair(kind: i32) -> Option<Pair> needs { Mac } {
+    let pair = Pair {}
+    if Mac.pair(AF_UNIX, kind, 0, mut pair) != 0 { return .None }
+    for fd in [pair.ours, pair.theirs] {
+        for buffer in BUFFERS { set_option(fd, buffer, ROOM) }
+        set_option(fd, SO_NOSIGPIPE, 1)
+        let _ = Mac.set_flags(fd, F_SETFD, 0, 0, 0, 0, 0, 0, CLOSE_ON_EXEC)
+    }
+    let _ = Mac.set_flags(pair.ours, F_SETFL, 0, 0, 0, 0, 0, 0, NON_BLOCKING)
+    .Some(pair)
+}
+
+priv fn set_option(fd: i32, name: i32, value: i32) needs { Mac } {
+    let wanted = value
+    let _ = Mac.set_option(fd, SOL_SOCKET, name, mut wanted, 4)
+}
+
+/// The guest's vsock: what the thread that serves it waits with, and where calls of the Mac arrive.
+@derive(Copy)
+struct Exchange { slot: u64, watch: Watch, dials: i32, listen_port: u32 }
+
+fn Exchange.new(slot: u64, listen_port: u32) -> Exchange needs { Mac } fails { Problem } {
+    let .Some(dials) = open_pair(SOCK_DGRAM) else { fail Problem { what: "open a socket for calls" } }
+    let watch = Watch.new()?
+    watch.input(dials.ours, DIALS)?
+    Mac.keep_dialer(dials.theirs)
+    Exchange { slot, watch, dials: dials.ours, listen_port }
+}
+
+fn Exchange.model() -> Model {
+    let config = std.bytes.Bytes.new()
+    config.push_u64_le(GUEST)
+    Model { kind: SOCKET_DEVICE, queues: 3, config }
+}
+
+fn Exchange.serve(x: Exchange, port: Port, owner: Owner) needs { Mac, Hypervisor, Callback } fails { Problem } {
+    let streams = Streams { listen_port: x.listen_port }
+    let news: Vec<News> = []
+    let epoch: u64 = 0
+    let busy = false
+    while true {
+        x.watch.wait(mut news, if busy { 0 } else { FOREVER })
+        for n in news { if n.token != WOKEN && n.token != DIALS { streams.wake(n) } }
+        let (again, received, sent) = port.queues[TO_GUEST].with_mutex { mut to_guest => port.queues[FROM_GUEST].with_mutex { mut from_guest =>
+            if to_guest.epoch != epoch {
+                epoch = to_guest.epoch
+                streams.shut()
+            }
+            x.take_calls(mut streams, to_guest.size != 0)
+            let again = streams.turn(mut to_guest, mut from_guest)
+            (again, to_guest.should_interrupt(), from_guest.should_interrupt())
+        } }
+        busy = again
+        if received || sent { port.interrupt() }
+        for fd in streams.arrived { Callback.arrived(owner.arrived, owner.context, fd) }
+        streams.arrived.clear()
+        for (fd, key) in streams.opened { if streams.has(key, fd) { x.watch.changes(fd, key)? } }
+        streams.opened.clear()
+        for fd in streams.closed { let _ = Mac.close(fd) }
+        streams.closed.clear()
+    }
+}
+
+/// Takes in what `dial` sent. While the guest has no vsock, nobody is there to answer.
+priv fn Exchange.take_calls(x: Exchange, mut streams: Streams, answered: bool) needs { Mac } {
+    let call: [u8; 8] = [0; 8]
+    while (try Mac.read(x.dials, mut call)) is .Ok(_) {
+        let fd = std.bytes.load_u32_le(call, 0).cast_signed()
+        if answered { streams.call(fd, std.bytes.load_u32_le(call, 4)) } else { streams.closed.push(fd) }
+    }
+}
+
+/// Connects to `port` of the guest, and waits until that answers.
+fn dial(port: u32) -> Option<i32> needs { Mac } {
+    let .Some(pair) = open_pair(SOCK_STREAM) else { return .None }
+    let call = std.bytes.Bytes.new()
+    call.push_u32_le(pair.ours.cast_unsigned())
+    call.push_u32_le(port)
+    if (try Mac.write(Mac.dialer(), call.view_of())) is .Err(_) {
+        let _ = Mac.close(pair.ours)
+        let _ = Mac.close(pair.theirs)
+        return .None
+    }
+    let answer: [u8; 1] = [0]
+    loop {
+        match (try Mac.read(pair.theirs, mut answer)) {
+            .Ok(1) => return .Some(pair.theirs)
+            .Err(e) if e.code == std.os.EINTR => continue
+            _ => break
+        }
+    }
+    let _ = Mac.close(pair.theirs)
+    .None
+}

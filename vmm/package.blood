@@ -1,0 +1,53 @@
+Package {
+    name: "supalight.vmm"
+    version: "0.2.1"
+    ffi: Ffi {
+        symbols: [
+            "__atomic_load_2"
+            "__atomic_load_4"
+            "__atomic_load_8"
+            "__atomic_store_1"
+            "__atomic_store_2"
+            "__atomic_store_4"
+            "arc4random_buf"
+            "blood_last_trap_*"
+            "clock_gettime_nsec_np"
+            "close"
+            "dispatch_*"
+            "dlsym"
+            "fcntl"
+            "flock"
+            "fstat"
+            "fsync"
+            "hv_*"
+            "memcpy"
+            "kevent64"
+            "kqueue"
+            "mmap"
+            "open"
+            "os_release"
+            "pread"
+            "preadv"
+            "pthread_*"
+            "pwritev"
+            "read"
+            "readv"
+            "setsockopt"
+            "shutdown"
+            "sl_*"
+            "socketpair"
+            "strlen"
+            "usleep"
+            "vmnet_*"
+            "write"
+            "writev"
+            "xpc_*"
+            "@indirect"
+        ]
+        macos: Link {
+            c_sources: ["dialer.c"]
+            c_flags: ["-O2", "-std=c17", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["Hypervisor", "vmnet"]
+        }
+    }
+}

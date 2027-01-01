@@ -1,0 +1,118 @@
+namespace supalight.vmm
+
+/// Everything that the threads of the machine share, through handles of their own. A thread changes something only under the
+/// `Mutex` around it, or when it is an atomic number. The memory, the files and what the devices are never change.
+linear struct Machine {
+    memory: Memory
+    owner: Owner
+    fate: std.sync.Shared<Fate>
+    cpus: std.sync.Shared<Cpus>
+    /// By slot, like `devices`.
+    ports: Vec<Port>
+    devices: Vec<Device>
+    console: i32
+    disks: Vec<Disk>
+    exchange: Exchange
+    network: Network
+}
+
+/// What the program that started us wants to hear.
+@derive(Copy)
+struct Owner { context: u64, arrived: u64, stopped: u64 }
+
+struct Cpus {
+    slots: Vec<Slot>
+    created: std.sync.Barrier
+}
+
+/// How the machine ends. Only the first reason counts.
+struct Fate {
+    stopping: std.sync.Atomic<bool>
+    status: std.sync.Atomic<i32>
+    running: std.sync.Atomic<u64>
+    told: std.sync.Atomic<bool>
+}
+
+priv const UNDECIDED: i32 = -1
+const FAILED: i32 = 1
+const RESTARTED: i32 = 3
+
+@derive(Copy)
+enum Device { Console, Entropy, Balloon, Exchange, Network, Disk { n: u64 } }
+
+/// What one thread does.
+@derive(Copy, Show)
+enum Part { Cpu { n: u64 }, Disk { n: u64, worker: u64 }, Exchange, Network }
+
+fn Cpus.new(count: u32) -> Cpus {
+    let slots: Vec<Slot> = []
+    for _ in 0..count { slots.push(Slot.new()) }
+    Cpus { slots: move slots, created: std.sync.Barrier.new(std.num.max(count, 1).to_u64()) }
+}
+
+fn Fate.new(cpus: u32) -> Fate {
+    Fate {
+        stopping: std.sync.Atomic.new(false), status: std.sync.Atomic.new(UNDECIDED)
+        running: std.sync.Atomic.new(cpus.to_u64()), told: std.sync.Atomic.new(false)
+    }
+}
+
+fn Machine.share(m: Machine) -> Machine {
+    let ports = Vec.new_linear<Port>()
+    for n in 0..m.ports.len() { ports.push_linear(m.ports[n].share()) }
+    let disks = Vec.new_linear<Disk>()
+    for n in 0..m.disks.len() { disks.push_linear(m.disks[n].share()) }
+    Machine {
+        memory: m.memory, owner: m.owner, fate: m.fate.share(), cpus: m.cpus.share(), ports: move ports
+        devices: m.devices.clone(), console: m.console, disks: move disks, exchange: m.exchange, network: m.network
+    }
+}
+
+fn Machine.is_stopping(m: Machine) -> bool { m.fate.with { f => f.stopping.load(.SeqCst) } }
+
+/// Has every CPU leave the guest. The last one tells the owner.
+fn Machine.stop(m: Machine, status: i32) needs { Hypervisor } {
+    m.fate.with { f =>
+        let _ = f.status.compare_exchange(UNDECIDED, status, .SeqCst, .SeqCst)
+        f.stopping.store(true, .SeqCst)
+    }
+    m.cpus.with { c => for n in 0..c.slots.len() { c.slots[n].interrupt() } }
+}
+
+fn Machine.read_device(m: Machine, at: u64, size: u32) -> u64 needs { Mac } {
+    if at.wrapping_sub(CLOCK) < DEVICE_SIZE { return read_clock(at - CLOCK).to_u64() }
+    let slot = at.wrapping_sub(DEVICES) / DEVICE_SIZE
+    if slot < m.ports.len() { m.ports[slot].read(at % DEVICE_SIZE, size) } else { 0 }
+}
+
+fn Machine.write_device(m: Machine, at: u64, value: u64) needs { Mac, Hypervisor } fails { Problem } {
+    let slot = at.wrapping_sub(DEVICES) / DEVICE_SIZE
+    if slot >= m.ports.len() { return }
+    match m.ports[slot].write(at % DEVICE_SIZE, value.to_u32()) {
+        .Nothing => {}
+        .Kick { queue } => m.kick(slot, queue)?
+        .Started => for queue in 0..m.ports[slot].queues.len() { m.kick(slot, queue)? }
+        .Reset => m.settle(slot)
+    }
+}
+
+/// The guest has something in a queue. What takes no time happens right here.
+priv fn Machine.kick(m: Machine, slot: u64, queue: u64) needs { Mac, Hypervisor } fails { Problem } {
+    match m.devices[slot] {
+        .Console => m.ports[slot].print(queue, m.console)
+        .Entropy => m.ports[slot].fill_with_entropy()
+        .Balloon => m.ports[slot].give_back(queue, m.memory)?
+        .Disk { n } => m.disks[n].ring()
+        .Exchange => m.exchange.watch.wake()
+        .Network => m.network.watch.wake()
+    }
+}
+
+/// Returns once no thread uses memory that it got from the device's queues before the reset.
+priv fn Machine.settle(m: Machine, slot: u64) needs { Mac } {
+    match m.devices[slot] {
+        .Disk { n } => while m.disks[n].is_busy() && !m.is_stopping() { let _ = Mac.sleep(100) }
+        .Exchange => m.exchange.watch.wake()
+        .Console | .Entropy | .Balloon | .Network => {}
+    }
+}

@@ -1,0 +1,114 @@
+namespace supalight.vmm
+
+/// Memory of the guest that was checked, by its address in this process.
+@derive(Copy, Eq)
+@repr(C)
+struct Span { at: u64, len: u64 }
+
+/// The guest's memory. Every byte of it is always there for this process, whatever the guest does.
+@derive(Copy)
+struct Memory { host: u64, size: u64 }
+
+const RAM: u64 = 0x40000000
+/// macOS takes a mapping out of our footprint only as a whole, and counts larger ones until the machine ends.
+const BLOCK: u64 = 0x200000
+
+const NO_ACCESS: i32 = 0
+const READ_WRITE: i32 = 3
+const PRIVATE_ANONYMOUS: i32 = 0x1002
+const REPLACE: i32 = 0x10
+const MAP_FAILED: u64 = 0xffffffffffffffff
+const READ_WRITE_EXECUTE: u64 = 7
+
+fn Memory.new(size: u64) -> Memory needs { Mac, Hypervisor } fails { Problem } {
+    if size == 0 || size % BLOCK != 0 { fail Problem { what: "memory has to be a multiple of 2 MiB" } }
+    let m = Memory.reserve(size)?
+    for at in 0..size / BLOCK { m.renew(at * BLOCK)? }
+    m
+}
+
+priv fn Memory.reserve(size: u64) -> Memory needs { Mac } fails { Problem } {
+    let host = Mac.mmap(0, size, NO_ACCESS, PRIVATE_ANONYMOUS, -1, 0)
+    if host == MAP_FAILED { fail Problem { what: "no address space for the guest's memory" } }
+    Memory { host, size }
+}
+
+priv fn Memory.refill(m: Memory, offset: u64) needs { Mac } fails { Problem } {
+    let got = Mac.mmap(m.host + offset, BLOCK, READ_WRITE, PRIVATE_ANONYMOUS | REPLACE, -1, 0)
+    if got == MAP_FAILED { fail Problem { what: "macOS has no memory for the guest" } }
+}
+
+priv fn Memory.renew(m: Memory, offset: u64) needs { Mac, Hypervisor } fails { Problem } {
+    m.refill(offset)?
+    allowed("map guest memory", Hypervisor.map(m.host + offset, RAM + offset, BLOCK, READ_WRITE_EXECUTE))?
+}
+
+fn Memory.find(m: Memory, at: u64, len: u64) -> Option<Span> {
+    let offset = at.wrapping_sub(RAM)
+    if offset > m.size || len > m.size - offset { return .None }
+    .Some(Span { at: m.host + offset, len })
+}
+
+fn Memory.holds(m: Memory, at: u64) -> bool { at.wrapping_sub(RAM) < m.size }
+
+/// Gives the whole blocks inside `span` back to macOS. The guest finds zeros there afterwards.
+fn Memory.give_back(m: Memory, span: Span) needs { Mac, Hypervisor } fails { Problem } {
+    let start = span.at - m.host
+    for n in (start + BLOCK - 1) / BLOCK..(start + span.len) / BLOCK {
+        allowed("take back guest memory", Hypervisor.unmap(RAM + n * BLOCK, BLOCK))?
+        m.renew(n * BLOCK)?
+    }
+}
+
+fn read_u16(at: u64) -> u16 needs { Mac } { Mac.load_u16(at, ACQUIRE) }
+
+fn read_bytes(span: Span, mut to: [u8]) needs { Mac } { let _ = Mac.copy_out(mut to, span.at, std.num.min(span.len, to.len())) }
+
+fn write_bytes(span: Span, from: [u8]) needs { Mac } { let _ = Mac.copy_in(span.at, from, std.num.min(span.len, from.len())) }
+
+fn total(spans: [Span]) -> u64 {
+    let size: u64 = 0
+    for s in spans { size += s.len }
+    size
+}
+
+/// Appends the first `len` bytes of `spans` to `out`, and removes them from `spans`.
+fn take_front(mut spans: Vec<Span>, mut out: std.bytes.Bytes, len: u64) -> bool needs { Mac } {
+    if total(spans) < len { return false }
+    let at = out.len()
+    out.resize(at + len, 0)
+    let end = out.len()
+    while at < end {
+        let s = spans[0]
+        let size = std.num.min(s.len, end - at)
+        read_bytes(s, mut out.slice_mut(at, at + size))
+        at += size
+        skip_front(mut spans, size)
+    }
+    true
+}
+
+fn skip_front(mut spans: Vec<Span>, len: u64) {
+    let left = len
+    let gone: u64 = 0
+    while gone < spans.len() && spans[gone].len <= left {
+        left -= spans[gone].len
+        gone += 1
+    }
+    if gone < spans.len() { spans[gone] = Span { at: spans[gone].at + left, len: spans[gone].len - left } }
+    if gone == 0 { return }
+    for n in gone..spans.len() { spans[n - gone] = spans[n] }
+    spans.truncate(spans.len() - gone)
+}
+
+/// Writes `from` to the start of `spans`, and returns how much had room.
+fn fill_front(spans: [Span], from: [u8]) -> u64 needs { Mac } {
+    let at: u64 = 0
+    for s in spans {
+        if at == from.len() { break }
+        let size = std.num.min(s.len, from.len() - at)
+        write_bytes(s, from[at..at + size])
+        at += size
+    }
+    at
+}

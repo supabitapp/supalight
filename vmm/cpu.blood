@@ -1,0 +1,254 @@
+namespace supalight.vmm
+
+/// One virtual CPU as all threads see it.
+struct Slot {
+    /// The framework's name for it, or `NO_CPU`.
+    id: std.sync.Atomic<u64>
+    power: std.sync.Atomic<u32>
+    entry: std.sync.Atomic<u64>
+    context: std.sync.Atomic<u64>
+    /// Rung when the CPU has to start, or to notice that the machine stops.
+    bell: std.sync.Semaphore
+}
+
+/// In the numbers of PSCI.
+priv const ON: u32 = 0
+priv const OFF: u32 = 1
+priv const STARTING: u32 = 2
+priv const NO_CPU: u64 = 0xffffffffffffffff
+
+fn Slot.new() -> Slot {
+    Slot {
+        id: std.sync.Atomic.new(NO_CPU), power: std.sync.Atomic.new(OFF), entry: std.sync.Atomic.new(0u64), context: std.sync.Atomic.new(0u64)
+        bell: std.sync.Semaphore.new(0)
+    }
+}
+
+priv fn Slot.created_as(s: Slot, id: u64) { s.id.store(id, .Release) }
+
+/// Answers with the state that the CPU had, and starts it if that was off.
+fn Slot.start(s: Slot, start: Start) -> u32 {
+    let (before, _) = s.power.compare_exchange(OFF, STARTING, .AcqRel, .Acquire)
+    if before == OFF {
+        s.entry.store(start.entry, .Release)
+        s.context.store(start.context, .Release)
+        s.bell.release(1)
+    }
+    before
+}
+
+priv fn Slot.wait(s: Slot) -> Start {
+    s.bell.acquire(1)
+    s.power.store(ON, .Release)
+    Start { entry: s.entry.load(.Acquire), context: s.context.load(.Acquire) }
+}
+
+priv fn Slot.turn_off(s: Slot) { s.power.store(OFF, .Release) }
+
+priv fn Slot.state(s: Slot) -> u32 { s.power.load(.Acquire) }
+
+fn Slot.interrupt(s: Slot) needs { Hypervisor } {
+    s.bell.release(1)
+    let id = s.id.load(.Acquire)
+    if id != NO_CPU { let _ = Hypervisor.kick([id], 1) }
+}
+
+/// The interrupt controller can name only 16 CPUs at the lowest level.
+fn affinity(n: u32) -> u32 { n / 16 << 8 | n % 16 }
+
+priv fn cpu_at(affinity: u64, count: u64) -> Option<u64> {
+    let n = (affinity >> 8 & 0xff) * 16 + (affinity & 0xff)
+    if affinity & 0xffffff > 0xffff || affinity >> 32 != 0 || affinity & 0xff > 15 || n >= count { .None } else { .Some(n) }
+}
+
+@derive(Copy)
+priv struct Cpu { id: u64, exit: u64 }
+
+priv const PC: u32 = 31
+priv const CPSR: u32 = 34
+/// EL1 with its own stack pointer and all interrupts masked, as Linux expects it.
+priv const CPSR_BOOT: u64 = 0x3c5
+priv const MPIDR_EL1: u16 = 0xc005
+priv const SCTLR_EL1: u16 = 0xc080
+
+priv fn Cpu.new(n: u32) -> Cpu needs { Hypervisor } fails { Problem } {
+    let (id, exit): (u64, u64) = (0, 0)
+    allowed("create a CPU", Hypervisor.create_cpu(mut id, mut exit, 0))?
+    allowed("name a CPU", Hypervisor.set_system_register(id, MPIDR_EL1, 0x80000000 | affinity(n).to_u64()))?
+    Cpu { id, exit }
+}
+
+priv fn Cpu.get(c: Cpu, register: u32) -> u64 needs { Hypervisor } {
+    let value: u64 = 0
+    if register != PC && register > 30 { return 0 }
+    let _ = Hypervisor.register(c.id, register, mut value)
+    value
+}
+
+priv fn Cpu.set(c: Cpu, register: u32, value: u64) needs { Hypervisor } {
+    if register != 31 { let _ = Hypervisor.set_register(c.id, register, value) }
+}
+
+priv fn Cpu.jump(c: Cpu, to: u64) needs { Hypervisor } { let _ = Hypervisor.set_register(c.id, PC, to) }
+
+priv fn Cpu.skip(c: Cpu) needs { Hypervisor } { c.jump(c.get(PC) + 4) }
+
+fn Machine.run_cpu(m: Machine, n: u64) needs { Mac, Hypervisor } fails { Problem } {
+    let made = try Cpu.new(n.to_u32())
+    if made is .Ok(cpu) { m.cpus.with { c => c.slots[n].created_as(cpu.id) } }
+    // The framework fixes the layout of the interrupt controller when the first CPU runs.
+    m.cpus.with { c => let _ = c.created.wait() }
+    let cpu = made?
+    defer { let _ = Hypervisor.destroy_cpu(cpu.id) }
+    let control: u64 = 0
+    allowed("read a CPU register", Hypervisor.system_register(cpu.id, SCTLR_EL1, mut control))?
+    loop {
+        let start = m.cpus.with { c => c.slots[n].wait() }
+        if m.is_stopping() { return }
+        allowed("reset a CPU", Hypervisor.set_system_register(cpu.id, SCTLR_EL1, control))?
+        allowed("reset a CPU", Hypervisor.set_register(cpu.id, CPSR, CPSR_BOOT))?
+        cpu.jump(start.entry)
+        cpu.set(0, start.context)
+        while !m.is_stopping() {
+            allowed("run a CPU", Hypervisor.run(cpu.id))?
+            if m.handle_exit(cpu, n)? { continue }
+            m.cpus.with { c => c.slots[n].turn_off() }
+            break
+        }
+    }
+}
+
+priv const EXCEPTION: u32 = 1
+
+/// False once the guest has turned the CPU off.
+priv fn Machine.handle_exit(m: Machine, cpu: Cpu, n: u64) -> bool needs { Mac, Hypervisor } fails { Problem } {
+    if Mac.load_u32(cpu.exit, RELAXED) != EXCEPTION { return true }
+    let syndrome = Mac.load_u64(cpu.exit + 8, RELAXED)
+    let at = Mac.load_u64(cpu.exit + 24, RELAXED)
+    match Trap.parse(syndrome) {
+        .Load { size, register, extended, wide } => {
+            cpu.set(register, extend(m.read_device(at, size), size, extended, wide))
+            cpu.skip()
+        }
+        .Store { size, register } => {
+            m.write_device(at, extend(cpu.get(register), size, false, false))?
+            cpu.skip()
+        }
+        .Hypercall => return m.answer_power_call(cpu)
+        .SecureCall => {
+            cpu.skip()
+            return m.answer_power_call(cpu)
+        }
+        .ReadRegister { register } => {
+            cpu.set(register, 0)
+            cpu.skip()
+        }
+        .Skipped => cpu.skip()
+        .Other { class } => {
+            // Another CPU gives this memory back right now, and it returns in a moment.
+            if class is 0x20 | 0x24 && m.memory.holds(at) { return true }
+            fail Problem { what: "CPU $n stopped at 0x${hex(cpu.get(PC))} for 0x${hex(syndrome)} at 0x${hex(at)}" }
+        }
+    }
+    true
+}
+
+/// What the guest did to stop a CPU, from its `ESR_EL2`.
+@derive(Copy, Eq)
+priv enum Trap {
+    Load { size: u32, register: u32, extended: bool, wide: bool }
+    Store { size: u32, register: u32 }
+    Hypercall
+    SecureCall
+    ReadRegister { register: u32 }
+    Skipped
+    Other { class: u32 }
+}
+
+priv fn Trap.parse(syndrome: u64) -> Trap {
+    let class = (syndrome >> 26 & 0x3f).to_u32()
+    match class {
+        0x01 => .Skipped
+        0x16 => .Hypercall
+        0x17 => .SecureCall
+        0x18 => if syndrome & 1 == 1 { .ReadRegister { register: (syndrome >> 5 & 31).to_u32() } } else { .Skipped }
+        0x24 if syndrome >> 24 & 1 == 1 => {
+            let size: u32 = 1 << (syndrome >> 22 & 3).to_u32()
+            let register = (syndrome >> 16 & 31).to_u32()
+            if syndrome >> 6 & 1 == 1 {
+                .Store { size, register }
+            } else {
+                .Load { size, register, extended: syndrome >> 21 & 1 == 1, wide: syndrome >> 15 & 1 == 1 }
+            }
+        }
+        _ => .Other { class }
+    }
+}
+
+priv fn extend(value: u64, size: u32, extended: bool, wide: bool) -> u64 {
+    if size >= 8 { return value }
+    let mask: u64 = (1 << size.to_u64() * 8) - 1
+    let low = value & mask
+    if !extended || low & (mask >> 1) + 1 == 0 { return low }
+    if wide { low | ~mask } else { (low | ~mask) & 0xffffffff }
+}
+
+priv const DONE: u64 = 0
+priv const NOT_SUPPORTED: u64 = 0xffffffffffffffff
+priv const INVALID: u64 = 0xfffffffffffffffe
+priv const ALREADY_ON: u64 = 0xfffffffffffffffc
+priv const ON_PENDING: u64 = 0xfffffffffffffffb
+
+priv const SMCCC_VERSION: u32 = 0x80000000
+priv const PSCI_VERSION: u32 = 0x84000000
+priv const CPU_OFF: u32 = 0x84000002
+priv const CPU_ON: u32 = 0xc4000003
+priv const AFFINITY_INFO: u32 = 0xc4000004
+priv const MIGRATE_INFO: u32 = 0x84000006
+priv const SYSTEM_OFF: u32 = 0x84000008
+priv const SYSTEM_RESET: u32 = 0x84000009
+priv const FEATURES: u32 = 0x8400000a
+
+/// Answers the guest's firmware calls, by Arm's PSCI. False when the CPU turned itself off.
+priv fn Machine.answer_power_call(m: Machine, cpu: Cpu) -> bool needs { Hypervisor } {
+    let count = m.cpus.with { c => c.slots.len() }
+    let answer = match cpu.get(0).to_u32() {
+        SMCCC_VERSION | PSCI_VERSION => 0x10001
+        MIGRATE_INFO => 2
+        FEATURES => {
+            let known = cpu.get(1).to_u32() is SMCCC_VERSION | PSCI_VERSION | CPU_OFF | CPU_ON | AFFINITY_INFO | MIGRATE_INFO | SYSTEM_OFF | SYSTEM_RESET | FEATURES
+            if known { DONE } else { NOT_SUPPORTED }
+        }
+        CPU_ON => match cpu_at(cpu.get(1), count) {
+            .Some(other) => {
+                let start = Start { entry: cpu.get(2), context: cpu.get(3) }
+                let before = m.cpus.with { c => c.slots[other].start(start) }
+                match before {
+                    OFF => DONE
+                    ON => ALREADY_ON
+                    _ => ON_PENDING
+                }
+            }
+            .None => INVALID
+        }
+        AFFINITY_INFO => match cpu_at(cpu.get(1), count) {
+            .Some(other) => {
+                let power = m.cpus.with { c => c.slots[other].state() }
+                power.to_u64()
+            }
+            .None => INVALID
+        }
+        CPU_OFF => return false
+        SYSTEM_OFF => {
+            m.stop(0)
+            DONE
+        }
+        SYSTEM_RESET => {
+            m.stop(RESTARTED)
+            DONE
+        }
+        _ => NOT_SUPPORTED
+    }
+    cpu.set(0, answer)
+    true
+}

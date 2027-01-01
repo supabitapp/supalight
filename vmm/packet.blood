@@ -1,0 +1,50 @@
+namespace supalight.vmm
+
+/// The header of everything that crosses the guest's vsock.
+@derive(Copy, Eq)
+struct Packet {
+    source: u64 = HOST
+    target: u64 = GUEST
+    source_port: u32
+    target_port: u32
+    len: u32 = 0
+    kind: u16 = STREAM
+    op: u16
+    flags: u32 = 0
+    /// How much the sender has room for, and how much it has passed on in all.
+    window: u32 = 0
+    consumed: u32 = 0
+}
+
+const PACKET_HEADER: u64 = 44
+const STREAM: u16 = 1
+const HOST: u64 = 2
+const GUEST: u64 = 3
+
+const OP_REQUEST: u16 = 1
+const OP_RESPONSE: u16 = 2
+const OP_RESET: u16 = 3
+const OP_SHUTDOWN: u16 = 4
+const OP_DATA: u16 = 5
+const OP_WINDOW: u16 = 6
+const OP_ASK_WINDOW: u16 = 7
+
+const WONT_RECEIVE: u32 = 1
+const WONT_SEND: u32 = 2
+
+fn Packet.parse(b: [u8]) -> Packet {
+    Packet {
+        source: std.bytes.load_u64_le(b, 0), target: std.bytes.load_u64_le(b, 8), source_port: std.bytes.load_u32_le(b, 16)
+        target_port: std.bytes.load_u32_le(b, 20), len: std.bytes.load_u32_le(b, 24), kind: std.bytes.load_u16_le(b, 28)
+        op: std.bytes.load_u16_le(b, 30), flags: std.bytes.load_u32_le(b, 32), window: std.bytes.load_u32_le(b, 36)
+        consumed: std.bytes.load_u32_le(b, 40)
+    }
+}
+
+fn Packet.encode(p: Packet, mut out: std.bytes.Bytes) {
+    out.clear()
+    for n in [p.source, p.target] { out.push_u64_le(n) }
+    for n in [p.source_port, p.target_port, p.len] { out.push_u32_le(n) }
+    for n in [p.kind, p.op] { out.push_u16_le(n) }
+    for n in [p.flags, p.window, p.consumed] { out.push_u32_le(n) }
+}

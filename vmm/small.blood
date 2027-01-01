@@ -1,0 +1,58 @@
+namespace supalight.vmm
+
+priv const CONSOLE: u32 = 3
+priv const ENTROPY: u32 = 4
+priv const BALLOON: u32 = 5
+priv const REPORTING: u64 = 1 << 5
+/// Linux leaves out the queues of features that it did not get.
+priv const REPORTS: u64 = 2
+priv const TO_MAC: u64 = 1
+/// So many random bytes that no CPU is held up.
+priv const ENTROPY_MAX: u64 = 65536
+/// macOS takes no more in one call.
+const SPANS_MAX: u64 = 1024
+
+fn console_model() -> Model { Model { kind: CONSOLE, queues: 2 } }
+
+fn entropy_model() -> Model { Model { kind: ENTROPY } }
+
+fn balloon_model() -> Model { Model { kind: BALLOON, features: REPORTING, queues: 3, config: std.bytes.Bytes.zeroed(16) } }
+
+fn Port.print(p: Port, queue: u64, fd: i32) needs { Mac, Hypervisor } {
+    if queue != TO_MAC { return }
+    let _ = p.answer(queue) { chain =>
+        if chain.readable.len() <= SPANS_MAX { let _ = (try Mac.write_all(fd, chain.readable, chain.readable.len().to_i32())).ok() }
+        0
+    }
+}
+
+fn Port.fill_with_entropy(p: Port) needs { Mac, Hypervisor } {
+    p.answer(0) { chain =>
+        if chain.writable.is_empty() { return 0 }
+        let size = std.num.min(chain.writable[0].len, ENTROPY_MAX)
+        Mac.random(chain.writable[0].at, size)
+        size
+    }
+}
+
+/// The guest does not use reported memory until this has answered.
+fn Port.give_back(p: Port, queue: u64, memory: Memory) needs { Mac, Hypervisor } fails { Problem } {
+    if queue != REPORTS { return }
+    p.answer(queue) { chain =>
+        for span in chain.writable { memory.give_back(span)? }
+        0
+    }?
+}
+
+/// Answers everything in a queue while its lock is held. `each` returns how much it wrote.
+priv fn Port.answer(p: Port, queue: u64, each: Chain -> u64 from { each } fails E) needs { Mac, Hypervisor } fails E {
+    let wanted = p.queues[queue].with_mutex { mut q =>
+        let chain = Chain {}
+        loop {
+            while q.pop(mut chain) { q.push(chain.head, each(chain)?) }
+            if !q.listen() { break }
+        }
+        q.should_interrupt()
+    }
+    if wanted { p.interrupt() }
+}

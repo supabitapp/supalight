@@ -1,0 +1,139 @@
+namespace supalight.vmm
+
+/// Where the guest put a queue.
+@derive(Copy)
+struct Setup { size: u16 = 0, ready: bool = false, descriptors: u64 = 0, available: u64 = 0, used: u64 = 0 }
+
+/// One split virtqueue. Whoever holds the lock around it may use it.
+struct Queue {
+    memory: Memory
+    /// 0 while the guest has not set it up.
+    size: u16 = 0
+    descriptors: u64 = 0
+    available: u64 = 0
+    used: u64 = 0
+    event_index: bool = false
+    /// Goes up each time the guest takes the queue away.
+    epoch: u64 = 0
+    priv table: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv taken: u16 = 0
+    priv returned: u16 = 0
+    priv announced: u16 = 0
+}
+
+/// One request. A malformed one has no spans.
+struct Chain {
+    head: u16 = 0
+    readable: Vec<Span> = []
+    writable: Vec<Span> = []
+}
+
+priv const DESCRIPTOR: u64 = 16
+priv const HAS_NEXT: u16 = 1
+priv const WRITABLE: u16 = 2
+priv const INDIRECT: u16 = 4
+priv const LONGEST_TABLE: u64 = 2048
+priv const NO_INTERRUPT: u16 = 1
+
+fn Queue.open(mut q: Queue, setup: Setup, event_index: bool) {
+    let closed = Queue { memory: q.memory, epoch: q.epoch + 1 }
+    q = closed
+    let entries = setup.size.to_u64()
+    if !setup.ready || entries == 0 || entries & entries - 1 != 0 || (setup.available | setup.used) & 1 != 0 { return }
+    let .Some(descriptors) = q.memory.find(setup.descriptors, entries * DESCRIPTOR) else { return }
+    let .Some(available) = q.memory.find(setup.available, 6 + entries * 2) else { return }
+    let .Some(used) = q.memory.find(setup.used, 6 + entries * 8) else { return }
+    q = Queue {
+        memory: q.memory, size: setup.size, descriptors: descriptors.at, available: available.at, used: used.at, event_index, epoch: q.epoch
+    }
+}
+
+fn Queue.close(mut q: Queue) { q = Queue { memory: q.memory, epoch: q.epoch + 1 } }
+
+fn Queue.has_request(q: Queue) -> bool needs { Mac } { q.size != 0 && read_u16(q.available + 2) != q.taken }
+
+fn Queue.pop(mut q: Queue, mut chain: Chain) -> bool needs { Mac } {
+    if !q.has_request() { return false }
+    chain.head = read_u16(q.available + 4 + (q.taken % q.size).to_u64() * 2)
+    q.taken = q.taken.wrapping_add(1)
+    if !q.follow(mut chain) {
+        chain.readable.clear()
+        chain.writable.clear()
+    }
+    true
+}
+
+/// Puts back the request that `pop` took last.
+fn Queue.unpop(mut q: Queue) { q.taken = q.taken.wrapping_sub(1) }
+
+priv fn Queue.follow(mut q: Queue, mut chain: Chain) -> bool needs { Mac } {
+    chain.readable.clear()
+    chain.writable.clear()
+    let entries = q.size.to_u64()
+    let index = chain.head.to_u64()
+    let indirect = false
+    let seen: u64 = 0
+    loop {
+        if index >= entries || seen == entries { return false }
+        seen += 1
+        let raw: [u8; 16] = [0; 16]
+        if indirect {
+            for i in 0u64..DESCRIPTOR { raw[i] = q.table.byte(index * DESCRIPTOR + i) }
+        } else {
+            read_bytes(Span { at: q.descriptors + index * DESCRIPTOR, len: DESCRIPTOR }, mut raw)
+        }
+        let len = std.bytes.load_u32_le(raw, 8).to_u64()
+        let flags = std.bytes.load_u16_le(raw, 12)
+        let .Some(span) = q.memory.find(std.bytes.load_u64_le(raw, 0), len) else { return false }
+        if flags & INDIRECT != 0 {
+            if indirect || flags & HAS_NEXT != 0 || len % DESCRIPTOR != 0 || len / DESCRIPTOR > LONGEST_TABLE { return false }
+            q.table.resize(len, 0)
+            read_bytes(span, mut q.table.slice_mut(0, len))
+            entries = len / DESCRIPTOR
+            index = 0
+            seen = 0
+            indirect = true
+            continue
+        }
+        if len != 0 { if flags & WRITABLE != 0 { append(mut chain.writable, span) } else { append(mut chain.readable, span) } }
+        if flags & HAS_NEXT == 0 { return true }
+        index = std.bytes.load_u16_le(raw, 14).to_u64()
+    }
+}
+
+priv fn append(mut spans: Vec<Span>, span: Span) {
+    let last = spans.len()
+    if last > 0 && spans[last - 1].at + spans[last - 1].len == span.at {
+        spans[last - 1].len += span.len
+    } else {
+        spans.push(span)
+    }
+}
+
+fn Queue.push(mut q: Queue, head: u16, written: u64) needs { Mac } {
+    if q.size == 0 { return }
+    let entry = q.used + 4 + (q.returned % q.size).to_u64() * 8
+    Mac.store_u32(entry, head.to_u32(), RELAXED)
+    Mac.store_u32(entry + 4, written.to_u32(), RELAXED)
+    q.returned = q.returned.wrapping_add(1)
+    Mac.store_u16(q.used + 2, q.returned, RELEASE)
+}
+
+/// Whether the guest wants an interrupt for what was pushed since the last call.
+fn Queue.should_interrupt(mut q: Queue) -> bool needs { Mac } {
+    if q.size == 0 || q.returned == q.announced { return false }
+    std.sync.fence(.SeqCst)
+    let before = q.announced
+    q.announced = q.returned
+    if !q.event_index { return read_u16(q.available) & NO_INTERRUPT == 0 }
+    let wanted = read_u16(q.available + 4 + q.size.to_u64() * 2)
+    q.returned.wrapping_sub(wanted).wrapping_sub(1) < q.returned.wrapping_sub(before)
+}
+
+/// Asks the guest to ring for its next request. True if that came in the meantime.
+fn Queue.listen(q: Queue) -> bool needs { Mac } {
+    if q.size == 0 { return false }
+    if q.event_index { Mac.store_u16(q.used + 4 + q.size.to_u64() * 8, q.taken, RELEASE) }
+    std.sync.fence(.SeqCst)
+    q.has_request()
+}

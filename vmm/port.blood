@@ -1,0 +1,187 @@
+namespace supalight.vmm
+
+/// The registers of one virtio device over memory-mapped I/O, its queues and its interrupt line. Every thread that works for the
+/// device has its own handles to them.
+linear struct Port {
+    line: u32
+    registers: std.sync.Shared<std.sync.Mutex<Registers>>
+    /// Reasons for the interrupt that the guest has not acknowledged.
+    pending: std.sync.Shared<std.sync.Mutex<u32>>
+    queues: Vec<std.sync.Shared<std.sync.Mutex<Queue>>>
+}
+
+struct Registers {
+    kind: u32
+    offered: u64
+    config: std.bytes.Bytes
+    accepted: u64 = 0
+    offered_page: u32 = 0
+    accepted_page: u32 = 0
+    status: u32 = 0
+    selected: u64 = 0
+    largest: u16
+    setups: Vec<Setup>
+}
+
+/// What a write to a register asks the device to do.
+@derive(Copy, Eq)
+enum Event { Nothing, Kick { queue: u64 }, Started, Reset }
+
+priv const VERSION_1: u64 = 1 << 32
+const INDIRECT_TABLES: u64 = 1 << 28
+const EVENT_INDEX: u64 = 1 << 29
+
+priv const KICK: u64 = 0x050
+priv const INTERRUPT_STATUS: u64 = 0x060
+priv const INTERRUPT_ACKNOWLEDGE: u64 = 0x064
+priv const STATUS: u64 = 0x070
+priv const CONFIG: u64 = 0x100
+priv const DRIVER_OK: u32 = 4
+priv const FEATURES_OK: u32 = 8
+priv const QUEUE_NEWS: u32 = 1
+/// `virt` and `SLVM`
+priv const MAGIC: u32 = 0x74726976
+priv const VENDOR: u32 = 0x4d564c53
+
+struct Model { kind: u32, features: u64 = 0, queues: u64 = 1, largest: u16 = 256, config: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn Port.new(memory: Memory, line: u32, move model: Model) -> Port {
+    let queues = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Queue>>>()
+    for _ in 0..model.queues { queues.push_linear(std.sync.Shared.new_mutex(Queue { memory })) }
+    Port {
+        line
+        registers: std.sync.Shared.new_mutex(Registers {
+            kind: model.kind, offered: model.features | VERSION_1 | INDIRECT_TABLES | EVENT_INDEX, config: model.config
+            largest: model.largest, setups: Vec.filled(model.queues, Setup {})
+        })
+        pending: std.sync.Shared.new_mutex(0u32)
+        queues: move queues
+    }
+}
+
+fn Port.share(p: Port) -> Port {
+    let queues = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Queue>>>()
+    for n in 0..p.queues.len() { queues.push_linear(p.queues[n].share()) }
+    Port { line: p.line, registers: p.registers.share(), pending: p.pending.share(), queues: move queues }
+}
+
+fn Port.read(p: Port, offset: u64, size: u32) -> u64 {
+    if offset == INTERRUPT_STATUS { return p.pending.with_mutex { mut raised => raised }.to_u64() }
+    p.registers.with_mutex { mut r => if offset >= CONFIG { r.read_config(offset - CONFIG, size) } else { r.read(offset).to_u64() } }
+}
+
+fn Port.write(p: Port, offset: u64, value: u32) -> Event needs { Hypervisor } {
+    match offset {
+        KICK => if value.to_u64() < p.queues.len() { .Kick { queue: value.to_u64() } } else { .Nothing }
+        INTERRUPT_ACKNOWLEDGE => {
+            p.lower(value)
+            .Nothing
+        }
+        STATUS => p.set_status(value)
+        _ => {
+            p.registers.with_mutex { mut r => r.write(offset, value) }
+            .Nothing
+        }
+    }
+}
+
+priv fn Port.set_status(p: Port, value: u32) -> Event needs { Hypervisor } {
+    if value == 0 {
+        p.registers.with_mutex { mut r => r.reset() }
+        for n in 0..p.queues.len() { p.queues[n].with_mutex { mut q => q.close() } }
+        p.lower(0xffffffff)
+        return .Reset
+    }
+    let started = p.registers.with_mutex { mut r => r.advance(value) }
+    if !started { return .Nothing }
+    for n in 0..p.queues.len() {
+        let (setup, event_index) = p.registers.with_mutex { mut r => (r.setups[n], r.accepted & EVENT_INDEX != 0) }
+        p.queues[n].with_mutex { mut q => q.open(setup, event_index) }
+    }
+    .Started
+}
+
+/// The line changes only under the lock, so that it never stays low with a reason pending.
+fn Port.interrupt(p: Port) needs { Hypervisor } {
+    p.pending.with_mutex { mut raised =>
+        if raised & QUEUE_NEWS == 0 {
+            raised = raised | QUEUE_NEWS
+            let _ = Hypervisor.interrupt(p.line, true)
+        }
+    }
+}
+
+priv fn Port.lower(p: Port, reasons: u32) needs { Hypervisor } {
+    p.pending.with_mutex { mut raised =>
+        raised = raised & ~reasons
+        if raised == 0 { let _ = Hypervisor.interrupt(p.line, false) }
+    }
+}
+
+priv fn Registers.reset(mut r: Registers) {
+    r.accepted = 0
+    r.offered_page = 0
+    r.accepted_page = 0
+    r.status = 0
+    r.selected = 0
+    for s in mut r.setups { s = Setup {} }
+}
+
+/// Takes the next step of the handshake. True when the guest has just finished it.
+priv fn Registers.advance(mut r: Registers, value: u32) -> bool {
+    let before = r.status
+    let acceptable = r.accepted & ~r.offered == 0 && r.accepted & VERSION_1 != 0
+    r.status = if acceptable { value } else { value & ~FEATURES_OK }
+    acceptable && value & DRIVER_OK != 0 && before & DRIVER_OK == 0
+}
+
+priv fn Registers.read(r: Registers, offset: u64) -> u32 {
+    match offset {
+        0x000 => MAGIC
+        0x004 => 2
+        0x008 => r.kind
+        0x00c => VENDOR
+        0x010 => half(r.offered, r.offered_page)
+        0x034 => if r.selected < r.setups.len() { r.largest.to_u32() } else { 0 }
+        0x044 => if r.selected < r.setups.len() && r.setups[r.selected].ready { 1 } else { 0 }
+        STATUS => r.status
+        // The guest has no memory in common with any device.
+        0x0b0 | 0x0b4 | 0x0b8 | 0x0bc => 0xffffffff
+        _ => 0
+    }
+}
+
+priv fn Registers.read_config(r: Registers, offset: u64, size: u32) -> u64 {
+    let value: u64 = 0
+    for i in 0..size.to_u64() {
+        if offset + i < r.config.len() { value = value | r.config.byte(offset + i).to_u64() << i * 8 }
+    }
+    value
+}
+
+priv fn Registers.write(mut r: Registers, offset: u64, value: u32) {
+    match offset {
+        0x014 => { r.offered_page = value }
+        0x020 => if r.accepted_page < 2 { r.accepted = with_half(r.accepted, r.accepted_page, value) }
+        0x024 => { r.accepted_page = value }
+        0x030 => { r.selected = value.to_u64() }
+        _ => {
+            if r.selected >= r.setups.len() { return }
+            let s = r.setups[r.selected]
+            r.setups[r.selected] = match offset {
+                0x038 => Setup { size: if value <= r.largest.to_u32() { value.to_u16() } else { 0 }, ..s }
+                0x044 => Setup { ready: value & 1 == 1, ..s }
+                0x080 | 0x084 => Setup { descriptors: with_half(s.descriptors, (offset - 0x080).to_u32() / 4, value), ..s }
+                0x090 | 0x094 => Setup { available: with_half(s.available, (offset - 0x090).to_u32() / 4, value), ..s }
+                0x0a0 | 0x0a4 => Setup { used: with_half(s.used, (offset - 0x0a0).to_u32() / 4, value), ..s }
+                _ => s
+            }
+        }
+    }
+}
+
+priv fn half(whole: u64, index: u32) -> u32 { if index < 2 { (whole >> index.to_u64() * 32).to_u32() } else { 0 } }
+
+priv fn with_half(whole: u64, index: u32, value: u32) -> u64 {
+    if index == 0 { whole & 0xffffffff00000000 | value.to_u64() } else { whole & 0xffffffff | value.to_u64() << 32 }
+}

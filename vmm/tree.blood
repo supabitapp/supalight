@@ -1,0 +1,75 @@
+namespace supalight.vmm
+
+/// Writes a flattened device tree. A node's properties come before the nodes inside it.
+struct Tree {
+    priv nodes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv names: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv known: Map<str, u32> = Map.new()
+}
+
+priv const HEADER: u64 = 40
+/// An empty list of reserved memory is one entry of zeros.
+priv const RESERVED: u64 = 16
+
+fn Tree.begin(mut t: Tree, name: str) {
+    t.nodes.push_u32_be(1)
+    push_text(mut t.nodes, name)
+    pad(mut t.nodes)
+}
+
+fn Tree.end(mut t: Tree) { t.nodes.push_u32_be(2) }
+
+fn Tree.flag(mut t: Tree, name: str) { t.property(name, 0) }
+
+fn Tree.cells(mut t: Tree, name: str, values: [u32]) {
+    t.property(name, values.len() * 4)
+    for v in values { t.nodes.push_u32_be(v) }
+}
+
+fn Tree.wide(mut t: Tree, name: str, values: [u64]) {
+    t.property(name, values.len() * 8)
+    for v in values { t.nodes.push_u64_be(v) }
+}
+
+fn Tree.texts(mut t: Tree, name: str, values: [str]) {
+    let all = std.bytes.Bytes.new()
+    for v in values { push_text(mut all, v) }
+    t.bytes(name, all.view_of())
+}
+
+fn Tree.bytes(mut t: Tree, name: str, value: [u8]) {
+    t.property(name, value.len())
+    t.nodes.push_bytes(value)
+    pad(mut t.nodes)
+}
+
+fn Tree.finish(move t: Tree) -> std.bytes.Bytes {
+    t.nodes.push_u32_be(9)
+    let nodes = HEADER + RESERVED
+    let names = nodes + t.nodes.len()
+    let out = std.bytes.Bytes.new()
+    for field in [0xd00dfeedu64, names + t.names.len(), nodes, names, HEADER, 17, 16, 0, t.names.len(), t.nodes.len()] {
+        out.push_u32_be(field.to_u32())
+    }
+    out.resize(nodes, 0)
+    out.push_bytes(t.nodes.view_of())
+    out.push_bytes(t.names.view_of())
+    out
+}
+
+priv fn Tree.property(mut t: Tree, name: str, size: u64) {
+    let at = t.known.lookup(name) ?? {
+        let new = t.names.len().to_u32()
+        push_text(mut t.names, name)
+        t.known.insert(name.clone(), new)
+        new
+    }
+    for field in [3u32, size.to_u32(), at] { t.nodes.push_u32_be(field) }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_str(text)
+    out.push_byte(0)
+}
+
+priv fn pad(mut out: std.bytes.Bytes) { out.resize(out.len() + 3 & ~3, 0) }

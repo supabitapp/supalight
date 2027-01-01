@@ -1,0 +1,178 @@
+namespace supalight.vmm
+
+/// A disk of the guest and the file behind it. Its threads take turns with the queue, and carry out requests at the same time.
+linear struct Disk {
+    slot: u64
+    fd: i32
+    sectors: u64
+    writable: bool
+    full_sync: bool
+    desk: std.sync.Shared<Desk>
+}
+
+struct DiskPlan { path: str, writable: bool, full_sync: bool }
+
+struct Desk {
+    bell: std.sync.Semaphore
+    /// Rung, and nobody has heard it yet.
+    rung: std.sync.Atomic<bool>
+    /// Requests that are neither in the queue nor answered.
+    taken: std.sync.Atomic<u64>
+}
+
+priv const BLOCK_DEVICE: u32 = 2
+priv const SECTOR: u64 = 512
+priv const PAGE: u64 = 4096
+priv const SEGMENTS: u64 = 1 << 2
+priv const READ_ONLY: u64 = 1 << 5
+priv const BLOCK_SIZE: u64 = 1 << 6
+priv const FLUSH: u64 = 1 << 9
+priv const TOPOLOGY: u64 = 1 << 10
+priv const DISCARD: u64 = 1 << 13
+/// A chain as long as the queue, without the header and the status.
+priv const SEGMENTS_MAX: u32 = 254
+priv const DISCARDS_MAX: u64 = 256
+priv const DISCARD_PART: u64 = 16
+/// To give less than this back takes macOS longer than it is worth.
+priv const WORTH_GIVING: u64 = 262144
+
+priv const LOCK_ALONE: i32 = 2 | 4
+priv const F_PUNCHHOLE: i32 = 99
+priv const F_FULLFSYNC: i32 = 51
+
+fn Disk.open(slot: u64, plan: DiskPlan) -> Disk needs { Mac } fails { Problem } {
+    let how = if plan.writable { O_RDWR } else { O_RDONLY }
+    let fd = Mac.open(ended(plan.path).view_of(), how | O_CLOEXEC, 0, 0, 0, 0, 0, 0, 0) catch { e => fail problem("open disk $slot", e.code) }
+    if plan.writable { let _ = Mac.lock(fd, LOCK_ALONE) catch { e => fail problem("another machine uses disk $slot", e.code) } }
+    let size = file_size(fd) ?? fail Problem { what: "read the size of disk $slot" }
+    let desk = Desk { bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(false), taken: std.sync.Atomic.new(0u64) }
+    Disk { slot, fd, sectors: size / SECTOR, writable: plan.writable, full_sync: plan.full_sync, desk: std.sync.Shared.new(move desk) }
+}
+
+fn Disk.share(d: Disk) -> Disk { Disk { slot: d.slot, fd: d.fd, sectors: d.sectors, writable: d.writable, full_sync: d.full_sync, desk: d.desk.share() } }
+
+fn Disk.model(d: Disk) -> Model {
+    let config = std.bytes.Bytes.zeroed(60)
+    config.put_u64_le(0, d.sectors)
+    config.put_u32_le(12, SEGMENTS_MAX)
+    config.put_u32_le(20, SECTOR.to_u32())
+    config.set(24, 3)
+    config.put_u16_le(26, 8)
+    config.put_u32_le(36, std.u32.MAX)
+    config.put_u32_le(40, DISCARDS_MAX.to_u32())
+    config.put_u32_le(44, (PAGE / SECTOR).to_u32())
+    Model {
+        kind: BLOCK_DEVICE, config
+        features: SEGMENTS | BLOCK_SIZE | FLUSH | TOPOLOGY | if d.writable { DISCARD } else { READ_ONLY }
+    }
+}
+
+fn Disk.ring(d: Disk) { d.desk.with { k => if !k.rung.swap(true, .AcqRel) { k.bell.release(1) } } }
+
+fn Disk.is_busy(d: Disk) -> bool { d.desk.with { k => k.taken.load(.SeqCst) } != 0 }
+
+priv fn Disk.wait(d: Disk) {
+    d.desk.with { k =>
+        k.bell.acquire(1)
+        let _ = k.rung.swap(false, .AcqRel)
+    }
+}
+
+fn Disk.serve(d: Disk, port: Port) needs { Mac, Hypervisor } {
+    let chain = Chain {}
+    while true {
+        d.wait()
+        while d.take(port, mut chain) {
+            let written = d.answer(mut chain)
+            let wanted = port.queues[0].with_mutex { mut q =>
+                q.push(chain.head, written)
+                q.should_interrupt()
+            }
+            d.desk.with { k => let _ = k.taken.fetch_sub(1, .SeqCst) }
+            if wanted { port.interrupt() }
+        }
+    }
+}
+
+/// Takes the next request, and has another thread look at the rest.
+priv fn Disk.take(d: Disk, port: Port, mut chain: Chain) -> bool needs { Mac } {
+    let (taken, more) = port.queues[0].with_mutex { mut q =>
+        let taken = q.pop(mut chain) || q.listen() && q.pop(mut chain)
+        if taken { d.desk.with { k => let _ = k.taken.fetch_add(1, .SeqCst) } }
+        (taken, taken && q.listen())
+    }
+    if more { d.ring() }
+    taken
+}
+
+/// Carries out one request, and returns how much it wrote for the guest.
+priv fn Disk.answer(d: Disk, mut chain: Chain) -> u64 needs { Mac } {
+    let count = chain.writable.len()
+    if count == 0 { return 0 }
+    let last = chain.writable[count - 1]
+    let status = Span { at: last.at + last.len - 1, len: 1 }
+    if last.len == 1 { chain.writable.truncate(count - 1) } else { chain.writable[count - 1].len -= 1 }
+    let header = std.bytes.Bytes.new()
+    let done = if take_front(mut chain.readable, mut header, 16) {
+        d.carry_out(std.bytes.load_u32_le(header.view_of(), 0), std.bytes.load_u64_le(header.view_of(), 8), mut chain)
+    } else {
+        Outcome.Failed
+    }
+    write_bytes(status, [match done { .Done => 0u8, .Failed => 1, .Unknown => 2 }])
+    total(chain.writable) + 1
+}
+
+@derive(Copy, Eq)
+priv enum Outcome { Done, Failed, Unknown }
+
+priv fn done_if(done: bool) -> Outcome { if done { .Done } else { .Failed } }
+
+priv fn Disk.carry_out(d: Disk, kind: u32, sector: u64, mut chain: Chain) -> Outcome needs { Mac } {
+    match kind {
+        0 => done_if(d.holds(sector, total(chain.writable)) && d.move_all(false, sector * SECTOR, mut chain.writable))
+        1 => done_if(d.writable && d.holds(sector, total(chain.readable)) && d.move_all(true, sector * SECTOR, mut chain.readable))
+        4 => done_if((if d.full_sync { try Mac.control(d.fd, F_FULLFSYNC, 0, 0, 0, 0, 0, 0, [0u64]) } else { try Mac.sync(d.fd) }) is .Ok(_))
+        8 => done_if(fill_front(chain.writable, b"supalight\0\0\0\0\0\0\0\0\0\0\0") == 20)
+        11 => done_if(d.writable && d.discard(mut chain))
+        _ => .Unknown
+    }
+}
+
+/// Whether `size` bytes from `sector` on are whole sectors of this disk.
+priv fn Disk.holds(d: Disk, sector: u64, size: u64) -> bool {
+    size > 0 && size % SECTOR == 0 && sector <= d.sectors && size / SECTOR <= d.sectors - sector
+}
+
+/// Moves all of `spans`, which is no longer what it was afterwards.
+priv fn Disk.move_all(d: Disk, writes: bool, offset: u64, mut spans: Vec<Span>) -> bool needs { Mac } {
+    let at = offset.cast_signed()
+    while !spans.is_empty() {
+        let count = std.num.min(spans.len(), SPANS_MAX)
+        let moved = if writes {
+            try Mac.write_spans(d.fd, spans[..count], count.to_i32(), at)
+        } else {
+            try Mac.read_spans(d.fd, spans[..count], count.to_i32(), at)
+        }
+        let size = bytes_moved(moved) ?? 0
+        if size == 0 { return false }
+        skip_front(mut spans, size)
+        at += size.cast_signed()
+    }
+    true
+}
+
+priv fn Disk.discard(d: Disk, mut chain: Chain) -> bool needs { Mac } {
+    let parts = std.bytes.Bytes.new()
+    let size = total(chain.readable)
+    if size > DISCARDS_MAX * DISCARD_PART || size % DISCARD_PART != 0 || !take_front(mut chain.readable, mut parts, size) { return false }
+    for n in 0..size / DISCARD_PART {
+        let sector = std.bytes.load_u64_le(parts.view_of(), n * DISCARD_PART)
+        let count = std.bytes.load_u32_le(parts.view_of(), n * DISCARD_PART + 8).to_u64()
+        if !d.holds(sector, count * SECTOR) { return false }
+        let start = (sector * SECTOR + PAGE - 1) / PAGE * PAGE
+        let end = (sector + count) * SECTOR / PAGE * PAGE
+        if end < start + WORTH_GIVING { continue }
+        if (try Mac.control(d.fd, F_PUNCHHOLE, 0, 0, 0, 0, 0, 0, [0u64, start, end - start])) is .Err(_) { return false }
+    }
+    true
+}

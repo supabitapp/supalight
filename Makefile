@@ -1,5 +1,5 @@
 .DELETE_ON_ERROR:
-.PHONY: all guest deps lint test sanitize smoke contract app disk release-check release publish sources app-check app-preview stream
+.PHONY: all guest deps lint test sanitize smoke contract app disk release-check release publish sources app-check app-preview stream vmm
 .PHONY: lint-blood lint-native lint-scripts lint-workflows
 
 export MACOSX_DEPLOYMENT_TARGET := 26.0
@@ -110,6 +110,13 @@ stream: .build/stream/check
 	mkdir -p $(@D)
 	blood build supalight.vm.main -o $@.tmp
 	codesign --force --sign - --entitlements host/entitlements.plist $@.tmp
+	mv $@.tmp $@
+
+vmm: .build/vmm/blood.dylib
+
+.build/vmm/blood.dylib: $(wildcard vmm/*.blood vmm/*.c) $(WORKSPACE)
+	mkdir -p $(@D)
+	cd vmm && blood build --release --emit cdylib -o ../$@.tmp
 	mv $@.tmp $@
 
 $(GUEST): $(filter-out guest/fex,$(wildcard guest/*)) .build/linux/network .build/fex/fex
