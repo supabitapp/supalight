@@ -32,7 +32,7 @@ priv fn await_stub(docker: str, call: str) -> bool needs { std.sys.Process } {
 }
 
 priv fn start_volume(docker: str, move work: FileWork) -> FileJob needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { FileRefused } {
-    file_start(docker, "/nowhere", "db", "db", .Volume { key: VolumeKey { name: "db", made: "then" } }, move work)?
+    file_start(docker, "/nowhere", .Volume { key: VolumeKey { name: "db", made: "then" } }, "db", "db", move work)?
 }
 
 priv fn run_volume(docker: str, move work: FileWork) -> FileResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { FileRefused } {
@@ -96,8 +96,9 @@ test "closing the app stops a running read and removes its container and image" 
 
 test "a volume Docker's mount syntax could misread is never mounted" {
     provide { std.sys.Host } {
-        let refused = try file_start("docker", "/nowhere", "v", "db,src=/etc", .Volume { key: VolumeKey { name: "db,src=/etc", made: "then" } }, .List { path: "/" })
-        match move refused { .Ok(job) => { close_files(FileJobs { browse: .Some(move job) }); assert false }, .Err(_) => {} }
+        let refused = try file_start("docker", "/nowhere", .Volume { key: VolumeKey { name: "db,src=/etc", made: "then" } }, "v", "db,src=/etc", .List { path: "/" })
+        let reason = match move refused { .Ok(job) => { close_files(FileJobs { browse: .Some(move job) }); "" }, .Err(e) => e.reason }
+        assert reason == "Supalight cannot browse a volume with this name"
     }
 }
 

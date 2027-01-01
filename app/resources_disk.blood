@@ -37,7 +37,7 @@ priv struct Pruned { @std.Json(rename: "SpaceReclaimed") space: i64 = 0 }
 
 @derive(Copy) pub struct DiskTally { size: i64 = 0, count: u64 = 0, idle: i64 = 0 }
 
-@derive(Copy) pub struct DiskSummary { at: i64 = 0, images: DiskTally, containers: DiskTally, volumes: DiskTally, cache: DiskTally, dangling: DiskTally }
+pub struct DiskSummary { at: i64 = 0, images: DiskTally, containers: DiskTally, volumes: DiskTally, cache: DiskTally, dangling: DiskTally }
 
 @derive(Copy) pub struct DiskPart { kind: DiskKind, tally: DiskTally }
 

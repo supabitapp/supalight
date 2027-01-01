@@ -185,7 +185,7 @@ fn solid(l: Look, size: f32) -> ui.Style {
     }
 }
 
-fn input(l: Look, size: f32, blank: bool, wrong: bool = false) -> ui.Style {
+priv fn input(l: Look, size: f32, blank: bool, wrong: bool = false) -> ui.Style {
     ui.Style {
         font: ui.Font.sized(size, ui.FACE_REGULAR), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), bg: .Some(l.t.surface), border_w: 1.0
         border: .Some(if wrong { l.danger } else { l.t.border }), color: .Some(if blank { l.t.muted } else { l.t.text }), caret_ink: .Some(l.t.text)

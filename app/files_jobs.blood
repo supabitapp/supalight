@@ -285,7 +285,7 @@ priv fn file_stage() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fai
     stage
 }
 
-fn file_start(docker: str, home: str, id: str, name: str, route: FileRoute, move work: FileWork) -> FileJob needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { FileRefused } {
+fn file_start(docker: str, home: str, route: FileRoute, id: str, name: str, move work: FileWork) -> FileJob needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { FileRefused } {
     let input: Vec<u8> = []
     let size: u64 = 0
     let mode = "644"
@@ -626,7 +626,7 @@ priv fn file_launch(mut s: State, mut jobs: FileJobs, id: str, name: str, move w
     let stage = if work is .Fetch { stage, .. } | .Place { stage, .. } { stage.clone() } else { "" }
     let folder = if work is .Send { folder, .. } { folder.clone() } else { "" }
     let what = if lists { "Could not read these files" } else { "Could not finish the transfer" }
-    let started = try file_start(resource("bin/docker") ?? "", s.home, id, name, route, move work)
+    let started = try file_start(resource("bin/docker") ?? "", s.home, route, id, name, move work)
     match move started {
         .Ok(job) => if lists { file_drop(mut jobs.ending, std.mem.replace(mut jobs.browse, .Some(move job))) } else { file_drop(mut jobs.ending, std.mem.replace(mut jobs.transfer, .Some(move job))) }
         .Err(e) => {
