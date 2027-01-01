@@ -122,7 +122,7 @@ priv fn info_parsed(body: [u8]) -> InfoView {
         InfoSection { key: "ports", title: "Ports", none: "No ports", rows: i.port_rows() }
         InfoSection { key: "mounts", title: "Mounts", none: "No volumes or folders", rows: i.mount_rows() }
         InfoSection { key: "networks", title: "Networks", none: "No networks", rows: i.network_rows() }
-        InfoSection { key: "environment", title: "Environment", none: "No variables", rows: i.environment_rows() }
+        InfoSection { key: "environment", title: "Environment", none: "No variables", rows: environment_rows(i.config.env) }
     ] }
 }
 
@@ -257,9 +257,9 @@ priv fn Inspect.network_rows(i: Inspect) -> Vec<InfoRow> {
     rows
 }
 
-priv fn Inspect.environment_rows(i: Inspect) -> Vec<InfoRow> {
+fn environment_rows(env: Option<Vec<str>>) -> Vec<InfoRow> {
     let rows: Vec<InfoRow> = []
-    for entry in i.config.env ?? [] {
+    for entry in env ?? [] {
         let at = entry.find_byte_from(0, { b => b == '=' }) ?? entry.len()
         let name = entry[0..at].clone()
         let value = if at < entry.len() { entry[at + 1..entry.len()].clone() } else { "" }

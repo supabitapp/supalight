@@ -176,16 +176,7 @@ priv fn network_form(s: State, l: Look, mut v: ui.View<Msg>) {
     let ready = s.network_name != "" && issue == "" && !creating
     v.col("form", ui.Box { gap: 6.0, pad: ui.Insets { left: PAD, right: PAD, bottom: 12.0 } }) { mut v =>
         v.row("fields", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            let st = v.style(ui.Style {
-                font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-                radius: 6.0
-                pad: ui.Insets.xy(8.0, 0.0)
-                bg: .Some(l.t.surface)
-                border: .Some(if issue == "" { l.t.border } else { l.danger })
-                border_w: 1.0
-                color: .Some(if s.network_name == "" { l.t.muted } else { l.t.text })
-                caret_ink: .Some(l.t.text)
-            })
+            let st = v.style(input(l, 13.0, s.network_name == "", issue != ""))
             v.field("name", "New network name", s.network_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: st }) { move text => .Input { field: .Network, text: move text } }
             if ready { v.on_key(ui.KeyIn.Enter, ui.Mods {}, .AddNetwork) }
             ui.kit.button(mut v, "create", "Create network", ui.kit.ButtonStyle { kind: .Secondary, disabled: !ready }, l.theme, .AddNetwork)
@@ -270,7 +261,7 @@ priv fn network_details(s: State, l: Look, mut v: ui.View<Msg>, n: Network, hold
 
 fn networks_view(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.networks.is_empty() {
-        resource_header(l, mut v, "Networks", .ReloadResources)
+        resource_header(l, mut v, "Networks", .Some(.ReloadResources))
         if s.problem == "" && s.asks(.Networks) { return empty(l, mut v, "Loading networks…", "", "") }
         return empty(l, mut v, "Networks are not available", "Docker did not return its networks.", "Try again", .ReloadResources)
     }
@@ -278,7 +269,7 @@ fn networks_view(s: State, l: Look, mut v: ui.View<Msg>) {
     let wanted = list_terms(search.query)
     let shown = [i for i in 0..s.networks.len() if s.networks[i].matches(wanted)]
     let note = if wanted.is_empty() { "${s.networks.len()}" } else { "${shown.len()} of ${s.networks.len()}" }
-    resource_header(l, mut v, "Networks", .ReloadResources, note, .Some(search.clone()))
+    resource_header(l, mut v, "Networks", .Some(.ReloadResources), note, .Some(search.clone()))
     list_search_keys(search, mut v)
     network_form(s, l, mut v)
     if shown.is_empty() { return no_list_matches(search, l, mut v, "No matching networks", "name, project, driver, subnet or ID") }

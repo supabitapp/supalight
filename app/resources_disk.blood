@@ -171,7 +171,7 @@ priv fn dangling_note(t: DiskTally) -> str {
 fn storage_view(s: State, l: Look, mut v: ui.View<Msg>) {
     let measuring = s.asks(.Disk)
     let note = match s.disk { .Some(_) if measuring => "Measuring again…", .Some(d) => "Measured ${since(d.at, s.now)}", .None => "" }
-    resource_header(l, mut v, "Disk usage", .ReloadResources, note)
+    resource_header(l, mut v, "Disk usage", .Some(.ReloadResources), note)
     let .Some(d) = s.disk else {
         if measuring { return empty(l, mut v, "Measuring disk usage…", "Large volumes may take a while to measure.", "") }
         return empty(l, mut v, "Disk usage is not available", "Docker did not return a measurement. Large volumes may take a while to measure.", "Measure again", .ReloadResources)

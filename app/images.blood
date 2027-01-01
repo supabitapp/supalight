@@ -47,16 +47,7 @@ pub struct ImagePanel {
 fn resource_field(l: Look, mut v: ui.View<Msg>, field: InputField, label: str, value: str, hint: str, state: FieldState = .Ready) {
     v.row(label, ui.Box { align: .Center, gap: FORM_GAP, max_w: FORM_WIDEST }) { mut v =>
         words(mut v, "name", label, 12.0, ui.FACE_MEDIUM, l.t.text, .Fixed { pt: FORM_LABEL })
-        let st = v.style(ui.Style {
-            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-            radius: 6.0
-            pad: ui.Insets.xy(8.0, 0.0)
-            bg: .Some(l.t.surface)
-            border: .Some(if state == .Wrong { l.danger } else { l.t.border })
-            border_w: 1.0
-            color: .Some(if value == "" { l.t.muted } else { l.t.text })
-            caret_ink: .Some(l.t.text)
-        })
+        let st = v.style(input(l, 13.0, value == "", state == .Wrong))
         v.field("value", hint, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: st }) { move text => .Input { field, text: move text } }
         v.describe_label(label)
         if state == .Ready { v.on_key(ui.KeyIn.Enter, ui.Mods {}, .RunImage) }
@@ -112,22 +103,12 @@ priv fn ImagePanel.sections(i: ImagePanel, info: ImageInfo) -> Vec<InfoSection> 
     volumes.sort()
     for path in volumes { starts.push(info_code("Volume", path)) }
 
-    let environment: Vec<InfoRow> = []
-    for entry in cfg.env ?? [] {
-        let at = entry.find_byte_from(0, { b => b == '=' }) ?? entry.len()
-        let value = if at < entry.len() { entry[at + 1..entry.len()].clone() } else { "" }
-        environment.push(InfoRow {
-            label: entry[0..at].clone()
-            value: if value == "" { .Quiet { text: "Empty" } } else { .Secret { text: info_one_line(value) } }
-            copy: if value == "" { .None } else { .Some(value.clone()) }
-        })
-    }
     let digests = match info.root { .Some(root) => root.layers.clone() ?? [], .None => [] }
     let layers = [InfoRow { label: "Layer ${n + 1}", value: .Code { text: short(digests[n]) }, copy: .Some(digests[n].clone()) } for n in 0..digests.len()]
     [
         InfoSection { key: "image", title: "Image", none: "", rows: move about }
         InfoSection { key: "starts", title: "Container defaults", none: "", rows: move starts }
-        InfoSection { key: "environment", title: "Environment", none: "No variables", rows: move environment }
+        InfoSection { key: "environment", title: "Environment", none: "No variables", rows: environment_rows(cfg.env) }
         InfoSection { key: "layers", title: "Layers", none: "No layers", rows: move layers }
     ]
 }

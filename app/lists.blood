@@ -37,13 +37,7 @@ fn update_list(mut s: State, move action: ListMsg) needs { std.os.Libc, std.sys.
 }
 
 priv fn list(search: ListSearch, l: Look, mut v: ui.View<Msg>, title: str, note: str, fields: str, found: bool, rows: (mut ui.View<Msg>) -> ()) {
-    v.row("heading", ui.Box { h: .Fixed { pt: 52.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
-        words(mut v, "title", title, 16.0, ui.FACE_SEMIBOLD, l.t.text, .Hug)
-        v.describe_heading()
-        words(mut v, "note", note, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-        if search.query != "" { v.describe_live_polite() }
-        list_search_field(search, l, mut v, "Search ${std.text.ascii_lower_str(title)}")
-    }
+    resource_header(l, mut v, title, .None, note, .Some(search.clone()))
     list_search_keys(search, mut v)
     if !found { return no_list_matches(search, l, mut v, "No matching ${std.text.ascii_lower_str(title)}", fields) }
     v.scroll("list", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 }, ..ui.Box.fill() }, rows)

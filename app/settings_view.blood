@@ -129,16 +129,7 @@ priv fn settings_state(s: State, l: Look, mut v: ui.View<Msg>, pending: bool) {
 
 priv fn save_button(l: Look, mut v: ui.View<Msg>, ready: bool) {
     if !ready { return ui.kit.button(mut v, "save", "Save changes", ui.kit.ButtonStyle { kind: .Secondary, disabled: true }, l.theme, .SettingsAction { action: .Save }) }
-    let st = v.style(ui.Style {
-        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
-        radius: 6.0
-        pad: ui.Insets.xy(12.0, 6.0)
-        color: .Some(l.t.bg)
-        bg: .Some(l.t.text)
-        hover_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.12))
-        pressed_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.22))
-    })
-    v.button_box("save", "Save changes", .Hug, .Fixed { pt: 32.0 }, st, .SettingsAction { action: .Save })
+    v.button_box("save", "Save changes", .Hug, .Fixed { pt: 32.0 }, v.style(solid(l, 13.0)), .SettingsAction { action: .Save })
 }
 
 fn settings_view(s: State, l: Look, mut v: ui.View<Msg>) {

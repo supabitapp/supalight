@@ -178,27 +178,12 @@ priv fn file_banner(l: Look, mut v: ui.View<Msg>, text: str, color: ui.Color, ac
     }
 }
 
-priv fn file_message(l: Look, mut v: ui.View<Msg>, title: str, detail: str, label: str, move action: FileMsg) {
-    v.col("message", ui.Box { justify: .Center, align: .Center, gap: 6.0, pad: ui.Insets.all(24.0), ..ui.Box.fill() }) { mut v =>
-        let title_st = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), color: .Some(l.t.text) })
-        v.text_box("title", title, .Fill, .Hug, title_st)
-        if detail != "" {
-            let detail_st = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(l.t.muted) })
-            v.text_box("detail", detail, .Fill, .Hug, detail_st)
-        }
-        if label != "" {
-            v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
-            file_button(l, mut v, "action", label, true, file_act(action.clone()))
-        }
-    }
-}
-
 priv fn file_blocked(s: State, l: Look, mut v: ui.View<Msg>, why: FileBlock) {
-    let download: FileMsg = .Download { path: s.files.doc.path.clone(), pack: false }
+    let download = file_act(.Download { path: s.files.doc.path.clone(), pack: false })
     match why {
-        .Large => file_message(l, mut v, "This file is too large to open here", "Text files up to 1 MB open in Supalight.", "Download", move download)
-        .Binary => file_message(l, mut v, "This file is not text", "Download it to open it in another app.", "Download", move download)
-        .Special => file_message(l, mut v, "This item is not a regular file", if s.files.volume.is_some() { "It is not a regular file, or it points outside the volume." } else { "Devices, sockets and pipes cannot be opened." }, "", .Dismiss)
+        .Large => empty(l, mut v, "This file is too large to open here", "Text files up to 1 MB open in Supalight.", "Download", move download)
+        .Binary => empty(l, mut v, "This file is not text", "Download it to open it in another app.", "Download", move download)
+        .Special => empty(l, mut v, "This item is not a regular file", if s.files.volume.is_some() { "It is not a regular file, or it points outside the volume." } else { "Devices, sockets and pipes cannot be opened." }, "")
     }
 }
 
@@ -211,10 +196,10 @@ fn file_printable(name: str) -> str {
 
 priv fn file_folder(s: State, l: Look, mut v: ui.View<Msg>) {
     if !s.files.listed {
-        if s.files.notice is .Failed { file_message(l, mut v, "These files could not be read", "", "Try again", .Go { path: s.files.path.clone() }) }
+        if s.files.notice is .Failed { empty(l, mut v, "These files could not be read", "", "Try again", file_act(.Go { path: s.files.path.clone() })) }
         return
     }
-    if s.files.entries.is_empty() { return file_message(l, mut v, "This folder is empty", if s.files.volume.is_some() { "" } else { "Files you upload appear here." }, "", .Dismiss) }
+    if s.files.entries.is_empty() { return empty(l, mut v, "This folder is empty", if s.files.volume.is_some() { "" } else { "Files you upload appear here." }, "") }
     let panel = v.width() - SIDEBAR
     let dated = panel >= 560.0
     let stamp = ((s.files.rev * 16384 + panel.to_u64()) * 2 + if s.dark { 1 } else { 0 }) * 1048576 + (s.now / 60).to_u64() % 1048576

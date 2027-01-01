@@ -173,17 +173,22 @@ fn empty(l: Look, mut v: ui.View<Msg>, title: str, detail: str, action: str, mov
         }
         if action != "" {
             v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
-            let st = v.style(ui.Style {
-                font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
-                radius: 7.0
-                pad: ui.Insets.xy(14.0, 7.0)
-                color: .Some(l.t.bg)
-                bg: .Some(l.t.text)
-                hover_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.12))
-                pressed_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.22))
-            })
-            v.button_styled("action", action, st, move msg)
+            v.button_styled("action", action, v.style(solid(l, 13.0)), move msg)
         }
+    }
+}
+
+fn solid(l: Look, size: f32) -> ui.Style {
+    ui.Style {
+        font: ui.Font.aligned(size, ui.FACE_MEDIUM, .Center), radius: 7.0, pad: ui.Insets.xy(size + 1.0, size / 2.0 + 0.5), color: .Some(l.t.bg), bg: .Some(l.t.text)
+        hover_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.12)), pressed_bg: .Some(ui.Color.over_srgb(l.t.text, l.t.bg, 0.22))
+    }
+}
+
+fn input(l: Look, size: f32, blank: bool, wrong: bool = false) -> ui.Style {
+    ui.Style {
+        font: ui.Font.sized(size, ui.FACE_REGULAR), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), bg: .Some(l.t.surface), border_w: 1.0
+        border: .Some(if wrong { l.danger } else { l.t.border }), color: .Some(if blank { l.t.muted } else { l.t.text }), caret_ink: .Some(l.t.text)
     }
 }
 
