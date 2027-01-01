@@ -32,7 +32,7 @@ pub fn Container.matches(c: Container, terms: [str]) -> bool {
 
 pub fn Image.matches(i: Image, terms: [str]) -> bool {
     std.slice.all(terms) { term =>
-        list_id_matches(i.id, term) || (i.tags is .Some(tags) && std.slice.any(tags, { tag => tag != "<none>:<none>" && list_holds(tag, term) }))
+        list_id_matches(i.id, term) || (i.tags is .Some(tags) && std.slice.any(tags, { tag => list_holds(tag, term) }))
     }
 }
 

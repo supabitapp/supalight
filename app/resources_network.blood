@@ -130,10 +130,7 @@ fn State.connected(s: State, n: Network) -> Vec<NetworkMember> {
 }
 
 priv fn Container.attached(c: Container, n: Network) -> bool {
-    let .Some(settings) = c.memberships else { return false }
-    let .Some(networks) = settings.networks else { return false }
-    let .Some(endpoint) = networks.get_view(n.name) else { return false }
-    match endpoint { .Some(link) => link.id == "" || link.id == n.id, .None => true }
+    c.memberships.networks.get_view(n.name) is .Some(link) && (link.id == "" || link.id == n.id)
 }
 
 fn State.network_hold(s: State, n: Network) -> NetworkHold {

@@ -96,7 +96,7 @@ priv fn screen(name: str, dark: bool) -> supalight.app.State {
     if name == "confirm" { s.asking = .Some(.Containers { ids: ["api", "db", "web", "worker"], name: "shop" }) }
     if name == "problem" {
         s.problem = "conflict: unable to delete postgres:18 (must be forced) - container db is using its referenced image"
-        s.containers[6].names = .Some(["/a-container-with-a-very-long-name-that-someone-really-did-give-it-in-production-last-week"])
+        s.containers[6].names = ["/a-container-with-a-very-long-name-that-someone-really-did-give-it-in-production-last-week"]
         s.containers[6].image = "registry.example.com/team/platform/service-with-a-long-name:2026.12.30-rc1"
     }
     if name == "info" {

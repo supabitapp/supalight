@@ -94,7 +94,7 @@ fn detail(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
     }
     ui.kit.divider_h(mut v, "rule", l.theme)
     match s.tab {
-        .Info => info_panel(s, l, mut v, c)
+        .Info => info_panel(s, l, mut v)
         .Logs => logs(s, l, mut v)
         .Terminal => terminal_panel(s, l, mut v, c)
         .Files => files_panel(s, l, mut v)

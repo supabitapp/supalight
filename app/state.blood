@@ -244,9 +244,9 @@ pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
         }
         .CreateContainer { .. } => {}
         .ProjectLogs { project, id } => receive_project(mut s, project, id, reply)
-        .Logs { id } => receive_logs(mut s, id, reply)
-        .Inspect { id } => receive_info(mut s, id, reply)
-        .Stats { id } => receive_stats(mut s, id, reply)
+        .Logs { .. } => receive_logs(mut s, reply)
+        .Inspect { .. } => receive_info(mut s, reply)
+        .Stats { .. } => receive_stats(mut s, reply)
         .Check { name, made } => {
             if created(reply.body) != made {
                 s.problem = "$name was replaced since you asked. Nothing was deleted."

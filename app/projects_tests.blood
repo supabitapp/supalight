@@ -10,7 +10,7 @@ priv fn combined(name: str) -> State {
 }
 
 priv fn service(id: str, project: str, name: str, title: str, state: str) -> Container {
-    Container { id: id.clone(), names: .Some(["/$name"]), state: state.clone(), status: state.clone(), labels: .Some(Labels { project: project.clone(), service: title.clone() }) }
+    Container { id: id.clone(), names: ["/$name"], state: state.clone(), status: state.clone(), labels: .Some(Labels { project: project.clone(), service: title.clone() }) }
 }
 
 priv fn project_reply(mut s: State, id: str, raw: [u8]) -> bool {

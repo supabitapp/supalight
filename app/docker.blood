@@ -23,20 +23,20 @@ pub struct Labels {
 pub struct NetworkRef { @std.Json(rename: "NetworkID") id: str = "" }
 
 @derive(std.Json)
-pub struct Memberships { @std.Json(rename: "Networks") networks: Option<Map<str, Option<NetworkRef>>> = .None }
+pub struct Memberships { @std.Json(rename: "Networks") networks: Map<str, NetworkRef> = Map.new() }
 
 @derive(std.Json)
 pub struct Container {
     @std.Json(rename: "Id") id: str
-    @std.Json(rename: "Names") names: Option<Vec<str>> = .None
+    @std.Json(rename: "Names") names: Vec<str> = []
     @std.Json(rename: "Image") image: str = ""
     @std.Json(rename: "ImageID") image_id: str = ""
     @std.Json(rename: "State") state: str = ""
     @std.Json(rename: "Status") status: str = ""
-    @std.Json(rename: "Ports") ports: Option<Vec<Port>> = .None
-    @std.Json(rename: "Mounts") mounts: Option<Vec<Mount>> = .None
+    @std.Json(rename: "Ports") ports: Vec<Port> = []
+    @std.Json(rename: "Mounts") mounts: Vec<Mount> = []
     @std.Json(rename: "Labels") labels: Option<Labels> = .None
-    @std.Json(rename: "NetworkSettings") memberships: Option<Memberships> = .None
+    @std.Json(rename: "NetworkSettings") memberships: Memberships = Memberships {}
 }
 
 @derive(std.Json)
@@ -62,9 +62,8 @@ priv struct Problem { message: str = "" }
 pub struct Reply { status: u64, framed: bool, body: Vec<u8> }
 
 pub fn Container.name(c: Container) -> str {
-    let .Some(names) = c.names else { return short(c.id) }
-    if names.is_empty() { return short(c.id) }
-    let first = names[0]
+    if c.names.is_empty() { return short(c.id) }
+    let first = c.names[0]
     if first.starts_with("/") { first[1..first.len()].clone() } else { first.clone() }
 }
 
@@ -89,26 +88,20 @@ pub fn Port.address(p: Port) -> str {
 
 pub fn Container.published(c: Container) -> Vec<str> {
     let found: Vec<(u64, str)> = []
-    if c.ports is .Some(all) {
-        for p in all {
-            let entry = (p.public, p.address())
-            if p.public != 0 && p.kind == "tcp" && !found.contains(entry) { found.push(move entry) }
-        }
+    for p in c.ports {
+        let entry = (p.public, p.address())
+        if p.public != 0 && p.kind == "tcp" && !found.contains(entry) { found.push(move entry) }
     }
     found.sort()
-    let addresses: Vec<str> = []
-    for (_, address) in found { addresses.push(address.clone()) }
-    addresses
+    [address.clone() for (_, address) in found]
 }
 
 pub fn Container.uses(c: Container, volume: str) -> bool {
-    let .Some(mounts) = c.mounts else { return false }
-    for m in mounts { if m.kind == "volume" && m.name == volume { return true } }
-    false
+    std.slice.any(c.mounts, { m => m.kind == "volume" && m.name == volume })
 }
 
 pub fn Image.name(i: Image) -> str {
-    if i.tags is .Some(tags) && !tags.is_empty() && tags[0] != "<none>:<none>" { return tags[0].clone() }
+    if i.tags is .Some(tags) && !tags.is_empty() { return tags[0].clone() }
     short(i.id)
 }
 

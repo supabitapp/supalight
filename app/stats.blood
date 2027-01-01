@@ -64,7 +64,7 @@ pub struct StatsState { samples: Vec<Sample> = [], last: Option<Reading> = .None
 
 fn stats_request(id: str) -> str { request("GET", "/containers/$id/stats?stream=false&one-shot=true") }
 
-fn receive_stats(mut s: State, _id: str, reply: Reply) {
+fn receive_stats(mut s: State, reply: Reply) {
     if reply.status >= 400 {
         s.stats.problem = problem(reply)
         return

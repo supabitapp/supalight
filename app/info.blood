@@ -105,7 +105,7 @@ priv struct Inspect {
 
 fn info_request(id: str) -> str { request("GET", "/containers/$id/json") }
 
-fn receive_info(mut s: State, _id: str, reply: Reply) {
+fn receive_info(mut s: State, reply: Reply) {
     s.info.view = if reply.status >= 400 { .Failed { reason: problem(reply) } } else { info_parsed(reply.body) }
 }
 
@@ -272,7 +272,7 @@ priv fn Inspect.environment_rows(i: Inspect) -> Vec<InfoRow> {
     rows
 }
 
-fn info_panel(s: State, l: Look, mut v: ui.View<Msg>, _c: Container) {
+fn info_panel(s: State, l: Look, mut v: ui.View<Msg>) {
     match s.info.view {
         .Waiting => empty(l, mut v, "Loading details…", "", "")
         .Failed { reason } => empty(l, mut v, "Details are not available", reason, "")

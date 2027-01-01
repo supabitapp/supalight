@@ -166,7 +166,7 @@ test "a project can be acted on only while all of it is shown" {
 
 test "containers match on names, projects, images, ports and IDs" {
     let web = Container {
-        id: "abcd1234", names: .Some(["/shop-web-1"]), image: "Nginx:alpine", ports: .Some([Port { public: 8080, kind: "tcp" }])
+        id: "abcd1234", names: ["/shop-web-1"], image: "Nginx:alpine", ports: [Port { public: 8080, kind: "tcp" }]
         labels: .Some(Labels { project: "shop", service: "web" })
     }
     for query in ["", "  ", "SHOP", "web-1", "nginx", "808", "localhost:8080", "abcd", "alpine shop"] { assert web.matches(list_terms(query)) }
@@ -176,7 +176,6 @@ test "containers match on names, projects, images, ports and IDs" {
 test "images match on every tag and volumes on their name" {
     let image = Image { id: "sha256:77aa0123", tags: .Some(["app:1", "registry.example.com/app:latest"]) }
     assert image.matches(list_terms("LATEST")) && image.matches(list_terms("77aa")) && image.matches(list_terms("sha256:77")) && !image.matches(list_terms("postgres"))
-    assert !Image { id: "sha256:77aa0123", tags: .Some(["<none>:<none>"]) }.matches(list_terms("none"))
     assert Volume { name: "shop_db" }.matches(list_terms("SHOP")) && !Volume { name: "shop_db" }.matches(list_terms("wiki"))
 }
 
@@ -336,7 +335,7 @@ test "the longest menu fits the smallest window" {
         let s = preview.sample(true)
         let ports: Vec<Port> = []
         for i in 0..40u64 { ports.push(Port { public: 8000 + i, kind: "tcp" }) }
-        for i in 0..s.containers.len() { s.containers[i].ports = .Some(ports.clone()) }
+        for i in 0..s.containers.len() { s.containers[i].ports = ports.clone() }
         let d = list_desk(s, 620.0, 360.0)
         d.click(610.0, 350.0, right_button())
         assert d.scene.rect_of(list_node("menu/place/panel")) is .Some(panel) && panel.x >= 0.0 && panel.y >= 0.0 && panel.x + panel.w <= 620.0 && panel.y + panel.h <= 360.0

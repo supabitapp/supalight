@@ -1,6 +1,6 @@
 namespace supalight.app
 
-priv const LISTING: str = r#"[{"Id":"aabbccddeeff00112233","Names":["/shop-web-1"],"Image":"nginx:alpine","ImageID":"sha256:1","Command":"x","Created":1,"State":"running","Status":"Up 3 minutes","Ports":[{"IP":"0.0.0.0","PrivatePort":80,"PublicPort":8080,"Type":"tcp"},{"IP":"::","PrivatePort":80,"PublicPort":8080,"Type":"tcp"},{"PrivatePort":443,"Type":"tcp"}],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web","other":"y"},"Mounts":[{"Type":"volume","Name":"data","Source":""}]},{"Id":"ffeeddccbbaa99887766","Names":null,"Image":"alpine","State":"exited","Status":"Exited (0) 2 hours ago","Ports":[],"Labels":{},"Mounts":[]}]"#
+priv const LISTING: str = r#"[{"Id":"aabbccddeeff00112233","Names":["/shop-web-1"],"Image":"nginx:alpine","ImageID":"sha256:1","Command":"x","Created":1,"State":"running","Status":"Up 3 minutes","Ports":[{"IP":"0.0.0.0","PrivatePort":80,"PublicPort":8080,"Type":"tcp"},{"IP":"::","PrivatePort":80,"PublicPort":8080,"Type":"tcp"},{"PrivatePort":443,"Type":"tcp"}],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web","other":"y"},"Mounts":[{"Type":"volume","Name":"data","Source":""}]},{"Id":"ffeeddccbbaa99887766","Names":[],"Image":"alpine","State":"exited","Status":"Exited (0) 2 hours ago","Ports":[],"Labels":{},"Mounts":[]}]"#
 
 test "a container listing keeps names, projects, ports and volumes" {
     let list = std.json.decode<Vec<Container>>(LISTING)?
@@ -36,8 +36,8 @@ test "a reply splits into status and body" {
 priv fn bound(ip: str, public: u64) -> Port { Port { ip: ip.clone(), public, kind: "tcp" } }
 
 test "a port link keeps the address Docker bound" {
-    let c = Container { id: "1", ports: .Some([
+    let c = Container { id: "1", ports: [
         bound("0.0.0.0", 8080), bound("::", 8080), bound("192.168.1.5", 8080), bound("::1", 81), bound("127.0.0.1", 81), bound("", 0)
-    ]) }
+    ] }
     assert c.published() == ["127.0.0.1:81", "[::1]:81", "192.168.1.5:8080", "localhost:8080"]
 }

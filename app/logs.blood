@@ -197,7 +197,7 @@ priv fn resume_logs(mut s: State) {
 
 fn log_request(id: str) -> str { request("GET", "/containers/$id/logs?stdout=1&stderr=1&timestamps=1&tail=1000") }
 
-fn receive_logs(mut s: State, _id: str, reply: Reply) {
+fn receive_logs(mut s: State, reply: Reply) {
     if reply.status >= 400 {
         s.log_view.feed = .Refused { reason: problem(reply) }
         return

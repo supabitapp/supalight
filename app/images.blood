@@ -59,7 +59,7 @@ fn resource_field(l: Look, mut v: ui.View<Msg>, field: InputField, label: str, v
         })
         v.field("value", hint, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: st }) { move text => .Input { field, text: move text } }
         v.describe_label(label)
-        if state == .Ready { v.on_key(ui.KeyIn.Enter, ui.Mods {}, if field == .Network { .AddNetwork } else { .RunImage }) }
+        if state == .Ready { v.on_key(ui.KeyIn.Enter, ui.Mods {}, .RunImage) }
     }
 }
 
@@ -92,7 +92,7 @@ fn quoted_words(args: [str]) -> str { std.text.join([info_quoted(arg) for arg in
 
 priv fn ImagePanel.sections(i: ImagePanel, info: ImageInfo) -> Vec<InfoSection> {
     let cfg = info.config.clone() ?? ImageConfig {}
-    let about: Vec<InfoRow> = [info_code("Tag", tag) for tag in info.tags ?? [] if tag != "<none>:<none>"]
+    let about: Vec<InfoRow> = [info_code("Tag", tag) for tag in info.tags ?? []]
     about.push(InfoRow { label: "ID", value: .Code { text: short(i.id) }, copy: .Some(i.id.clone()) })
     let platform = [part.clone() for part in [info.os.clone(), info.arch.clone(), info.variant.clone()] if part != ""]
     if !platform.is_empty() { about.push(InfoRow { label: "Platform", value: .Text { text: std.text.join(platform, "/") } }) }
