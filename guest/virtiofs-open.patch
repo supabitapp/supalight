@@ -1,9 +1,8 @@
 --- a/fs/fuse/file.c
 +++ b/fs/fuse/file.c
-@@ -281,3 +281,8 @@ static int fuse_open(struct inode *inode, struct file *file)
+@@ -281,3 +281,7 @@ static int fuse_open(struct inode *inode, struct file *file)
  	err = fuse_do_open(fm, get_node_id(inode), file, false);
-+	if (err == -ENOENT && fc->delete_stale &&
-+	    !(file->f_flags & (O_ACCMODE | O_CREAT | O_TRUNC))) {
++	if (err == -ENOENT && fc->delete_stale) {
 +		fuse_invalidate_entry_cache(file_dentry(file));
 +		return -EOPENSTALE;
 +	}

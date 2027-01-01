@@ -619,6 +619,7 @@ static void quicken(struct super_block *sb)
     sb->s_flags |= SB_NOSEC;
     if (connection->no_lock) connection->no_flush = 1;
     connection->host_share = 1;
+    connection->atomic_o_trunc = 0;
 }
 
 static int __init start(void)

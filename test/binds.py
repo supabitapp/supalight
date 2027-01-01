@@ -134,11 +134,25 @@ def reused(folder):
     check(reads == ["1", "0"], f"Reading an unchanged file twice sent {reads} reads to the Mac")
 
 
+def rewritten(folder):
+    target = folder / "rewritten"
+    target.write_text("mac")
+    reply = run("-v", f"{folder}:/shared", IMAGE, "sh", "-ec", """
+        cd /shared
+        echo one >rewritten; cat rewritten
+        echo two >rewritten; echo three >>rewritten; cat rewritten
+        : >rewritten; echo four >>rewritten; cat rewritten
+        echo five >staged; mv staged rewritten; echo six >>rewritten; cat rewritten""")
+    check(reply.split() == ["one", "two", "three", "four", "five", "six"], f"A container rewrote {target} and read {reply!r}")
+    check(target.read_text() == "five\nsix\n", f"The Mac read {target.read_text()!r} after a container rewrote {target}")
+
+
 @contextlib.contextmanager
-def coarse_volume(folder):
-    name = f"supalight-{os.getpid()}"
-    subprocess.run(["hdiutil", "create", "-quiet", "-size", "16m", "-fs", "HFS+", "-volname", name, folder / "coarse.dmg"], check=True)
-    subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", folder / "coarse.dmg"], check=True)
+def volume(folder, kind):
+    name = f"SL{os.getpid()}{kind[0]}"
+    image = folder / f"{kind.split()[-1]}.dmg"
+    subprocess.run(["hdiutil", "create", "-quiet", "-size", "64m", "-fs", kind, "-volname", name, image], check=True)
+    subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", image], check=True)
     try:
         yield Path("/Volumes") / name
     finally:
@@ -171,8 +185,11 @@ def main():
         beside_volume(Path(fixed))
         fresh(Path(project))
         reused(Path(project))
-        with coarse_volume(Path(fixed)) as volume:
-            fresh(volume)
+        with contextlib.ExitStack() as drives:
+            for kind in ("HFS+", "ExFAT", "MS-DOS FAT32"):
+                drive = drives.enter_context(volume(Path(fixed), kind))
+                fresh(drive)
+                rewritten(drive)
     instance_directory()
 
 
