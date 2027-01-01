@@ -49,10 +49,11 @@ When an editor replaces a file on the Mac, Linux can still have the old file cac
 
 Linux keeps the contents of a shared file in memory after it is closed. [A second patch](../guest/virtiofs-cache.patch) asks the Mac for the file's attributes at each open, so that a read does not stop at an old size, and keeps the contents only if the change time (`ctime`) is the same. Tools can set the modification time, so the patch does not rely on it. HFS+ and exFAT round the change time, so the patch reads files on those volumes again at each open. The patch also stops a read from expiring the file's attributes and lets a program close a file without waiting for the Mac, unless the file holds a lock. `refresh.c` turns this on for the shared folders only.
 
-[A third patch](../guest/virtiofs-mac.patch) covers three more differences between macOS and Linux:
+[A third patch](../guest/virtiofs-mac.patch) covers more differences between macOS and Linux:
 
 - Linux trusts the name of a shared folder for 0.1 seconds instead of one second, because a renamed or replaced folder makes every path through it stale.
 - Setting a Linux access control list fails with `EOPNOTSUPP`. macOS would store the list without applying it, and tools such as GNU `sed -i` would leave the file with the wrong mode. After the error they use `chmod`.
+- If a program reads a changing folder in small pieces, as musl does, resuming in the middle of a reply makes the Mac's file server skip or repeat files. Linux asks for at least 32 KiB and keeps the entries that the program has no room for until its next read.
 - macOS cannot create a file that its owner may not read. Linux creates the file readable and then sets the mode.
 
 macOS does not move the change time while a program writes through a memory map. The contents become current when that program calls `msync` or unmaps the file.

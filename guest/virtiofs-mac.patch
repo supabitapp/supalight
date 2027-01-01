@@ -84,3 +84,158 @@
  	if (!err) {
  		file->private_data = ff;
  		err = finish_open(file, entry, fuse_finish_open);
+@@ -1933,6 +1962,10 @@
+ 
+ static int fuse_dir_release(struct inode *inode, struct file *file)
+ {
++	struct fuse_file *ff = file->private_data;
++
++	kvfree(ff->readdir.held);
++	ff->readdir.held = NULL;
+ 	fuse_release_common(file, true);
+ 
+ 	return 0;
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -306,7 +306,19 @@
+ 
+ 		/** @version: Version of cache we are reading */
+ 		u64 version;
++
++		/** @held: Entries the last reader had no room for */
++		void *held;
++
++		/** @held_at: Offset of the next entry in @held */
++		size_t held_at;
++
++		/** @held_size: Bytes used in @held */
++		size_t held_size;
+ 
++		/** @held_pos: Dir stream position of the next entry in @held */
++		loff_t held_pos;
++
+ 	} readdir;
+ 
+ 	/** @polled_node: RB node to be linked on fuse_conn->polled_files */
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -126,11 +126,65 @@
+ 
+ 	return dir_emit(ctx, dirent->name, dirent->namelen, dirent->ino,
+ 			dirent->type | FILLDIR_FLAG_NOINTR);
++}
++
++/*
++ * The Mac's file server skips or repeats entries of a changing folder if a
++ * read starts in the middle of an earlier reply. Keep what the reader has no
++ * room for, so that the next request starts where the reply ended.
++ */
++static bool fuse_hold_dirents(struct file *file, size_t room, loff_t pos)
++{
++	struct fuse_file *ff = file->private_data;
++
++	if (!ff->fm->fc->host_share)
++		return false;
++	ff->readdir.held = kvmalloc(room, GFP_KERNEL_ACCOUNT);
++	ff->readdir.held_at = 0;
++	ff->readdir.held_size = 0;
++	ff->readdir.held_pos = pos;
++	return ff->readdir.held;
++}
++
++static void fuse_hold_dirent(struct file *file, struct fuse_dirent *dirent)
++{
++	struct fuse_file *ff = file->private_data;
++	size_t reclen = FUSE_DIRENT_SIZE(dirent);
++
++	if (!ff->readdir.held)
++		return;
++	memcpy(ff->readdir.held + ff->readdir.held_size, dirent, reclen);
++	ff->readdir.held_size += reclen;
++}
++
++static bool fuse_emit_held(struct file *file, struct dir_context *ctx)
++{
++	struct fuse_file *ff = file->private_data;
++	bool emitted = false;
++
++	if (!ff->readdir.held)
++		return false;
++	while (ctx->pos && ctx->pos == ff->readdir.held_pos &&
++	       ff->readdir.held_at < ff->readdir.held_size) {
++		struct fuse_dirent *dirent = ff->readdir.held + ff->readdir.held_at;
++
++		if (!fuse_emit(file, ctx, dirent))
++			return true;
++		ff->readdir.held_at += FUSE_DIRENT_SIZE(dirent);
++		ff->readdir.held_pos = dirent->off;
++		ctx->pos = dirent->off;
++		emitted = true;
++	}
++	kvfree(ff->readdir.held);
++	ff->readdir.held = NULL;
++	return emitted;
+ }
+ 
+ static int parse_dirfile(char *buf, size_t nbytes, struct file *file,
+ 			 struct dir_context *ctx)
+ {
++	bool over = false;
++
+ 	while (nbytes >= FUSE_NAME_OFFSET) {
+ 		struct fuse_dirent *dirent = (struct fuse_dirent *) buf;
+ 		size_t reclen = FUSE_DIRENT_SIZE(dirent);
+@@ -141,12 +195,18 @@
+ 		if (memchr(dirent->name, '/', dirent->namelen) != NULL)
+ 			return -EIO;
+ 
+-		if (!fuse_emit(file, ctx, dirent))
+-			break;
++		if (!over && !fuse_emit(file, ctx, dirent)) {
++			if (!fuse_hold_dirents(file, nbytes, ctx->pos))
++				break;
++			over = true;
++		}
++		if (over)
++			fuse_hold_dirent(file, dirent);
++		else
++			ctx->pos = dirent->off;
+ 
+ 		buf += reclen;
+ 		nbytes -= reclen;
+-		ctx->pos = dirent->off;
+ 	}
+ 
+ 	return 0;
+@@ -331,7 +391,11 @@
+ 			over = !fuse_emit(file, ctx, dirent);
+ 			if (!over)
+ 				ctx->pos = dirent->off;
++			else
++				fuse_hold_dirents(file, nbytes, ctx->pos);
+ 		}
++		if (over)
++			fuse_hold_dirent(file, dirent);
+ 
+ 		buf += reclen;
+ 		nbytes -= reclen;
+@@ -399,7 +463,8 @@
+ 	/* Room for the largest entry the server may send, a direntplus. */
+ 	size_t minsize = max(PAGE_SIZE,
+ 			     FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET_DIRENTPLUS + fc->name_max));
+-	size_t bufsize = clamp((unsigned int) ctx->count, minsize, fc->max_pages << PAGE_SHIFT);
++	size_t wanted = fc->host_share ? max_t(unsigned int, ctx->count, SZ_32K) : (unsigned int) ctx->count;
++	size_t bufsize = clamp(wanted, minsize, (size_t) fc->max_pages << PAGE_SHIFT);
+ 	u64 attr_version = 0, evict_ctr = 0;
+ 	bool locked;
+ 	struct page **pages = fuse_readdir_alloc_buf(ap, &bufsize, minsize);
+@@ -665,6 +730,9 @@
+ 	if (fuse_is_bad(inode))
+ 		return -EIO;
+ 
++	if (fuse_emit_held(file, ctx))
++		return 0;
++
+ 	err = UNCACHED;
+ 	if (ff->open_flags & FOPEN_CACHE_DIR)
+ 		err = fuse_readdir_cached(file, ctx);
