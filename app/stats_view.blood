@@ -11,7 +11,6 @@ const STATS_HIGH: f32 = 120.0
 const STATS_LINE: f32 = 1.75
 const STATS_DOT: f32 = 5.0
 const STATS_SHARP: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
-const NO_MEMORY_LIMIT: f64 = 1000000000000000000.0
 
 fn stats_panel(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
     if !c.running() { return stopped_panel(s, l, mut v, c, "Start it to see CPU, memory, network and disk activity.") }
@@ -58,7 +57,7 @@ priv fn stats_note(st: StatsState, m: Metric) -> str {
     let .Some(r) = st.last else { return "" }
     if m == .Cpu && r.cpus == 1.0 { return "1 CPU" }
     if m == .Cpu && r.cpus > 1.0 { return "${r.cpus.to_u64()} CPUs, 100% each" }
-    if m == .Memory && r.limit is .Some(limit) && limit > 0.0 && limit < NO_MEMORY_LIMIT { return "of ${bytes(limit.to_i64())}" }
+    if m == .Memory { return "of ${bytes(r.limit.to_i64())}" }
     ""
 }
 

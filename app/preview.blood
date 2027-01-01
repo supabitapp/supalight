@@ -133,7 +133,7 @@ priv fn screen(name: str, dark: bool) -> supalight.app.State {
                 read: .Some(n * 380.0), written: .Some(n * burst * 1600.0)
             })
         }
-        s.stats.last = .Some(supalight.app.Reading { at: 60000000000, cpus: 8.0, limit: .Some(536870912.0) })
+        s.stats.last = .Some(supalight.app.Reading { at: 60000000000, cpus: 8.0, limit: 536870912.0 })
     }
     if name == "logs" {
         s.open = .Some("web")

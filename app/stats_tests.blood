@@ -2,19 +2,17 @@ namespace supalight.app
 
 priv const UNIFIED: str = r#"{"id":"web","name":"/shop-web-1","os_type":"linux","read":"2026-12-31T10:00:01.250000000Z","cpu_stats":{"cpu_usage":{"total_usage":2500000000,"usage_in_kernelmode":500000000,"usage_in_usermode":2000000000},"system_cpu_usage":8000000000000,"online_cpus":4,"throttling_data":{"periods":0,"throttled_periods":0,"throttled_time":0}},"memory_stats":{"usage":60000000,"stats":{"active_anon":4096,"active_file":2000000,"anon":40000000,"file":20000000,"inactive_anon":39000000,"inactive_file":18000000,"pgfault":9000},"limit":8000000000},"networks":{"eth0":{"rx_bytes":1000000,"rx_packets":900,"rx_errors":0,"rx_dropped":0,"tx_bytes":200000,"tx_packets":800,"tx_errors":0,"tx_dropped":0},"eth1":{"rx_bytes":500,"rx_packets":5,"rx_errors":0,"rx_dropped":0,"tx_bytes":300,"tx_packets":3,"tx_errors":0,"tx_dropped":0}},"pids_stats":{"current":5,"limit":18446744073709551615},"blkio_stats":{"io_service_bytes_recursive":[{"major":254,"minor":0,"op":"read","value":4096000},{"major":254,"minor":0,"op":"write","value":8192},{"major":254,"minor":16,"op":"read","value":1000}],"io_serviced_recursive":null,"io_queue_recursive":null},"num_procs":0,"storage_stats":{},"precpu_stats":{"cpu_usage":{"total_usage":0,"usage_in_kernelmode":0,"usage_in_usermode":0},"throttling_data":{"periods":0,"throttled_periods":0,"throttled_time":0}},"preread":"0001-01-01T00:00:00Z"}"#
 
-priv const LEGACY: str = r#"{"read":"2026-12-31T10:00:01.250000000Z","cpu_stats":{"cpu_usage":{"total_usage":2500000000,"percpu_usage":[1500000000,1000000000]},"throttling_data":{}},"memory_stats":{"usage":60000000,"max_usage":70000000,"stats":{"cache":20000000,"inactive_file":1000,"rss":40000000,"total_cache":20000000,"total_inactive_file":15000000},"limit":9223372036854771712},"blkio_stats":{"io_service_bytes_recursive":[{"major":8,"minor":0,"op":"Read","value":300},{"major":8,"minor":0,"op":"Write","value":700},{"major":8,"minor":0,"op":"Sync","value":1000},{"major":8,"minor":0,"op":"Total","value":1000}]}}"#
-
 priv const UNMEASURED: str = r#"{"id":"web","name":"/shop-web-1","read":"0001-01-01T00:00:00Z","preread":"0001-01-01T00:00:00Z","cpu_stats":{"cpu_usage":{"total_usage":0,"usage_in_kernelmode":0,"usage_in_usermode":0},"throttling_data":{"periods":0,"throttled_periods":0,"throttled_time":0}},"memory_stats":{},"networks":null,"blkio_stats":{"io_service_bytes_recursive":null}}"#
 
 priv fn taken(ms: i64) -> Reading {
     let steps = ms.to_f64()
     Reading {
         at: 1800000000000000000 + ms * 1000000
-        cpu: .Some(steps * 500000.0)
-        system: .Some(steps * 4000000.0)
+        cpu: steps * 500000.0
+        system: steps * 4000000.0
         cpus: 4.0
-        memory: .Some(50000000.0)
-        limit: .Some(8000000000.0)
+        memory: 50000000.0
+        limit: 8000000000.0
         received: .Some(steps * 2000.0)
         sent: .Some(steps * 100.0)
         read: .Some(steps * 4000.0)
@@ -40,17 +38,10 @@ priv fn stats_probe(body: str) -> State {
 
 test "a cgroup v2 reply gives memory without file cache and sums interfaces and devices" {
     let r = reading(std.bytes.of_str(UNIFIED))?
-    assert near(r.cpu, 2500000000.0) && near(r.system, 8000000000000.0) && r.cpus == 4.0
-    assert near(r.memory, 42000000.0) && near(r.limit, 8000000000.0)
+    assert r.cpu == 2500000000.0 && r.system == 8000000000000.0 && r.cpus == 4.0
+    assert r.memory == 42000000.0 && r.limit == 8000000000.0
     assert near(r.received, 1000500.0) && near(r.sent, 200300.0)
     assert near(r.read, 4097000.0) && near(r.written, 8192.0)
-}
-
-test "a cgroup v1 reply uses the hierarchy's file cache and leaves out sync and total rows" {
-    let r = reading(std.bytes.of_str(LEGACY))?
-    assert near(r.memory, 45000000.0)
-    assert near(r.read, 300.0) && near(r.written, 700.0)
-    assert r.system.is_none() && r.cpus == 0.0 && r.received.is_none() && r.sent.is_none()
 }
 
 test "rates need two samples and follow the time between them" {
@@ -62,12 +53,6 @@ test "rates need two samples and follow the time between them" {
     assert near(x.cpu, 50.0) && near(x.received, 2000000.0) && near(x.sent, 100000.0)
     assert near(x.read, 4000000.0) && near(x.written, 10000.0)
     assert st.latest(.Cpu).0 == "50.0%" && st.latest(.Received).0 == "2.0 MB/s" && st.latest(.Memory).0 == "50 MB"
-}
-
-test "cpu use falls back to elapsed time without system counters" {
-    let first = Reading { system: .None, cpus: 0.0, ..taken(1000) }
-    let next = Reading { system: .None, cpus: 0.0, ..taken(3000) }
-    assert near(recorded([move first, move next]).samples[1].cpu, 50.0)
 }
 
 test "a counter that falls starts a new baseline instead of a rate" {
@@ -98,7 +83,7 @@ test "history keeps one minute" {
 
 test "missing groups are not reported as zero" {
     let quiet = Reading { received: .None, sent: .None, read: .None, written: .None, ..taken(1000) }
-    let st = recorded([quiet.clone(), Reading { at: taken(2000).at, ..quiet }])
+    let st = recorded([quiet.clone(), Reading { at: taken(2000).at, system: taken(2000).system, ..quiet }])
     assert st.latest(.Received).0 == "Not reported" && st.latest(.Written).0 == "Not reported"
     assert st.latest(.Cpu).0 == "0.0%" && st.peak([.Received, .Sent]).is_none()
 }
