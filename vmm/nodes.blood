@@ -17,6 +17,7 @@ struct Descriptors { count: std.sync.Atomic<u64> }
 struct Node {
     device: u32
     file: u64
+    born: Moment
     /// On another computer, where everything can take long.
     far: bool
     /// Where it is, on disks where macOS opens nothing by number. Ends with a zero.
@@ -40,7 +41,8 @@ struct Node {
     nameless: bool = false
 }
 
-struct Others { numbers: Map<(u32, u64), u64>, next: u64, disks: Vec<DiskKind> }
+/// Another disk can get the number of one that went away, so a file's birth is a part of what it is.
+struct Others { numbers: Map<(u32, u64, Moment), u64>, next: u64, disks: Vec<DiskKind> }
 
 @derive(Copy)
 struct DiskKind { device: u32, far: bool, numbered: bool }
@@ -77,7 +79,7 @@ priv fn part_of(number: u64) -> u64 { (number ^ number >> 6) % PARTS }
 
 /// The number of a file, if it has one.
 fn Nodes.number_of(n: Nodes, f: Facts) -> Option<u64> {
-    if f.device == n.main && f.file < OTHERS { .Some(f.file) } else { n.others.with_mutex { mut o => o.numbers.lookup((f.device, f.file)) } }
+    if f.device == n.main && f.file < OTHERS { .Some(f.file) } else { n.others.with_mutex { mut o => o.numbers.lookup((f.device, f.file, f.born)) } }
 }
 
 /// Counts that the guest hears of the file that was found at `path`. Returns its number.
@@ -85,11 +87,11 @@ fn Nodes.enter(n: Nodes, f: Facts, path: std.bytes.Bytes, lookups: u64) -> u64 n
     let kind = if f.device == n.main { DiskKind { device: n.main, far: false, numbered: true } } else { n.kind_of(f.device, path) }
     let number = n.number_of(f) ?? n.others.with_mutex { mut o =>
         o.next += 1
-        o.numbers.insert((f.device, f.file), o.next)
+        o.numbers.insert((f.device, f.file, f.born), o.next)
         o.next
     }
     n.parts[part_of(number)].with_mutex { mut p =>
-        let i = p.index_of_opt(number) ?? p.put(number, Node { device: f.device, file: f.file, far: kind.far, path: std.bytes.Bytes.new() })
+        let i = p.index_of_opt(number) ?? p.put(number, Node { device: f.device, file: f.file, born: f.born, far: kind.far, path: std.bytes.Bytes.new() })
         let nodes = p.values_view_mut()
         nodes[i].lookups += lookups
         if !kind.numbered { nodes[i].path = path.clone() }
@@ -110,8 +112,13 @@ priv fn Nodes.kind_of(n: Nodes, device: u32, path: std.bytes.Bytes) -> DiskKind 
     kind
 }
 
-/// A disk went away, and another one may get its number.
-fn Nodes.forget_disks(n: Nodes) { n.others.with_mutex { mut o => o.disks.clear() } }
+/// Files on disks that went away are others when those come back, because the guest still hears that the old ones are gone.
+fn Nodes.keep_disks(n: Nodes, present: [u32]) {
+    n.others.with_mutex { mut o =>
+        o.disks.retain { d => present.any { p => p == d.device } }
+        o.numbers.retain { file, _ => present.any { p => p == file.0 } }
+    }
+}
 
 /// The path of a file, or that of `name` in a folder. It ends with a zero, and leads through no link.
 fn Nodes.path(n: Nodes, number: u64, name: [u8]) -> std.bytes.Bytes fails { std.os.Errno } {
@@ -284,11 +291,11 @@ fn Nodes.knows(n: Nodes, number: u64) -> bool { n.parts[part_of(number)].with_mu
 /// The guest forgets a file that it heard of `lookups` times.
 fn Nodes.forget(n: Nodes, number: u64, lookups: u64) needs { Mac } {
     let (gone, fd) = n.parts[part_of(number)].with_mutex { mut p =>
-        let i = p.index_of_opt(number) ?? return (Option<(u32, u64)>.None, NO_FILE)
+        let i = p.index_of_opt(number) ?? return (Option<(u32, u64, Moment)>.None, NO_FILE)
         let nodes = p.values_view_mut()
         nodes[i].lookups = nodes[i].lookups.saturating_sub(lookups)
-        if nodes[i].lookups > 0 || nodes[i].users > 0 { return (Option<(u32, u64)>.None, NO_FILE) }
-        let (identity, fd) = ((nodes[i].device, nodes[i].file), nodes[i].fd)
+        if nodes[i].lookups > 0 || nodes[i].users > 0 { return (Option<(u32, u64, Moment)>.None, NO_FILE) }
+        let (identity, fd) = ((nodes[i].device, nodes[i].file, nodes[i].born), nodes[i].fd)
         let _ = p.remove(number)
         (Option.Some(identity), fd)
     }

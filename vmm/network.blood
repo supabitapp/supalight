@@ -151,9 +151,8 @@ priv fn Wire.receive(w: Wire, port: Port, mut a: Arrivals) -> bool needs { Mac, 
     if a.next == a.count { w.read(mut a) }
     if a.count == 0 { return false }
     let wanted = port.queues[TO_GUEST].with_mutex { mut q =>
-        while a.next < a.count && a.hand_over(mut q) { a.next += 1 }
-        // The guest rings when it has room again.
-        if a.next < a.count && q.listen() { while a.next < a.count && a.hand_over(mut q) { a.next += 1 } }
+        // Without enough room for a packet, the rest waits until the guest has more.
+        while a.next < a.count { if a.hand_over(mut q) { a.next += 1 } else if !q.listen_for_more() { break } }
         q.should_interrupt()
     }
     if wanted { port.interrupt() }

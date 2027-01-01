@@ -1,0 +1,14 @@
+namespace supalight.vmm
+
+test "our end of a connection never blocks" {
+    provide { Mac } {
+        let .Some(pair) = open_pair(SOCK_STREAM) else { assert false; return }
+        defer { let _ = Mac.close(pair.ours); let _ = Mac.close(pair.theirs) }
+        let data = std.bytes.Bytes.zeroed(65536)
+        let sent: u64 = 0
+        while bytes_moved(try Mac.write(pair.ours, data.view_of())) is .Some(count) { sent += count }
+        assert sent > 65536
+        let to: [u8; 4] = [0; 4]
+        assert (try Mac.read(pair.ours, mut to)) is .Err(_)
+    }
+}

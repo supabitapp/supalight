@@ -15,11 +15,12 @@ struct Facts {
     changed: Moment
     /// When anything about it last changed.
     touched: Moment
+    born: Moment
     /// Whether it may have extended attributes.
     tagged: bool
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 struct Moment { seconds: u64 = 0, nanoseconds: u32 = 0 }
 
 const KIND: u32 = 0o170000
@@ -30,14 +31,14 @@ const PIPE: u32 = 0o010000
 const SOCKET: u32 = 0o140000
 
 /// `struct attrlist`: five sets, and what we want of each. macOS answers in the order of the bits.
-priv const WANTED: [u32; 6] = [5, 0x82079c0b, 0, 0x24, 0x205, 0x200]
+priv const WANTED: [u32; 6] = [5, 0x82079e0b, 0, 0x24, 0x205, 0x200]
 /// A list of a folder can also say what went wrong with an entry, right after what it returns.
-priv const WANTED_OF_ENTRIES: [u32; 6] = [5, 0xa2079c0b, 0, 0x24, 0x205, 0x200]
+priv const WANTED_OF_ENTRIES: [u32; 6] = [5, 0xa2079e0b, 0, 0x24, 0x205, 0x200]
 /// Do not follow a link, leave room for what is missing, and take the last set for more about all files.
 priv const HOW: u64 = 0x1 | 0x8 | 0x20
 priv const AT_FACTS: u64 = 24
 priv const AT_ENTRY_FACTS: u64 = 28
-priv const FACTS_SIZE: u64 = 116
+priv const FACTS_SIZE: u64 = 132
 priv const NO_TAGS: u64 = 2
 
 const HERE: i32 = -2
@@ -58,16 +59,16 @@ fn look_at_open(fd: i32) -> Facts needs { Mac } fails { std.os.Errno } {
 priv fn moment_at(b: [u8], at: u64) -> Moment { Moment { seconds: std.bytes.load_u64_le(b, at), nanoseconds: std.bytes.load_u32_le(b, at + 8) } }
 
 priv fn read_facts(b: [u8], at: u64) -> Facts {
-    let mode = std.bytes.load_u32_le(b, at + 72)
+    let mode = std.bytes.load_u32_le(b, at + 88)
     let folder = mode & KIND == FOLDER
-    let rest = at + if folder { 92u64 } else { 100 }
+    let rest = at + if folder { 108u64 } else { 116 }
     Facts {
-        device: std.bytes.load_u32_le(b, at + 8), file: std.bytes.load_u64_le(b, at + 80)
+        device: std.bytes.load_u32_le(b, at + 8), file: std.bytes.load_u64_le(b, at + 96)
         // Links have no rights of their own on Linux, and it takes 1 as no idea how many folders are inside.
-        mode: if mode & KIND == LINK { LINK | 0o777 } else { mode }, links: if folder { 1 } else { std.bytes.load_u32_le(b, at + 88) }
-        owner: std.bytes.load_u32_le(b, at + 64), group: std.bytes.load_u32_le(b, at + 68)
-        size: std.bytes.load_u64_le(b, rest), space: if folder { 0 } else { std.bytes.load_u64_le(b, at + 92) }
-        used: moment_at(b, at + 48), changed: moment_at(b, at + 16), touched: moment_at(b, at + 32)
+        mode: if mode & KIND == LINK { LINK | 0o777 } else { mode }, links: if folder { 1 } else { std.bytes.load_u32_le(b, at + 104) }
+        owner: std.bytes.load_u32_le(b, at + 80), group: std.bytes.load_u32_le(b, at + 84)
+        size: std.bytes.load_u64_le(b, rest), space: if folder { 0 } else { std.bytes.load_u64_le(b, at + 108) }
+        used: moment_at(b, at + 64), changed: moment_at(b, at + 32), touched: moment_at(b, at + 48), born: moment_at(b, at + 16)
         tagged: std.bytes.load_u64_le(b, rest + 8) & NO_TAGS == 0
     }
 }
@@ -109,9 +110,9 @@ priv fn read_entry(b: [u8]) -> Option<Entry> {
     // Its length counts the zero at the end.
     let end = name + std.bytes.load_u32_le(b, AT_ENTRY_FACTS + 4).to_u64()
     if end > b.len() || end < name + 2 { return .None }
-    let mode = std.bytes.load_u32_le(b, AT_ENTRY_FACTS + 72)
+    let mode = std.bytes.load_u32_le(b, AT_ENTRY_FACTS + 88)
     if mode & KIND != FOLDER && b.len() < AT_ENTRY_FACTS + FACTS_SIZE { return .None }
-    let covered = std.bytes.load_u32_le(b, AT_FACTS) != 0 || mode & KIND == FOLDER && std.bytes.load_u32_le(b, AT_ENTRY_FACTS + 88) != 0
+    let covered = std.bytes.load_u32_le(b, AT_FACTS) != 0 || mode & KIND == FOLDER && std.bytes.load_u32_le(b, AT_ENTRY_FACTS + 104) != 0
     let facts = read_facts(b, AT_ENTRY_FACTS)
     .Some(Entry { name: b[name..end - 1].to_vec(), file: facts.file, facts: if covered { .None } else { .Some(facts) }, mode })
 }

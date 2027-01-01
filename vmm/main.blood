@@ -83,12 +83,13 @@ priv fn build(config: Config, disks: [DiskPlan], shares: [SharePlan]) needs { Ma
     create_machine(RAM + config.memory)?
     create_gic()?
     let memory = Memory.new(config.memory)?
-    let home = look_at(ended("/Users")) catch { e => fail problem("look at the shared folders", e.code) }
+    let home = look_at(ended("/Users")) catch { e => fail problem("look at /Users", e.code) }
+    let volumes = look_at(ended("/Volumes")) catch { e => fail problem("look at /Volumes", e.code) }
     let devices: Vec<Device> = [.Console, .Entropy, .Balloon, .Exchange, .Network]
     let network = Network.new(4, config.mac)?
     let models: Vec<Model> = [console_model(), entropy_model(), balloon_model(), Exchange.model(), network.model()]
     let exchange = Exchange.new(3, config.listen_port)?
-    let folders = Folders.new(home.device, disks.any { d => d.full_sync })?
+    let folders = Folders.new(home.device, volumes.file, disks.any { d => d.full_sync })?
     let machine = Machine {
         memory
         owner: Owner { context: config.context, arrived: config.arrived, stopped: config.stopped }

@@ -131,9 +131,13 @@ fn Queue.should_interrupt(mut q: Queue) -> bool needs { Mac } {
 }
 
 /// Asks the guest to ring for its next request. True if that came in the meantime.
-fn Queue.listen(q: Queue) -> bool needs { Mac } {
-    if q.size == 0 { return false }
-    if q.event_index { Mac.store_u16(q.used + 4 + q.size.to_u64() * 8, q.taken, RELEASE) }
+fn Queue.listen(q: Queue) -> bool needs { Mac } { q.size != 0 && q.listen_from(q.taken) }
+
+/// Asks the guest to ring for more requests than there are now. True if more came in the meantime.
+fn Queue.listen_for_more(q: Queue) -> bool needs { Mac } { q.size != 0 && q.listen_from(read_u16(q.available + 2)) }
+
+priv fn Queue.listen_from(q: Queue, seen: u16) -> bool needs { Mac } {
+    if q.event_index { Mac.store_u16(q.used + 4 + q.size.to_u64() * 8, seen, RELEASE) }
     std.sync.fence(.SeqCst)
-    q.has_request()
+    read_u16(q.available + 2) != seen
 }

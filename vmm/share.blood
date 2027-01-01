@@ -206,8 +206,8 @@ fn Folders.look_after(f: Folders) needs { Mac } fails { Problem } {
     let news: Vec<News> = []
     while true {
         let mounts = find_mounts()
+        f.nodes.keep_disks(mounts.disks)
         f.mounts.with_mutex { mut m => m = move mounts }
-        f.nodes.forget_disks()
         let changed = false
         while !changed {
             f.nodes.keeper.wait(mut news, if f.nodes.has_open() { SECOND } else { FOREVER })

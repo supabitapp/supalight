@@ -62,7 +62,9 @@ priv struct Bundle { key: u64 = 0, heads: Vec<u16> = [], spans: Vec<Span> = [], 
 @derive(Copy)
 priv struct Room { head: u16, header: Span, data: Span }
 
-priv const WINDOW: u32 = 2097152
+priv const WINDOW: u32 = 1048576
+/// Linux sends no more than 256 KiB before it hears how much of that was passed on, whatever the window is.
+priv const REPORT: u32 = 65536
 /// Lower numbers are for the guest to call.
 priv const FIRST_PORT: u32 = 0x40000000
 /// The guest gets no more answers while so many packets wait for it.
@@ -257,14 +259,15 @@ priv fn Streams.receive(mut s: Streams, mut from_guest: Queue) -> bool needs { M
         OP_RESPONSE if s.all[i].phase == .Calling => {
             s.all[i].phase = .Open
             let _ = (try Mac.write(s.all[i].fd, ACCEPTED)).ok()
-            s.make_busy(key)
         }
         OP_DATA if s.all[i].phase == .Open => { bundled = s.take_data(i, p.len.to_u64(), mut from_guest) }
-        OP_WINDOW if s.all[i].phase == .Open => s.make_busy(key)
+        OP_WINDOW if s.all[i].phase == .Open => {}
         OP_ASK_WINDOW if s.all[i].phase == .Open => s.post(key, OP_WINDOW, 0)
         OP_SHUTDOWN if s.all[i].phase == .Open => s.guest_shuts(i, p.flags)
         _ => s.give_up(i)
     }
+    // Each packet says how much the guest has room for.
+    if s.index.lookup(key) is .Some(now) && s.all[now].can_send() { s.make_busy(key) }
     bundled
 }
 
@@ -354,7 +357,7 @@ priv fn Streams.flush(mut s: Streams, i: u64) needs { Mac } {
 
 /// Tells the guest what was passed on, once that is enough to matter.
 priv fn Streams.report(mut s: Streams, i: u64) {
-    if s.all[i].phase == .Open && s.all[i].passed_on.wrapping_sub(s.all[i].reported) >= WINDOW / 4 { s.post(s.all[i].key, OP_WINDOW, 0) }
+    if s.all[i].phase == .Open && s.all[i].passed_on.wrapping_sub(s.all[i].reported) >= REPORT { s.post(s.all[i].key, OP_WINDOW, 0) }
 }
 
 /// Does what had to wait until the socket had all of the guest's data.

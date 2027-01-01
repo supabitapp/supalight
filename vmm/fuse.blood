@@ -125,11 +125,12 @@ fn put_attributes(mut out: std.bytes.Bytes, s: Shown) {
     put_facts(mut out, s)
 }
 
-fn put_entry(mut out: std.bytes.Bytes, s: Shown) {
-    // Disks with a coarse clock can change a file twice at the same time, so nobody can tell. The guest looks there each time.
+/// The guest looks up a `fleeting` name each time it uses it.
+fn put_entry(mut out: std.bytes.Bytes, s: Shown, fleeting: bool) {
+    // Disks with a coarse clock can change a file twice at the same time, and nobody can tell.
     let coarse = s.facts.mode & KIND != FOLDER && s.facts.touched.nanoseconds % 10000000 == 0
     for n in [s.node, 0, 0, 0] { out.push_u64_le(n) }
-    for n in [if coarse { 0 } else { TRUST }, TRUST] { out.push_u32_le(n) }
+    for n in [if fleeting || coarse { 0 } else { TRUST }, TRUST] { out.push_u32_le(n) }
     put_facts(mut out, s)
 }
 

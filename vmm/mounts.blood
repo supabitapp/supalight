@@ -1,7 +1,7 @@
 namespace supalight.vmm
 
 /// Where disks of other computers are in folders of this Mac. A look at such a name can take as long as they want.
-struct Mounts { all: Vec<Mount> }
+struct Mounts { all: Vec<Mount>, disks: Vec<u32> }
 
 struct Mount { device: u32, folder: u64, name: std.bytes.Bytes }
 
@@ -11,6 +11,7 @@ const DISK_HAS_NUMBERS: u32 = 0x8000
 
 priv const DISK_SIZE: u64 = 2168
 priv const DISKS_MAX: u64 = 256
+priv const AT_DISK_DEVICE: u64 = 48
 priv const AT_DISK_FLAGS: u64 = 64
 priv const AT_DISK_PLACE: u64 = 88
 priv const WITHOUT_ASKING_THEM: i32 = 2
@@ -38,8 +39,10 @@ fn find_mounts() -> Mounts needs { Mac } {
     let size = DISKS_MAX * DISK_SIZE
     let count = Mac.disks(mut all.slice_mut(0, size), size.to_i32(), WITHOUT_ASKING_THEM) ?? 0
     let places: Vec<str> = []
+    let disks: Vec<u32> = []
     for n in 0..std.num.min(std.num.max(count, 0).to_u64(), DISKS_MAX) {
         let b = all.view_range(n * DISK_SIZE, (n + 1) * DISK_SIZE)
+        disks.push(std.bytes.load_u32_le(b, AT_DISK_DEVICE))
         if std.bytes.load_u32_le(b, AT_DISK_FLAGS) & DISK_IS_LOCAL != 0 { continue }
         places.push(std.text.from_utf8_lossy(b[AT_DISK_PLACE..b.find_byte(AT_DISK_PLACE, AT_DISK_PLACE + 1024, 0)]))
     }
@@ -54,7 +57,7 @@ fn find_mounts() -> Mounts needs { Mac } {
         name.push_str(place[slash + 1..])
         found.push(Mount { device: folder.device, folder: folder.file, name })
     }
-    Mounts { all: found }
+    Mounts { all: found, disks }
 }
 
 /// Whether `name` in a folder may be on another computer. Without a name, whether that holds for any.
