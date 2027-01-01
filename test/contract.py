@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import http.client
 import os
 import shutil
@@ -103,8 +104,8 @@ class Contract(unittest.TestCase):
             raise RuntimeError(f"Could not stop the VM. State left at {self.home}") from error
         shutil.rmtree(self.home)
 
-    def pull(self, image):
-        subprocess.run([ROOT / "test/pull", "linux/arm64", image], env=self.env, check=True, timeout=180)
+    def pull(self, image, platform="linux/arm64"):
+        subprocess.run([ROOT / "test/pull", platform, image], env=self.env, check=True, timeout=180)
 
     def docker(self, *args):
         result = subprocess.run(["docker", *args], cwd=self.project, env=self.env, timeout=60,
@@ -265,6 +266,21 @@ class BuildKit(Contract):
                         "--output", f"type=local,dest={output}", ".")
             self.assertFalse((output / "private").exists())
             self.assertEqual((output / "payload").read_bytes(), content)
+
+
+class Intel(Contract):
+    def test_image_runs(self):
+        self.pull(PYTHON, "linux/amd64")
+        script = "import hashlib, platform; print(platform.machine(), hashlib.sha256(b'intel').hexdigest())"
+        output = self.docker("run", "--rm", "--pull=never", "--platform", "linux/amd64", PYTHON, "python", "-c", script)
+        self.assertEqual(output, f"x86_64 {hashlib.sha256(b'intel').hexdigest()}")
+
+    def test_build(self):
+        self.pull(ALPINE, "linux/amd64")
+        (self.project / "Dockerfile").write_text(f"FROM {ALPINE}\nRUN uname -m > /machine\n")
+        self.docker("build", "--platform", "linux/amd64", "-t", "intel", ".")
+        self.assertEqual(self.docker("image", "inspect", "-f", "{{.Architecture}}", "intel"), "amd64")
+        self.assertEqual(self.docker("run", "--rm", "--platform", "linux/amd64", "intel", "cat", "/machine"), "x86_64")
 
 
 class Testcontainers(Contract):
