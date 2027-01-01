@@ -107,6 +107,7 @@ Before each commit, hk runs the lint checks that match the staged files. Before 
 | `make guest` | Builds the Linux program, kernel, modules and system image. Module warnings fail the build. |
 | `make release-check` | Runs `make test`, `make app-check` and the smoke suite against the bundled engine without release credentials. |
 | `make compat` | Runs developer workflows in a fresh VM per test. Reports all failures and exits nonzero if any case fails. |
+| `make contract` | Checks that Supalight behaves like Docker on Linux for shared files, file watchers, the Docker API and crash recovery. Reports all failures and exits nonzero if any case fails. |
 | `make smoke` | Runs `test/smoke` against a temporary VM with its own folder under `/tmp`. Needs Python 3.9 or later. |
 | `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM. Exercises Compose logs, image inspection, container creation, a loopback HTTP request, network changes, cleanup, volume browsing and saved settings across engine restarts. |
 | `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
@@ -122,6 +123,14 @@ The tests keep each image they pull as an archive in `.build/images` and load it
 Run `make compat` separately from `make test` and `make release-check` to check supported Docker workflows. Choose a group with `make compat SUITE=Filesystem` or one test with `make compat SUITE=Testcontainers.test_guest_socket`. The groups in [test/compat.py](../test/compat.py) are `BuildKit`, `Compose`, `Filesystem`, `Ports` and `Testcontainers`.
 
 The suite needs Python 3.9 or later. The Testcontainers test also needs Node.js 22.19.0 or later and npm. The first run downloads the Docker tools, images and Node client into `.build`. Each case uses its own Docker configuration and socket. The Testcontainers test checks automatic cleanup with the [guest socket override](usage.md#testcontainers).
+
+`make contract` runs [test/contract.py](../test/contract.py) in a fresh VM per test. Its tests state what Docker, Linux or the [user guide](usage.md) promises, so a failure is a difference that users can see. Choose a group with `make contract SUITE=Files`. The groups are `Files`, `Watching`, `Engine` and `Crash`. `Crash` kills the VM process to imitate a power failure.
+
+To check that a test is fair, run it against another engine. Set `CONTRACT_HOST` to the socket and `CONTRACT_FOLDER` to a folder that engine shares. This skips `Crash`. Use an engine without containers you need, because the swarm test makes the engine leave its swarm.
+
+```sh
+CONTRACT_HOST=unix://$HOME/other/docker.sock CONTRACT_FOLDER=$HOME python3 test/contract.py Files
+```
 
 The `stream` harness replays generated event traces against a scripted peer and compares one digest of every I/O call with the value pinned in `stream/test/check.c`. A change to the protocol changes that value. The build also fails if the generated `stream/stream_abi.h` differs from the committed copy.
 

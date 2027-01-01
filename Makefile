@@ -57,9 +57,12 @@ sanitize: .build/stream/check-asan .build/stream/check-ubsan
 smoke: all
 	./test/smoke
 
-.PHONY: compat disk
+.PHONY: compat contract disk
 compat: all .build/docker-tools/.ready
 	python3 test/compat.py $(SUITE)
+
+contract: all .build/docker-tools/.ready
+	python3 test/contract.py $(SUITE)
 
 app: $(SIGNED)
 
