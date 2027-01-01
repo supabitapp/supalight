@@ -11,8 +11,7 @@ shareable extern service Threads {
     fn work(job: u64) -> bool = "sl_vmm_work"
     fn build(config: Config) -> bool = "sl_vmm_build"
     fn dial(port: u32) -> i32 = "sl_vmm_call"
-    fn last_trap() -> i32 = "blood_last_trap_code"
-    fn last_trap_text() -> std.ffi.CStr = "blood_last_trap_msg"
+    fn symbol(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
 }
 
 @derive(Copy)
@@ -21,10 +20,11 @@ struct Attributes { words: [u64; 8] = [0; 8] }
 
 extern service Callback {
     @indirect fn arrived(function: u64, context: u64, fd: i32)
+    @indirect fn trap_text(function: u64) -> std.ffi.CStr
     @indirect fn stopped(function: u64, context: u64, status: i32)
 }
 
-linear struct Job { machine: Machine, part: Part }
+linear struct Duty { machine: Machine, part: Part }
 
 priv const STACK: u64 = 0x200000
 const USER_INTERACTIVE: u32 = 0x21
@@ -37,13 +37,13 @@ fn Machine.begin(m: Machine, part: Part) needs { Threads } fails { Problem } {
     let _ = Threads.attributes(mut attributes)
     let _ = Threads.set_stack(mut attributes, STACK)
     let thread: u64 = 0
-    let code = Threads.create(mut thread, attributes, Threads.start(), packed(Job { machine: m.share(), part }))
+    let code = Threads.create(mut thread, attributes, Threads.start(), packed(Duty { machine: m.share(), part }))
     if code != 0 { fail problem("start a thread", code) }
     let _ = Threads.detach(thread)
 }
 
 /// A number that stands for a job, for the thread that is going to do it.
-priv fn packed(move job: Job) -> u64 {
+priv fn packed(move job: Duty) -> u64 {
     loop {
         match move std.hot.try_box_new_shared(move job) {
             .Ok(number) => return number
@@ -56,8 +56,8 @@ priv fn packed(move job: Job) -> u64 {
 @export("sl_vmm_thread")
 fn start(number: u64) -> u64 {
     provide { std.Unsafe, Callback, Mac, Hypervisor, Threads } {
-        let job = std.hot.box_take<Job>(number)
-        if !Threads.work(packed(Job { machine: job.machine.share(), part: job.part })) {
+        let job = std.hot.box_take<Duty>(number)
+        if !Threads.work(packed(Duty { machine: job.machine.share(), part: job.part })) {
             log("${job.part} failed: ${trap_text()}")
             job.machine.stop(FAILED)
             if job.part is .Cpu { .. } { job.machine.leave() }
@@ -73,7 +73,7 @@ fn start(number: u64) -> u64 {
 @export("sl_vmm_work")
 fn work(number: u64) -> bool {
     provide { std.Unsafe, Callback, Mac, Hypervisor, Vmnet, Threads } {
-        let job = std.hot.box_take<Job>(number)
+        let job = std.hot.box_take<Duty>(number)
         let _ = Threads.set_quality(USER_INTERACTIVE, 0)
         if (try job.machine.run(job.part)) is .Err(e) {
             log("${job.part}: ${e.what}")
@@ -84,10 +84,12 @@ fn work(number: u64) -> bool {
     }
 }
 
-priv fn Machine.run(m: Machine, part: Part) needs { Mac, Hypervisor, Callback, Vmnet } fails { Problem } {
+priv fn Machine.run(m: Machine, part: Part) needs { Mac, Hypervisor, Threads, Callback, Vmnet } fails { Problem } {
     match part {
         .Cpu { n } => m.run_cpu(n)?
         .Disk { n, .. } => m.disks[n].serve(m.ports[m.disks[n].slot])
+        .Clerk => m.serve_errands()?
+        .Keeper => m.folders.look_after()?
         .Network => m.network.serve(m.ports[m.network.slot])?
         .Exchange => m.exchange.serve(m.ports[m.exchange.slot], m.owner)?
     }
@@ -115,6 +117,12 @@ priv fn Machine.tell(m: Machine) needs { Callback } {
 }
 
 /// Leaves a machine as it is for as long as the process lives.
-fn keep(move m: Machine) { let _ = packed(Job { machine: move m, part: .Cpu { n: 0 } }) }
+fn keep(move m: Machine) { let _ = packed(Duty { machine: move m, part: .Cpu { n: 0 } }) }
 
-fn trap_text() -> str needs { Threads } { "trap ${Threads.last_trap()} ${Threads.last_trap_text().to_str() ?? ""}" }
+/// Why this thread trapped. Only libraries have that function, so programs that test us would not link with it.
+fn trap_text() -> str needs { Threads, Callback } {
+    let function = Threads.symbol(THIS_LIBRARY, c"blood_last_trap_msg")
+    if function == 0 { "trap" } else { Callback.trap_text(function).to_str() ?? "trap" }
+}
+
+priv const THIS_LIBRARY: i64 = -3

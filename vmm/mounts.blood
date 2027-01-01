@@ -1,0 +1,70 @@
+namespace supalight.vmm
+
+/// Where disks of other computers are in folders of this Mac. A look at such a name can take as long as they want.
+struct Mounts { all: Vec<Mount> }
+
+struct Mount { device: u32, folder: u64, name: std.bytes.Bytes }
+
+/// What `statfs` says of a disk: that it is in this Mac, and that files can be opened by number.
+const DISK_IS_LOCAL: u32 = 0x1000
+const DISK_HAS_NUMBERS: u32 = 0x8000
+
+priv const DISK_SIZE: u64 = 2168
+priv const DISKS_MAX: u64 = 256
+priv const AT_DISK_FLAGS: u64 = 64
+priv const AT_DISK_PLACE: u64 = 88
+priv const WITHOUT_ASKING_THEM: i32 = 2
+
+@derive(Copy)
+struct DiskSpace { block: u32, blocks: u64, free: u64, available: u64, files: u64, free_files: u64 }
+
+fn disk_space(path: std.bytes.Bytes) -> DiskSpace needs { Mac } fails { std.os.Errno } {
+    let b: [u8; 2168] = [0; 2168]
+    let _ = Mac.disk(path.view_of(), mut b)?
+    DiskSpace {
+        block: std.bytes.load_u32_le(b, 0), blocks: std.bytes.load_u64_le(b, 8), free: std.bytes.load_u64_le(b, 16)
+        available: std.bytes.load_u64_le(b, 24), files: std.bytes.load_u64_le(b, 32), free_files: std.bytes.load_u64_le(b, 40)
+    }
+}
+
+fn disk_flags(path: std.bytes.Bytes) -> u32 needs { Mac } {
+    let b: [u8; 2168] = [0; 2168]
+    if (try Mac.disk(path.view_of(), mut b)) is .Err(_) { return DISK_IS_LOCAL }
+    std.bytes.load_u32_le(b, AT_DISK_FLAGS)
+}
+
+fn find_mounts() -> Mounts needs { Mac } {
+    let all = std.bytes.Bytes.zeroed(DISKS_MAX * DISK_SIZE)
+    let size = DISKS_MAX * DISK_SIZE
+    let count = Mac.disks(mut all.slice_mut(0, size), size.to_i32(), WITHOUT_ASKING_THEM) ?? 0
+    let places: Vec<str> = []
+    for n in 0..std.num.min(std.num.max(count, 0).to_u64(), DISKS_MAX) {
+        let b = all.view_range(n * DISK_SIZE, (n + 1) * DISK_SIZE)
+        if std.bytes.load_u32_le(b, AT_DISK_FLAGS) & DISK_IS_LOCAL != 0 { continue }
+        places.push(std.text.from_utf8_lossy(b[AT_DISK_PLACE..b.find_byte(AT_DISK_PLACE, AT_DISK_PLACE + 1024, 0)]))
+    }
+    let found: Vec<Mount> = []
+    for place in places {
+        let slash = place.rfind("/") ?? continue
+        // A folder inside another one of them is on a disk where everything takes long anyway.
+        let inside = places.any { other => place.starts_with("$other/") }
+        if inside { continue }
+        let folder = look_at(ended(if slash == 0 { "/" } else { place[..slash].clone() })) ?? continue
+        let name = std.bytes.Bytes.new()
+        name.push_str(place[slash + 1..])
+        found.push(Mount { device: folder.device, folder: folder.file, name })
+    }
+    Mounts { all: found }
+}
+
+/// Whether `name` in a folder may be on another computer. Without a name, whether that holds for any.
+fn Mounts.reaches(m: Mounts, folder: (u32, u64), name: Option<[u8]>) -> bool {
+    for mount in m.all {
+        if (mount.device, mount.folder) != folder { continue }
+        match name {
+            .Some(n) => if mount.name.view_of() == n { return true }
+            .None => return true
+        }
+    }
+    false
+}

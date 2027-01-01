@@ -30,7 +30,7 @@ struct Network { slot: u64, mac: [u8; 6], watch: Watch }
 
 priv const NETWORK_DEVICE: u32 = 1
 /// Checksums, segments of TCP and the address in both directions, and packets over several buffers.
-priv const NETWORK_FEATURES: u64 = 1 << 0 | 1 << 1 | 1 << 5 | 1 << 7 | 1 << 8 | 1 << 11 | 1 << 12 | 1 << 15
+const NETWORK_FEATURES: u64 = 1 << 0 | 1 << 1 | 1 << 5 | 1 << 7 | 1 << 8 | 1 << 11 | 1 << 12 | 1 << 15
 /// In front of each packet, for the guest as well as for macOS.
 priv const FRAME_HEADER: u64 = 12
 priv const BUFFER_COUNT: u64 = 10
@@ -144,12 +144,6 @@ fn Network.serve(n: Network, port: Port) needs { Mac, Hypervisor, Vmnet } fails 
         }
         again = wire.send(port, mut departures) || more
     }
-}
-
-priv fn scratch(size: u64) -> u64 needs { Mac } fails { Problem } {
-    let at = Mac.mmap(0, size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
-    if at == MAP_FAILED { fail Problem { what: "no memory for packets" } }
-    at
 }
 
 /// Passes packets on to the guest. Returns whether macOS may have more.

@@ -21,7 +21,7 @@ const SOCKET_DEVICE: u32 = 19
 const TO_GUEST: u64 = 0
 const FROM_GUEST: u64 = 1
 /// Keys of streams are larger than this.
-priv const DIALS: u64 = 3
+priv const DIALS: u64 = 4
 
 fn would_block(e: std.os.Errno) -> bool { e.code == std.os.EAGAIN || e.code == std.os.EINTR }
 

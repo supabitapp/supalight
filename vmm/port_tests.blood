@@ -1,0 +1,15 @@
+namespace supalight.vmm
+
+priv fn test_memory() -> Memory needs { Mac } fails { Problem } {
+    let m = Memory.reserve(BLOCK)?
+    m.refill(0)?
+    m
+}
+
+test "a guest sees the features of a device in two halves" {
+    provide { Mac } {
+        let p = Port.new(test_memory()?, 40, Model { kind: 2, features: 1 << 5 | 1 << 13 })
+        defer p.release()
+        assert p.read(0x010, 4) == 1 << 5 | 1 << 13 | INDIRECT_TABLES | EVENT_INDEX
+    }
+}

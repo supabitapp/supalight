@@ -1,0 +1,218 @@
+namespace supalight.vmm
+
+/// One shared folder as a virtio file system. Each CPU of the guest has a synchronous queue, where the CPU that asks gets the answer
+/// before it goes on. A reply of length zero there sends a request to the normal queue, and a clerk answers it, so that no CPU waits
+/// for a drive or for another computer.
+@derive(Copy)
+struct Share {
+    slot: u64
+    /// The number of the shared folder, which the guest calls 1.
+    root: u64
+}
+
+priv const FILE_SYSTEM_DEVICE: u32 = 26
+priv const SYNCHRONOUS: u64 = 1 << 1
+/// The guest has one queue for what is urgent, one for all CPUs, and then one for each.
+priv const FIRST_SYNCHRONOUS: u64 = 2
+priv const HIGHEST_BODY: u64 = 131072
+/// Reads and writes say in so many bytes what they want.
+priv const TRANSFER_HEAD: u64 = 40
+priv const DECLINED: u64 = 0xffffffffffffffff
+
+fn share_model(tag: str, cpus: u32) -> Model {
+    let config = std.bytes.Bytes.zeroed(48)
+    config.copy_from_str(0, tag, 0, std.num.min(tag.len(), 36))
+    config.put_u32_le(36, 1)
+    config.put_u32_le(44, cpus)
+    Model { kind: FILE_SYSTEM_DEVICE, features: SYNCHRONOUS, queues: FIRST_SYNCHRONOUS + cpus.to_u64(), largest: 1024, config }
+}
+
+/// What a thread needs to answer requests. It is used again and again, so that most requests need no new memory.
+struct Desk {
+    priv chain: Chain = Chain {}
+    priv head: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv request: Request = Request {}
+    priv reply: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A request that takes long, and where its answer goes. It was copied, because the guest can take its queue away meanwhile.
+struct Errand { share: Share, queue: u64, epoch: u64, head: u16, request: Request, content: std.bytes.Bytes, writable: Vec<Span> }
+
+/// The threads that do errands. One more starts whenever nobody is free.
+struct Crew { errands: std.VecDeque<Errand>, free: u64, hired: u64 }
+
+struct Bell { rings: std.sync.Semaphore }
+
+priv const CREW_MAX: u64 = 128
+
+@derive(Copy, Eq)
+priv enum Help { Ring, Hire, Wait }
+
+fn Crew.new() -> Crew { Crew { errands: std.VecDeque.new(), free: 0, hired: 0 } }
+
+fn Bell.new() -> Bell { Bell { rings: std.sync.Semaphore.new(0) } }
+
+priv fn Crew.give(mut c: Crew, move errand: Errand) -> Help {
+    c.errands.push_back(errand)
+    if c.free > 0 {
+        c.free -= 1
+        return .Ring
+    }
+    if c.hired == CREW_MAX { return .Wait }
+    c.hired += 1
+    .Hire
+}
+
+/// The CPU that rings answers what is in the queue, or leaves it to the crew.
+fn Machine.answer_share(m: Machine, share: Share, queue: u64, mut desk: Desk) needs { Mac, Hypervisor, Threads } fails { Problem } {
+    let synchronous = queue >= FIRST_SYNCHRONOUS
+    let errands: Vec<Errand> = []
+    let wanted = m.ports[share.slot].queues[queue].with_mutex { mut q =>
+        loop {
+            while q.pop(mut desk.chain) {
+                let head = desk.chain.head
+                let written = m.folders.answer_at_once(mut desk, share)
+                if written == DECLINED && !synchronous {
+                    errands.push(desk.errand(share, queue, q.epoch))
+                } else {
+                    q.push(head, if written == DECLINED { 0 } else { written })
+                }
+            }
+            if synchronous || !q.listen() { break }
+        }
+        q.should_interrupt()
+    }
+    if wanted && !synchronous { m.ports[share.slot].interrupt() }
+    for errand in move errands {
+        let help = m.crew.with_mutex { mut c => c.give(move errand) }
+        match help {
+            .Ring => m.calls.with { b => b.rings.release(1) }
+            .Hire => m.begin(.Clerk)?
+            .Wait => {}
+        }
+    }
+}
+
+/// Reads the next request. Nothing in it may make us read more than it has.
+priv fn Desk.take_request(mut d: Desk, root: u64) -> bool needs { Mac } {
+    d.head.clear()
+    if !take_front(mut d.chain.readable, mut d.head, REQUEST_HEAD) { return false }
+    d.request.kind = std.bytes.load_u32_le(d.head.view_of(), 4)
+    d.request.unique = std.bytes.load_u64_le(d.head.view_of(), 8)
+    d.request.node = std.bytes.load_u64_le(d.head.view_of(), 16)
+    d.request.root = root
+    if d.request.node == ROOT { d.request.node = root }
+    d.request.body.clear()
+    let size = if d.request.kind is FUSE_READ | FUSE_WRITE { TRANSFER_HEAD } else { total(d.chain.readable) }
+    size <= HIGHEST_BODY && take_front(mut d.chain.readable, mut d.request.body, size)
+}
+
+priv fn Desk.errand(mut d: Desk, share: Share, queue: u64, epoch: u64) -> Errand needs { Mac } {
+    let content = std.bytes.Bytes.new()
+    let size = total(d.chain.readable)
+    if size <= TRANSFER_MAX { let _ = take_front(mut d.chain.readable, mut content, size) }
+    Errand {
+        share, queue, epoch, head: d.chain.head, request: std.mem.replace(mut d.request, Request {}), content
+        writable: std.mem.replace(mut d.chain.writable, [])
+    }
+}
+
+priv fn Folders.answer_at_once(f: Folders, mut d: Desk, share: Share) -> u64 needs { Mac } {
+    if !d.take_request(share.root) { return 0 }
+    if f.takes_long(d.request) { return DECLINED }
+    f.finish(d.request, d.chain.readable, d.chain.writable, mut d.reply)
+}
+
+/// Carries out a request, and returns how much it wrote for the guest. `DECLINED` if that would have to wait for a download, and then
+/// nothing has happened.
+priv fn Folders.finish(f: Folders, r: Request, content: [Span], writable: [Span], mut reply: std.bytes.Bytes) -> u64 needs { Mac } {
+    if r.kind is FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT {
+        if r.kind != FUSE_INTERRUPT { f.forget(r) }
+        return 0
+    }
+    put_head(mut reply, 0, 0, r.unique)
+    let moved: u64 = 0
+    let got: Result<(), std.os.Errno> = match r.kind {
+        FUSE_READ => try {
+            let room = writable.to_vec()
+            skip_front(mut room, REPLY_HEAD)
+            if room.len() > SPANS_MAX || total(room) > r.u32_at(16).to_u64() { fail errno(EINVAL) }
+            moved = f.read(r, room)?
+        }
+        FUSE_WRITE => try {
+            if content.len() > SPANS_MAX || total(content) != r.u32_at(16).to_u64() { fail errno(EINVAL) }
+            reply.push_u32_le(f.write(r, content)?.to_u32())
+            reply.push_u32_le(0)
+        }
+        _ => try f.answer(r, mut reply)
+    }
+    let code = match got {
+        .Ok(_) => if reply.len() <= total(writable) { 0i32 } else { EIO }
+        .Err(e) => {
+            if e.code == EDEADLK { return DECLINED }
+            // The guest knows a name that may lead to another file by now, so it has to look again.
+            to_linux(if e.code == ENOENT && r.is_about_a_file() { ESTALE } else { e.code })
+        }
+    }
+    if code != 0 { put_head(mut reply, REPLY_HEAD, code, r.unique) } else { reply.put_u32_le(0, (reply.len() + moved).to_u32()) }
+    if fill_front(writable, reply.view_of()) == reply.len() { reply.len() + moved } else { 0 }
+}
+
+/// Whether it is about a file that the guest knows, and not about a name in a folder.
+priv fn Request.is_about_a_file(r: Request) -> bool {
+    r.kind is FUSE_GETATTR | FUSE_SETATTR | FUSE_READLINK | FUSE_READ | FUSE_WRITE | FUSE_OPENDIR | FUSE_STATFS | FUSE_GETXATTR | FUSE_SETXATTR | FUSE_LISTXATTR
+        | FUSE_REMOVEXATTR
+}
+
+/// Does errands. It works on memory of its own, and the guest gets the answer only if it still has the queue that asked.
+fn Machine.serve_errands(m: Machine) needs { Mac, Hypervisor } fails { Problem } {
+    let size = TRANSFER_MAX + HIGHEST_BODY
+    let (inbox, outbox) = (scratch(size)?, scratch(size)?)
+    let reply = std.bytes.Bytes.new()
+    while true {
+        let next = m.crew.with_mutex { mut c =>
+            let next = c.errands.pop_front()
+            if next is .None { c.free += 1 }
+            next
+        }
+        let .Some(e) = next else {
+            m.calls.with { b => b.rings.acquire(1) }
+            continue
+        }
+        write_bytes(Span { at: inbox, len: size }, e.content.view_of())
+        let room = Span { at: outbox, len: std.num.min(total(e.writable), size) }
+        let written = m.folders.finish(e.request, [Span { at: inbox, len: e.content.len() }], [room], mut reply)
+        let port = m.ports[e.share.slot]
+        let wanted = port.queues[e.queue].with_mutex { mut q =>
+            if q.epoch != e.epoch { return false }
+            let done: u64 = 0
+            for span in e.writable {
+                let part = std.num.min(span.len, written - done)
+                let _ = Mac.copy(span.at, outbox + done, part)
+                done += part
+            }
+            q.push(e.head, written)
+            q.should_interrupt()
+        }
+        if wanted { port.interrupt() }
+    }
+}
+
+priv const SECOND: u64 = 1000000000
+
+/// Closes files that nobody uses, and keeps track of where other computers' disks are.
+fn Folders.look_after(f: Folders) needs { Mac } fails { Problem } {
+    f.nodes.keeper.disks()?
+    let news: Vec<News> = []
+    while true {
+        let mounts = find_mounts()
+        f.mounts.with_mutex { mut m => m = move mounts }
+        f.nodes.forget_disks()
+        let changed = false
+        while !changed {
+            f.nodes.keeper.wait(mut news, if f.nodes.has_open() { SECOND } else { FOREVER })
+            changed = news.any { n => n.token == DISKS }
+            if news.is_empty() { f.nodes.rest() }
+        }
+    }
+}

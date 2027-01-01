@@ -27,13 +27,13 @@ fn Memory.new(size: u64) -> Memory needs { Mac, Hypervisor } fails { Problem } {
     m
 }
 
-priv fn Memory.reserve(size: u64) -> Memory needs { Mac } fails { Problem } {
+fn Memory.reserve(size: u64) -> Memory needs { Mac } fails { Problem } {
     let host = Mac.mmap(0, size, NO_ACCESS, PRIVATE_ANONYMOUS, -1, 0)
     if host == MAP_FAILED { fail Problem { what: "no address space for the guest's memory" } }
     Memory { host, size }
 }
 
-priv fn Memory.refill(m: Memory, offset: u64) needs { Mac } fails { Problem } {
+fn Memory.refill(m: Memory, offset: u64) needs { Mac } fails { Problem } {
     let got = Mac.mmap(m.host + offset, BLOCK, READ_WRITE, PRIVATE_ANONYMOUS | REPLACE, -1, 0)
     if got == MAP_FAILED { fail Problem { what: "macOS has no memory for the guest" } }
 }
@@ -58,6 +58,13 @@ fn Memory.give_back(m: Memory, span: Span) needs { Mac, Hypervisor } fails { Pro
         allowed("take back guest memory", Hypervisor.unmap(RAM + n * BLOCK, BLOCK))?
         m.renew(n * BLOCK)?
     }
+}
+
+/// Memory of our own at an address that stays.
+fn scratch(size: u64) -> u64 needs { Mac } fails { Problem } {
+    let at = Mac.mmap(0, size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if at == MAP_FAILED { fail Problem { what: "macOS has no memory left" } }
+    at
 }
 
 fn read_u16(at: u64) -> u16 needs { Mac } { Mac.load_u16(at, ACQUIRE) }

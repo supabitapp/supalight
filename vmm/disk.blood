@@ -7,12 +7,12 @@ linear struct Disk {
     sectors: u64
     writable: bool
     full_sync: bool
-    desk: std.sync.Shared<Desk>
+    workers: std.sync.Shared<Workers>
 }
 
 struct DiskPlan { path: str, writable: bool, full_sync: bool }
 
-struct Desk {
+struct Workers {
     bell: std.sync.Semaphore
     /// Rung, and nobody has heard it yet.
     rung: std.sync.Atomic<bool>
@@ -45,11 +45,11 @@ fn Disk.open(slot: u64, plan: DiskPlan) -> Disk needs { Mac } fails { Problem } 
     let fd = Mac.open(ended(plan.path).view_of(), how | O_CLOEXEC, 0, 0, 0, 0, 0, 0, 0) catch { e => fail problem("open disk $slot", e.code) }
     if plan.writable { let _ = Mac.lock(fd, LOCK_ALONE) catch { e => fail problem("another machine uses disk $slot", e.code) } }
     let size = file_size(fd) ?? fail Problem { what: "read the size of disk $slot" }
-    let desk = Desk { bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(false), taken: std.sync.Atomic.new(0u64) }
-    Disk { slot, fd, sectors: size / SECTOR, writable: plan.writable, full_sync: plan.full_sync, desk: std.sync.Shared.new(move desk) }
+    let workers = Workers { bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(false), taken: std.sync.Atomic.new(0u64) }
+    Disk { slot, fd, sectors: size / SECTOR, writable: plan.writable, full_sync: plan.full_sync, workers: std.sync.Shared.new(move workers) }
 }
 
-fn Disk.share(d: Disk) -> Disk { Disk { slot: d.slot, fd: d.fd, sectors: d.sectors, writable: d.writable, full_sync: d.full_sync, desk: d.desk.share() } }
+fn Disk.share(d: Disk) -> Disk { Disk { slot: d.slot, fd: d.fd, sectors: d.sectors, writable: d.writable, full_sync: d.full_sync, workers: d.workers.share() } }
 
 fn Disk.model(d: Disk) -> Model {
     let config = std.bytes.Bytes.zeroed(60)
@@ -67,12 +67,12 @@ fn Disk.model(d: Disk) -> Model {
     }
 }
 
-fn Disk.ring(d: Disk) { d.desk.with { k => if !k.rung.swap(true, .AcqRel) { k.bell.release(1) } } }
+fn Disk.ring(d: Disk) { d.workers.with { k => if !k.rung.swap(true, .AcqRel) { k.bell.release(1) } } }
 
-fn Disk.is_busy(d: Disk) -> bool { d.desk.with { k => k.taken.load(.SeqCst) } != 0 }
+fn Disk.is_busy(d: Disk) -> bool { d.workers.with { k => k.taken.load(.SeqCst) } != 0 }
 
 priv fn Disk.wait(d: Disk) {
-    d.desk.with { k =>
+    d.workers.with { k =>
         k.bell.acquire(1)
         let _ = k.rung.swap(false, .AcqRel)
     }
@@ -88,7 +88,7 @@ fn Disk.serve(d: Disk, port: Port) needs { Mac, Hypervisor } {
                 q.push(chain.head, written)
                 q.should_interrupt()
             }
-            d.desk.with { k => let _ = k.taken.fetch_sub(1, .SeqCst) }
+            d.workers.with { k => let _ = k.taken.fetch_sub(1, .SeqCst) }
             if wanted { port.interrupt() }
         }
     }
@@ -98,7 +98,7 @@ fn Disk.serve(d: Disk, port: Port) needs { Mac, Hypervisor } {
 priv fn Disk.take(d: Disk, port: Port, mut chain: Chain) -> bool needs { Mac } {
     let (taken, more) = port.queues[0].with_mutex { mut q =>
         let taken = q.pop(mut chain) || q.listen() && q.pop(mut chain)
-        if taken { d.desk.with { k => let _ = k.taken.fetch_add(1, .SeqCst) } }
+        if taken { d.workers.with { k => let _ = k.taken.fetch_add(1, .SeqCst) } }
         (taken, taken && q.listen())
     }
     if more { d.ring() }

@@ -14,6 +14,11 @@ linear struct Machine {
     disks: Vec<Disk>
     exchange: Exchange
     network: Network
+    shares: Vec<Share>
+    folders: Folders
+    crew: std.sync.Shared<std.sync.Mutex<Crew>>
+    /// Rung for a clerk who is free.
+    calls: std.sync.Shared<Bell>
 }
 
 /// What the program that started us wants to hear.
@@ -38,11 +43,11 @@ const FAILED: i32 = 1
 const RESTARTED: i32 = 3
 
 @derive(Copy)
-enum Device { Console, Entropy, Balloon, Exchange, Network, Disk { n: u64 } }
+enum Device { Console, Entropy, Balloon, Exchange, Network, Disk { n: u64 }, Share { n: u64 } }
 
 /// What one thread does.
 @derive(Copy, Show)
-enum Part { Cpu { n: u64 }, Disk { n: u64, worker: u64 }, Exchange, Network }
+enum Part { Cpu { n: u64 }, Disk { n: u64, worker: u64 }, Exchange, Network, Clerk, Keeper }
 
 fn Cpus.new(count: u32) -> Cpus {
     let slots: Vec<Slot> = []
@@ -64,7 +69,8 @@ fn Machine.share(m: Machine) -> Machine {
     for n in 0..m.disks.len() { disks.push_linear(m.disks[n].share()) }
     Machine {
         memory: m.memory, owner: m.owner, fate: m.fate.share(), cpus: m.cpus.share(), ports: move ports
-        devices: m.devices.clone(), console: m.console, disks: move disks, exchange: m.exchange, network: m.network
+        devices: m.devices.clone(), console: m.console, disks: move disks, exchange: m.exchange, network: m.network, shares: m.shares.clone()
+        folders: m.folders.share(), crew: m.crew.share(), calls: m.calls.share()
     }
 }
 
@@ -85,19 +91,19 @@ fn Machine.read_device(m: Machine, at: u64, size: u32) -> u64 needs { Mac } {
     if slot < m.ports.len() { m.ports[slot].read(at % DEVICE_SIZE, size) } else { 0 }
 }
 
-fn Machine.write_device(m: Machine, at: u64, value: u64) needs { Mac, Hypervisor } fails { Problem } {
+fn Machine.write_device(m: Machine, at: u64, value: u64, mut desk: Desk) needs { Mac, Hypervisor, Threads } fails { Problem } {
     let slot = at.wrapping_sub(DEVICES) / DEVICE_SIZE
     if slot >= m.ports.len() { return }
     match m.ports[slot].write(at % DEVICE_SIZE, value.to_u32()) {
         .Nothing => {}
-        .Kick { queue } => m.kick(slot, queue)?
-        .Started => for queue in 0..m.ports[slot].queues.len() { m.kick(slot, queue)? }
+        .Kick { queue } => m.kick(slot, queue, mut desk)?
+        .Started => for queue in 0..m.ports[slot].queues.len() { m.kick(slot, queue, mut desk)? }
         .Reset => m.settle(slot)
     }
 }
 
 /// The guest has something in a queue. What takes no time happens right here.
-priv fn Machine.kick(m: Machine, slot: u64, queue: u64) needs { Mac, Hypervisor } fails { Problem } {
+priv fn Machine.kick(m: Machine, slot: u64, queue: u64, mut desk: Desk) needs { Mac, Hypervisor, Threads } fails { Problem } {
     match m.devices[slot] {
         .Console => m.ports[slot].print(queue, m.console)
         .Entropy => m.ports[slot].fill_with_entropy()
@@ -105,6 +111,7 @@ priv fn Machine.kick(m: Machine, slot: u64, queue: u64) needs { Mac, Hypervisor 
         .Disk { n } => m.disks[n].ring()
         .Exchange => m.exchange.watch.wake()
         .Network => m.network.watch.wake()
+        .Share { n } => m.answer_share(m.shares[n], queue, mut desk)?
     }
 }
 
@@ -113,6 +120,6 @@ priv fn Machine.settle(m: Machine, slot: u64) needs { Mac } {
     match m.devices[slot] {
         .Disk { n } => while m.disks[n].is_busy() && !m.is_stopping() { let _ = Mac.sleep(100) }
         .Exchange => m.exchange.watch.wake()
-        .Console | .Entropy | .Balloon | .Network => {}
+        .Console | .Entropy | .Balloon | .Network | .Share { .. } => {}
     }
 }

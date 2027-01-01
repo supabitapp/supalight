@@ -16,11 +16,13 @@ struct News { token: u64, readable: bool, writable: bool, ended: bool, value: u3
 const WOKEN: u64 = 0
 const ANSWER: u64 = 1
 const PACKETS: u64 = 2
+const DISKS: u64 = 3
 const FOREVER: u64 = 0xffffffffffffffff
 
 priv const READ: i16 = -1
 priv const WRITE: i16 = -2
 priv const USER: i16 = -10
+priv const FILE_SYSTEMS: i16 = -9
 priv const ADD: u16 = 1
 /// Report each change once, and not for as long as it lasts.
 priv const ONCE: u16 = 0x20
@@ -51,6 +53,9 @@ fn Watch.changes(w: Watch, fd: i32, token: u64) needs { Mac } fails { Problem } 
 
 /// A watch that is somewhere in the memory of C.
 fn Watch.at(at: u64) -> Watch needs { Mac } { Watch { queue: Mac.load_u32(at, RELAXED).cast_signed() } }
+
+/// Reports with `DISKS` when a disk comes or goes.
+fn Watch.disks(w: Watch) needs { Mac } fails { Problem } { w.add(Change { filter: FILE_SYSTEMS, flags: ADD | ONCE, token: DISKS })? }
 
 fn Watch.wake(w: Watch) needs { Mac } { w.tell(WOKEN, 0) }
 

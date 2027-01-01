@@ -65,6 +65,13 @@ fn Port.share(p: Port) -> Port {
     Port { line: p.line, registers: p.registers.share(), pending: p.pending.share(), queues: move queues }
 }
 
+fn Port.release(move p: Port) {
+    let Port { registers, pending, queues, .. } = move p
+    registers.release_mutex()
+    pending.release_mutex()
+    queues.drain_with { move q => q.release_mutex() }
+}
+
 fn Port.read(p: Port, offset: u64, size: u32) -> u64 {
     if offset == INTERRUPT_STATUS { return p.pending.with_mutex { mut raised => raised }.to_u64() }
     p.registers.with_mutex { mut r => if offset >= CONFIG { r.read_config(offset - CONFIG, size) } else { r.read(offset).to_u64() } }

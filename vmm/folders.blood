@@ -1,0 +1,584 @@
+namespace supalight.vmm
+
+/// Answers what the guest asks about files of the Mac, with the rights of the user who runs us. All shared folders have this in
+/// common.
+linear struct Folders {
+    nodes: Nodes
+    listings: std.sync.Shared<std.sync.Mutex<Listings>>
+    mounts: std.sync.Shared<std.sync.Mutex<Mounts>>
+    me: u32
+    my_group: u32
+    /// Rights that macOS takes away from every new file.
+    mask: u32
+    full_sync: bool
+}
+
+priv const O_WRONLY: i32 = 1
+priv const O_NONBLOCK: i32 = 4
+priv const O_NOFOLLOW: i32 = 0x100
+priv const O_CREAT: i32 = 0x200
+priv const O_TRUNC: i32 = 0x400
+priv const O_EXCL: i32 = 0x800
+priv const LINUX_ACCESS: u32 = 3
+priv const LINUX_EXCLUSIVE: u32 = 0x80
+priv const LINUX_TRUNCATE: u32 = 0x200
+
+fn Folders.new(main: u32, full_sync: bool) -> Folders needs { Mac } fails { Problem } {
+    let mask = Mac.umask(0o077)
+    let _ = Mac.umask(mask)
+    Folders {
+        nodes: Nodes.new(main, Watch.new()?), listings: std.sync.Shared.new_mutex(Listings.new()), mounts: std.sync.Shared.new_mutex(Mounts { all: [] })
+        me: Mac.user(), my_group: Mac.group(), mask, full_sync
+    }
+}
+
+fn Folders.share(f: Folders) -> Folders {
+    Folders {
+        nodes: f.nodes.share(), listings: f.listings.share(), mounts: f.mounts.share(), me: f.me, my_group: f.my_group, mask: f.mask
+        full_sync: f.full_sync
+    }
+}
+
+/// Folders that macOS asks the user about before we may look inside. That call returns when they have answered.
+priv const ASKED_ABOUT: [str; 8] = [
+    "Desktop", "Documents", "Downloads", "Mobile Documents", "CloudStorage", "Containers", "Group Containers", "Photos Library.photoslibrary"
+]
+
+/// Whether the answer may take so long that no CPU should wait for it.
+fn Folders.takes_long(f: Folders, r: Request) -> bool {
+    if r.kind is FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT | FUSE_INIT { return false }
+    if f.nodes.is_far(r.node) || r.kind is FUSE_FSYNC | FUSE_FSYNCDIR | FUSE_SYNCFS | FUSE_FALLOCATE { return true }
+    let name: Option<[u8]> = if r.kind == FUSE_LOOKUP { (try r.text(0)).ok() } else { .None }
+    if name is .Some(n) && asks_user(n) { return true }
+    let has_mounts = f.mounts.with_mutex { mut m => !m.all.is_empty() }
+    has_mounts && f.mounts.with_mutex { mut m => m.reaches(f.nodes.identity(r.node), name) }
+}
+
+priv fn asks_user(name: [u8]) -> bool {
+    if name.len() < 7 || !(name[0] is 'C' | 'D' | 'G' | 'M' | 'P') { return false }
+    for known in ASKED_ABOUT { if name == std.bytes.of_str(known).view_of() { return true } }
+    false
+}
+
+/// Answers one request, except for those that read or write a file's content. The answer goes behind what is in `out` already.
+fn Folders.answer(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    match r.kind {
+        FUSE_LOOKUP => {
+            let name = r.name(0)?
+            let path = f.nodes.path(r.node, name)?
+            if asks_user(name) { knock(path) }
+            f.find(path, mut out)?
+        }
+        FUSE_GETATTR => put_attributes(mut out, f.show(f.facts(r.node)?, r.node))
+        FUSE_SETATTR => f.change(r, mut out)?
+        FUSE_READLINK => {
+            let to: [u8; 1024] = [0; 1024]
+            let size = Mac.read_link(f.nodes.path(r.node, b"")?.view_of(), mut to)?
+            out.push_bytes(to[0..size.cast_unsigned()])
+        }
+        FUSE_SYMLINK => {
+            let name = r.name(0)?
+            let target = std.bytes.Bytes.new()
+            target.push_bytes(r.text(name.len() + 1)?)
+            target.push_byte(0)
+            let path = f.nodes.path(r.node, name)?
+            let _ = Mac.make_link(target.view_of(), path.view_of())?
+            f.find(path, mut out)?
+        }
+        FUSE_MKNOD => {
+            let path = f.nodes.path(r.node, r.name(16)?)?
+            f.make_special(path, r.u32_at(0))?
+            f.find(path, mut out)?
+        }
+        FUSE_MKDIR => {
+            let path = f.nodes.path(r.node, r.name(8)?)?
+            let rights = r.u32_at(0) & ~r.u32_at(4) & 0o7777
+            let _ = Mac.make_folder(path.view_of(), possible_rights(rights, true))?
+            f.finish_rights(path, rights, true)?
+            f.find(path, mut out)?
+        }
+        FUSE_UNLINK => f.remove(r)?
+        FUSE_RMDIR => { let _ = Mac.remove_folder(f.nodes.path(r.node, r.name(0)?)?.view_of())? }
+        FUSE_RENAME => f.rename(r, 8, 0)?
+        FUSE_RENAME2 => f.rename(r, 16, r.u32_at(8))?
+        FUSE_LINK => {
+            let path = f.nodes.path(r.node, r.name(8)?)?
+            let old = f.nodes.path(r.node_at(0), b"")?
+            let before = look_at(old)?
+            let _ = Mac.add_name(HERE, old.view_of(), HERE, path.view_of(), 0)?
+            f.nodes.changed(r.node_at(0), before.touched, look_at(path)?.touched)
+            f.find(path, mut out)?
+        }
+        FUSE_CREATE => f.create(r, mut out)?
+        FUSE_RELEASE | FUSE_DESTROY => {}
+        FUSE_FSYNC => f.save(f.open(r.node, false)?, r.node)?
+        FUSE_FSYNCDIR => {
+            let fd = open_file(f.nodes.path(r.node, b"")?, O_RDONLY, 0)?
+            defer { let _ = Mac.close(fd) }
+            save_file(fd, f.full_sync)?
+        }
+        FUSE_SYNCFS => { let _ = Mac.sync_disk(f.nodes.path(r.node, b"")?.view_of(), if f.full_sync { 3 } else { 2 })? }
+        FUSE_OPENDIR => f.open_folder(r.node, mut out)?
+        FUSE_READDIR => f.list(r, false, mut out)?
+        FUSE_READDIRPLUS => f.list(r, true, mut out)?
+        FUSE_RELEASEDIR => f.listings.with_mutex { mut l => l.remove(r.u64_at(0)) }
+        FUSE_STATFS => {
+            let d = disk_space(f.nodes.path(r.node, b"")?)?
+            for n in [d.blocks, d.free, d.available, d.files, d.free_files] { out.push_u64_le(n) }
+            for n in [d.block, 255, d.block, 0, 0, 0, 0, 0, 0, 0] { out.push_u32_le(n) }
+        }
+        FUSE_GETXATTR => f.read_attribute(r, mut out)?
+        FUSE_LISTXATTR => f.list_attributes(r, mut out)?
+        FUSE_SETXATTR => {
+            let name = r.text(8)?
+            let value = r.body.view_range(std.num.min(9 + name.len(), r.body.len()), r.body.len())
+            if value.len() != r.u32_at(0).to_u64() { fail errno(EINVAL) }
+            // The Mac's numbers for "only a new one" and "only one that is there" are twice those of Linux.
+            let how = 1 | (r.u32_at(4) & 3).cast_signed() * 2
+            let _ = Mac.write_attribute(f.nodes.path(r.node, b"")?.view_of(), attribute_name(name, ENOTSUP)?.view_of(), value, 0, how)?
+        }
+        FUSE_REMOVEXATTR => { let _ = Mac.remove_attribute(f.nodes.path(r.node, b"")?.view_of(), attribute_name(r.text(0)?, ENOATTR)?.view_of(), 1)? }
+        FUSE_FALLOCATE => f.make_room(r)?
+        FUSE_LSEEK => {
+            let fd = f.open(r.node, false)?
+            // Linux has 3 for data and 4 for holes, and the Mac the other way round.
+            let got = try Mac.seek(fd, r.u64_at(8).cast_signed(), if r.u32_at(16) == 3 { 4 } else { 3 })
+            f.nodes.leave(r.node)
+            out.push_u64_le(got?.cast_unsigned())
+        }
+        FUSE_INIT => put_greeting(mut out, r)?
+        // Linux remembers that we have no use for a request and does not send it again, such as when it opens or closes a file.
+        _ => fail errno(ENOSYS)
+    }
+}
+
+/// Forgets what the guest says it does not know any more. That gets no answer.
+fn Folders.forget(f: Folders, r: Request) needs { Mac } {
+    if r.kind == FUSE_FORGET { return f.nodes.forget(r.node, r.u64_at(0)) }
+    let count = std.num.min(r.u32_at(0).to_u64(), r.body.len() / 16)
+    for n in 0..count { f.nodes.forget(r.u64_at(8 + n * 16), r.u64_at(16 + n * 16)) }
+}
+
+/// Without waiting, so that no pipe can hold us up, and never through a link.
+fn open_file(path: std.bytes.Bytes, flags: i32, mode: u32) -> i32 needs { Mac } fails { std.os.Errno } {
+    Mac.open(path.view_of(), flags | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0, 0, 0, 0, mode.to_u64())?
+}
+
+/// Looks into a folder, so that macOS asks the user now if it wants to.
+priv fn knock(path: std.bytes.Bytes) needs { Mac } {
+    let fd = open_file(path, O_RDONLY, 0) ?? return
+    let _ = (try list_folder(fd)).ok()
+    let _ = Mac.close(fd)
+}
+
+/// Answers with what is at `path`, which the guest knows from then on.
+priv fn Folders.find(f: Folders, path: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let facts = look_at(path)?
+    put_entry(mut out, f.show(facts, f.nodes.enter(facts, path, 1)))
+}
+
+/// What the guest sees of a file that it knows.
+priv fn Folders.show(f: Folders, facts: Facts, node: u64) -> Shown needs { Mac } {
+    let record = if facts.tagged { f.record_of(facts, node) } else { Record.Nobody }
+    let inode = if facts.device == f.nodes.main { facts.file } else { facts.file ^ facts.device.to_u64() << 40 }
+    let history = if facts.mode & KIND == REGULAR { f.nodes.tell(node, facts.touched) } else { 0 }
+    match record {
+        .Nobody => {
+            let mine = facts.owner == f.me
+            let ours = facts.group == f.my_group
+            Shown {
+                node, inode, facts, mode: facts.mode, owner: if mine { 0 } else { facts.owner }, group: if ours { 0 } else { facts.group }
+                flags: history | (if mine { OWNED_BY_CALLER } else { 0 }) | if ours { GROUP_OF_CALLER } else { 0 }
+            }
+        }
+        .Somebody { owner, group, mode } => {
+            let rights = if mode == SAME_RIGHTS { facts.mode } else { facts.mode & ~0o7777 | mode }
+            // A record that only keeps rights leaves the file with whoever asks.
+            let flags = if (owner, group) == (0, 0) { history | OWNED_BY_CALLER | GROUP_OF_CALLER } else { history }
+            Shown { node, inode, facts, mode: rights, owner, group, flags }
+        }
+    }
+}
+
+priv fn Folders.record_of(f: Folders, facts: Facts, node: u64) -> Record needs { Mac } {
+    if f.nodes.record_of(node, facts.touched) is .Some(known) { return known }
+    let path = f.nodes.path(node, b"") ?? return .Nobody
+    let record = read_record(path)
+    f.nodes.judge(node, facts.touched, record)
+    record
+}
+
+priv fn Folders.facts(f: Folders, node: u64) -> Facts needs { Mac } fails { std.os.Errno } {
+    if !f.nodes.is_nameless(node) {
+        match (try look_at(f.nodes.path(node, b"")?)) {
+            .Ok(facts) => return facts
+            .Err(e) => if e.code != ENOENT { fail e }
+        }
+    }
+    // Somebody deleted it, and the guest may still use it.
+    let fd = f.nodes.join(node, false) ?? fail errno(ENOENT)
+    let facts = try look_at_open(fd)
+    f.nodes.leave(node)
+    facts?
+}
+
+/// Opens a file that the guest knows, unless it is open already. Call `leave` afterwards.
+fn Folders.open(f: Folders, node: u64, writes: bool) -> i32 needs { Mac } fails { std.os.Errno } {
+    if f.nodes.join(node, writes) is .Some(fd) { return fd }
+    let path = f.nodes.path(node, b"")?
+    let fd = f.open_anyway(path, if writes { O_RDWR } else { O_RDONLY })?
+    f.nodes.keep_open(node, fd, writes) ?? fail errno(ESTALE)
+}
+
+/// Linux already decided that the guest may do this, where the Mac can still refuse its user their own file. Then they get the
+/// rights for a moment.
+priv fn Folders.open_anyway(f: Folders, path: std.bytes.Bytes, flags: i32) -> i32 needs { Mac } fails { std.os.Errno } {
+    match (try open_file(path, flags, 0)) {
+        .Ok(fd) => return fd
+        .Err(e) => if e.code != EACCES { fail e }
+    }
+    let mode = f.lend_rights(path)?
+    defer { let _ = (try Mac.set_rights(path.view_of(), mode)).ok() }
+    open_file(path, flags, 0)?
+}
+
+priv fn Folders.write_record_anyway(f: Folders, path: std.bytes.Bytes, record: Record) needs { Mac } fails { std.os.Errno } {
+    match (try write_record(path, record)) {
+        .Ok(_) => return
+        .Err(e) => if e.code != EACCES { fail e }
+    }
+    let mode = f.lend_rights(path)?
+    defer { let _ = (try Mac.set_rights(path.view_of(), mode)).ok() }
+    write_record(path, record)?
+}
+
+/// Returns the rights that the file had.
+priv fn Folders.lend_rights(f: Folders, path: std.bytes.Bytes) -> u32 needs { Mac } fails { std.os.Errno } {
+    let facts = look_at(path)?
+    if facts.owner != f.me || facts.mode & KIND == LINK || facts.mode & 0o600 == 0o600 { fail errno(EACCES) }
+    let _ = Mac.set_rights(path.view_of(), facts.mode & 0o7777 | 0o600)?
+    facts.mode & 0o7777
+}
+
+/// Changes a file, and keeps count of who changed it last.
+priv fn Folders.change(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let what = r.u32_at(0)
+    let before = f.facts(r.node)?
+    let path = f.nodes.path(r.node, b"")?
+    if what & SET_SIZE != 0 {
+        if before.mode & KIND != REGULAR { fail errno(if before.mode & KIND == FOLDER { EISDIR } else { EINVAL }) }
+        let fd = f.open(r.node, true)?
+        let got = try Mac.set_size(fd, r.u64_at(16).cast_signed())
+        f.nodes.leave(r.node)
+        let _ = got?
+    }
+    if what & (SET_MODE | SET_OWNER | SET_GROUP) != 0 { f.give(r, before, path)? }
+    if what & (SET_USED | SET_CHANGED) != 0 {
+        let used = time_to_set(what & SET_USED != 0, what & SET_USED_NOW != 0, r.u64_at(32), r.u32_at(56))
+        let changed = time_to_set(what & SET_CHANGED != 0, what & SET_CHANGED_NOW != 0, r.u64_at(40), r.u32_at(60))
+        let _ = Mac.set_times(HERE, path.view_of(), [used.0, used.1, changed.0, changed.1], AT_NO_FOLLOW)?
+    }
+    let after = f.facts(r.node)?
+    f.nodes.changed(r.node, before.touched, after.touched)
+    put_attributes(mut out, f.show(after, r.node))
+}
+
+/// Seconds and nanoseconds, or what stands for now and for no change.
+priv fn time_to_set(wanted: bool, now: bool, seconds: u64, nanoseconds: u32) -> (i64, i64) {
+    if !wanted { (0, -2) } else if now { (0, -1) } else { (seconds.cast_signed(), nanoseconds.to_i64()) }
+}
+
+/// Sets rights and owners. The file on the Mac stays its user's, and a record keeps what it cannot have.
+priv fn Folders.give(f: Folders, r: Request, facts: Facts, path: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let what = r.u32_at(0)
+    let folder = facts.mode & KIND == FOLDER
+    let old = if facts.tagged { read_record(path) } else { Record.Nobody }
+    let (owner, group, kept): (u32, u32, u32) = match old {
+        .Nobody => (0, 0, SAME_RIGHTS)
+        .Somebody { owner, group, mode } => (owner, group, mode)
+    }
+    if what & SET_OWNER != 0 { owner = r.u32_at(76) }
+    if what & SET_GROUP != 0 { group = r.u32_at(80) }
+    if what & SET_MODE != 0 {
+        let wanted = r.u32_at(68) & 0o7777
+        let possible = possible_rights(wanted, folder)
+        let _ = Mac.set_rights(path.view_of(), possible)?
+        kept = if possible == wanted { SAME_RIGHTS } else { wanted }
+    }
+    let new: Record = if (owner, group, kept) == (0, 0, SAME_RIGHTS) { .Nobody } else { .Somebody { owner, group, mode: kept } }
+    if new != old { f.write_record_anyway(path, new)? }
+}
+
+/// Gives a new file the rights that macOS held back.
+priv fn Folders.finish_rights(f: Folders, path: std.bytes.Bytes, rights: u32, folder: bool) needs { Mac } fails { std.os.Errno } {
+    let possible = possible_rights(rights, folder)
+    if possible & (f.mask | 0o7000) != 0 { let _ = Mac.set_rights(path.view_of(), possible)? }
+    if possible != rights { write_record(path, .Somebody { owner: 0, group: 0, mode: rights })? }
+}
+
+priv fn Folders.create(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let flags = r.u32_at(0)
+    let rights = r.u32_at(4) & ~r.u32_at(8) & 0o7777
+    let path = f.nodes.path(r.node, r.name(16)?)?
+    let (fd, new) = match (try open_file(path, O_RDWR | O_CREAT | O_EXCL, possible_rights(rights, false))) {
+        .Ok(fd) => (fd, true)
+        .Err(e) => {
+            if e.code != EEXIST || flags & LINUX_EXCLUSIVE != 0 { fail e }
+            let access = (flags & LINUX_ACCESS).cast_signed() | if flags & LINUX_TRUNCATE != 0 { O_TRUNC } else { 0 }
+            (f.open_anyway(path, access)?, false)
+        }
+    }
+    let got = try {
+        if new { f.finish_rights(path, rights, false)? }
+        let facts = look_at_open(fd)?
+        if facts.mode & KIND != REGULAR { fail errno(if facts.mode & KIND == FOLDER { EISDIR } else { EINVAL }) }
+        facts
+    }
+    if got is .Err(_) { let _ = Mac.close(fd) }
+    let facts = got?
+    let node = f.nodes.enter(facts, path, 1)
+    if new { f.nodes.changed(node, Moment {}, facts.touched) }
+    // Everybody who uses a file shares one descriptor, so one that can only write is of no use.
+    if new || flags & LINUX_ACCESS != 1 {
+        let _ = f.nodes.keep_open(node, fd, new || flags & LINUX_ACCESS == 2)
+        f.nodes.leave(node)
+    } else {
+        let _ = Mac.close(fd)
+    }
+    put_entry(mut out, f.show(facts, node))
+    put_opened(mut out, 0, KEEP_CONTENT | if new { CREATED_NOW } else { 0 })
+}
+
+priv fn Folders.make_special(f: Folders, path: std.bytes.Bytes, mode: u32) needs { Mac } fails { std.os.Errno } {
+    let rights = mode & 0o7777
+    match mode & KIND {
+        REGULAR | 0 => { let _ = Mac.close(open_file(path, O_WRONLY | O_CREAT | O_EXCL, possible_rights(rights, false))?) }
+        PIPE => { let _ = Mac.make_pipe(path.view_of(), rights)? }
+        SOCKET => {
+            // On the Mac only a program that listens can make one. The guest needs just the file, since both ends are there.
+            if path.len() > 104 { fail errno(EINVAL) }
+            let address = std.bytes.Bytes.new()
+            address.push_byte((path.len() + 2).to_u8())
+            address.push_byte(1)
+            address.push_bytes(path.view_of())
+            let fd = Mac.socket(1, 1, 0)?
+            defer { let _ = Mac.close(fd) }
+            let _ = Mac.bind(fd, address.view_of())?
+            let _ = Mac.set_rights(path.view_of(), possible_rights(rights, false))?
+        }
+        _ => fail errno(EPERM)
+    }
+    f.finish_rights(path, rights, false)?
+}
+
+/// Keeps a file open that is about to lose its last name, in case the guest still uses it.
+priv fn Folders.hold(f: Folders, path: std.bytes.Bytes) -> Option<Facts> needs { Mac } {
+    let facts = (try look_at(path)).ok() ?? return .None
+    if facts.mode & KIND != REGULAR || facts.links != 1 { return .Some(facts) }
+    let node = f.nodes.number_of(facts) ?? return .Some(facts)
+    if !f.nodes.knows(node) || f.nodes.is_far(node) { return .Some(facts) }
+    let got = try f.open(node, true)
+    if got is .Ok(_) || (try f.open(node, false)) is .Ok(_) {
+        f.nodes.lose_name(node)
+        f.nodes.leave(node)
+    }
+    .Some(facts)
+}
+
+priv fn Folders.remove(f: Folders, r: Request) needs { Mac } fails { std.os.Errno } {
+    let name = r.name(0)?
+    let path = f.nodes.path(r.node, name)?
+    let held = f.hold(path)
+    match (try Mac.remove(path.view_of())) {
+        .Ok(_) => if held is .Some(facts) && facts.links > 1 && f.nodes.number_of(facts) is .Some(node) {
+            if (try f.facts(node)) is .Ok(after) { f.nodes.changed(node, facts.touched, after.touched) }
+        }
+        // On disks without extended attributes, macOS keeps those of `name` in `._name`, and deletes both together.
+        .Err(e) => if e.code != ENOENT || !name.starts_with(b"._") { fail e }
+    }
+}
+
+/// `names` is where the old and the new name are in the request.
+priv fn Folders.rename(f: Folders, r: Request, names: u64, flags: u32) needs { Mac } fails { std.os.Errno } {
+    let name = r.name(names)?
+    let from = f.nodes.path(r.node, name)?
+    let to = f.nodes.path(r.node_at(0), r.name(names + name.len() + 1)?)?
+    let how: u32 = match flags {
+        0 => 0
+        // Only if there is nothing yet, and both for each other.
+        1 => 4
+        2 => 2
+        _ => fail errno(EINVAL)
+    }
+    let before = look_at(from)?
+    if flags == 0 { let _ = f.hold(to) }
+    let _ = Mac.rename(HERE, from.view_of(), HERE, to.view_of(), how)?
+    f.nodes.moved(from, to)
+    if f.nodes.number_of(before) is .Some(node) && (try look_at(to)) is .Ok(after) { f.nodes.changed(node, before.touched, after.touched) }
+}
+
+priv fn Folders.save(f: Folders, fd: i32, node: u64) needs { Mac } fails { std.os.Errno } {
+    let got = try save_file(fd, f.full_sync)
+    f.nodes.leave(node)
+    got?
+}
+
+/// Waits until macOS has saved a file, and the drive as well if the user wants that.
+priv fn save_file(fd: i32, full: bool) needs { Mac } fails { std.os.Errno } {
+    if full {
+        match (try Mac.control(fd, F_FULLFSYNC, 0, 0, 0, 0, 0, 0, [0u64])) {
+            .Ok(_) => return
+            .Err(e) => if !(e.code is ENOTSUP | EINVAL | ENOTTY) { fail e }
+        }
+    }
+    let _ = Mac.sync(fd)?
+}
+
+priv fn Folders.open_folder(f: Folders, node: u64, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let entries = f.read_folder(node)?
+    let listing = Listing { file: f.nodes.identity(node).1, entries: move entries }
+    let handle = f.listings.with_mutex { mut l => l.add(move listing) } ?? fail errno(ENOSPC)
+    put_opened(mut out, handle, 0)
+}
+
+priv fn Folders.read_folder(f: Folders, node: u64) -> Vec<Entry> needs { Mac } fails { std.os.Errno } {
+    let fd = open_file(f.nodes.path(node, b"")?, O_RDONLY, 0)?
+    defer { let _ = Mac.close(fd) }
+    list_folder(fd)?
+}
+
+/// Fills `out` with lines of a folder. With `full`, each begins with what the guest would look up next.
+priv fn Folders.list(f: Folders, r: Request, full: bool, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let (handle, from) = (r.u64_at(0), r.u64_at(8))
+    let end = out.len() + std.num.min(r.u32_at(16).to_u64(), TRANSFER_MAX)
+    let again = f.listings.with_mutex { mut l => l.restarts(handle, from) }
+    if again {
+        let entries = f.read_folder(r.node)?
+        f.listings.with_mutex { mut l => l.renew(handle, move entries) }
+    }
+    f.listings.with_mutex { mut l =>
+        l.begin(handle)
+        let .Some(listing) = l.all.get_view(handle) else { return }
+        let head = if full { ENTRY_SIZE } else { 0 }
+        for n in from..listing.entries.len() + 2 {
+            let name: [u8] = if n == 0 { b"." } else if n == 1 { b".." } else { listing.entries[n - 2].name }
+            if out.len() + head + line_size(name) > end { return }
+            if n < 2 {
+                out.resize(out.len() + head, 0)
+                put_line(mut out, listing.file, n + 1, FOLDER, name)
+                continue
+            }
+            let entry = listing.entries[n - 2]
+            if full { f.put_known(mut out, r.node, entry) }
+            put_line(mut out, entry.file, n + 1, entry.mode, name)
+        }
+    }
+}
+
+/// What a line begins with. The guest asks for itself where we leave that empty.
+priv fn Folders.put_known(f: Folders, mut out: std.bytes.Bytes, folder: u64, entry: Entry) needs { Mac } {
+    if entry.facts is .Some(facts) && !asks_user(entry.name) && (try f.nodes.path(folder, entry.name)) is .Ok(path) {
+        put_entry(mut out, f.show(facts, f.nodes.enter(facts, path, 1)))
+    } else {
+        out.resize(out.len() + ENTRY_SIZE, 0)
+    }
+}
+
+/// Makes a file longer, or a part of it empty.
+priv fn Folders.make_room(f: Folders, r: Request) needs { Mac } fails { std.os.Errno } {
+    let (keep_size, hole): (u32, u32) = (1, 2)
+    let how = r.u32_at(24)
+    let (start, size) = (r.u64_at(8), r.u64_at(16))
+    // The Mac can only empty whole pages.
+    if how & ~(keep_size | hole) != 0 || how & hole != 0 && (start | size) % LINUX_PAGE != 0 { fail errno(ENOTSUP) }
+    let fd = f.open(r.node, true)?
+    let got = try {
+        let before = look_at_open(fd)?
+        let end = start.saturating_add(size)
+        if how & hole != 0 {
+            let _ = Mac.control(fd, F_PUNCHHOLE, 0, 0, 0, 0, 0, 0, [0u64, start, size])?
+        } else if how == 0 && end > before.size {
+            let (all_of_it, from_the_end): (u64, u64) = (4, 3)
+            // Some disks cannot reserve space, and a file can grow there without that.
+            let reserved = try Mac.control(fd, F_PREALLOCATE, 0, 0, 0, 0, 0, 0, [all_of_it | from_the_end << 32, 0, end - before.size, 0])
+            if reserved is .Err(e) && e.code == ENOSPC { fail e }
+            let _ = Mac.set_size(fd, end.cast_signed())?
+        }
+        f.nodes.changed(r.node, before.touched, look_at_open(fd)?.touched)
+    }
+    f.nodes.leave(r.node)
+    got?
+}
+
+priv const F_PREALLOCATE: i32 = 42
+
+/// Programs in the guest can keep attributes of their own. The Mac has no place for the others, which are about the system.
+priv fn attribute_name(name: [u8], otherwise: i32) -> std.bytes.Bytes fails { std.os.Errno } {
+    if !name.starts_with(b"user.") { fail errno(otherwise) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(name)
+    out.push_byte(0)
+    out
+}
+
+priv const VALUE_MAX: u64 = 65536
+
+priv fn Folders.read_attribute(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let name = attribute_name(r.text(8)?, ENOATTR)?
+    let value = std.bytes.Bytes.zeroed(VALUE_MAX)
+    let size = Mac.read_attribute(f.nodes.path(r.node, b"")?.view_of(), name.view_of(), mut value.slice_mut(0, VALUE_MAX), 0, 1)?
+    put_value(mut out, value.view_range(0, size.cast_unsigned()), r.u32_at(0))?
+}
+
+priv fn Folders.list_attributes(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+    let all = std.bytes.Bytes.zeroed(VALUE_MAX)
+    let size = Mac.list_attributes(f.nodes.path(r.node, b"")?.view_of(), mut all.slice_mut(0, VALUE_MAX), 1)?.cast_unsigned()
+    let ours = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < size {
+        let end = all.view_of().find_byte(at, size, 0)
+        if all.view_range(at, end).starts_with(b"user.") {
+            ours.push_bytes(all.view_range(at, end))
+            ours.push_byte(0)
+        }
+        at = end + 1
+    }
+    put_value(mut out, ours.view_of(), r.u32_at(0))?
+}
+
+/// Says how long a value is if the guest has no room for it, or else what it is.
+priv fn put_value(mut out: std.bytes.Bytes, value: [u8], room: u32) fails { std.os.Errno } {
+    if room == 0 {
+        out.push_u32_le(value.len().to_u32())
+        out.push_u32_le(0)
+        return
+    }
+    if value.len() > room.to_u64() { fail errno(ERANGE) }
+    out.push_bytes(value)
+}
+
+/// Reads a part of a file into `to`.
+fn Folders.read(f: Folders, r: Request, to: [Span]) -> u64 needs { Mac } fails { std.os.Errno } {
+    let fd = f.open(r.node, false)?
+    let got = try Mac.read_spans(fd, to, to.len().to_i32(), r.u64_at(8).cast_signed())
+    f.nodes.leave(r.node)
+    got?.cast_unsigned()
+}
+
+fn Folders.write(f: Folders, r: Request, from: [Span]) -> u64 needs { Mac } fails { std.os.Errno } {
+    let fd = f.open(r.node, true)?
+    let got = try {
+        let before = change_time(fd)?
+        let size = Mac.write_spans(fd, from, from.len().to_i32(), r.u64_at(8).cast_signed())?
+        f.nodes.changed(r.node, before, change_time(fd)?)
+        size.cast_unsigned()
+    }
+    f.nodes.leave(r.node)
+    got?
+}
+
+priv fn change_time(fd: i32) -> Moment needs { Mac } fails { std.os.Errno } {
+    let b: [u8; 144] = [0; 144]
+    let _ = Mac.stat_open(fd, mut b)?
+    Moment { seconds: std.bytes.load_u64_le(b, 64), nanoseconds: std.bytes.load_u32_le(b, 72) }
+}

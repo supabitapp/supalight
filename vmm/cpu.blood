@@ -78,28 +78,39 @@ priv fn Cpu.new(n: u32) -> Cpu needs { Hypervisor } fails { Problem } {
     Cpu { id, exit }
 }
 
+/// In instructions, 31 is the register that is always zero. For the framework, that is the program counter.
+priv const ZERO: u32 = 31
+
 priv fn Cpu.get(c: Cpu, register: u32) -> u64 needs { Hypervisor } {
     let value: u64 = 0
-    if register != PC && register > 30 { return 0 }
-    let _ = Hypervisor.register(c.id, register, mut value)
+    if register != ZERO { let _ = Hypervisor.register(c.id, register, mut value) }
+    value
+}
+
+priv fn Cpu.place(c: Cpu) -> u64 needs { Hypervisor } {
+    let value: u64 = 0
+    let _ = Hypervisor.register(c.id, PC, mut value)
     value
 }
 
 priv fn Cpu.set(c: Cpu, register: u32, value: u64) needs { Hypervisor } {
-    if register != 31 { let _ = Hypervisor.set_register(c.id, register, value) }
+    if register != ZERO { let _ = Hypervisor.set_register(c.id, register, value) }
 }
 
 priv fn Cpu.jump(c: Cpu, to: u64) needs { Hypervisor } { let _ = Hypervisor.set_register(c.id, PC, to) }
 
-priv fn Cpu.skip(c: Cpu) needs { Hypervisor } { c.jump(c.get(PC) + 4) }
+priv fn Cpu.skip(c: Cpu) needs { Hypervisor } { c.jump(c.place() + 4) }
 
-fn Machine.run_cpu(m: Machine, n: u64) needs { Mac, Hypervisor } fails { Problem } {
+fn Machine.run_cpu(m: Machine, n: u64) needs { Mac, Hypervisor, Threads } fails { Problem } {
     let made = try Cpu.new(n.to_u32())
     if made is .Ok(cpu) { m.cpus.with { c => c.slots[n].created_as(cpu.id) } }
     // The framework fixes the layout of the interrupt controller when the first CPU runs.
     m.cpus.with { c => let _ = c.created.wait() }
     let cpu = made?
     defer { let _ = Hypervisor.destroy_cpu(cpu.id) }
+    // Files in the cloud are for the crew, because a download would hold up the CPU.
+    let _ = Mac.set_policy(DOWNLOADS, THIS_THREAD, REFUSED)
+    let desk = Desk {}
     let control: u64 = 0
     allowed("read a CPU register", Hypervisor.system_register(cpu.id, SCTLR_EL1, mut control))?
     loop {
@@ -111,17 +122,21 @@ fn Machine.run_cpu(m: Machine, n: u64) needs { Mac, Hypervisor } fails { Problem
         cpu.set(0, start.context)
         while !m.is_stopping() {
             allowed("run a CPU", Hypervisor.run(cpu.id))?
-            if m.handle_exit(cpu, n)? { continue }
+            if m.handle_exit(cpu, n, mut desk)? { continue }
             m.cpus.with { c => c.slots[n].turn_off() }
             break
         }
     }
 }
 
+priv const DOWNLOADS: i32 = 3
+priv const THIS_THREAD: i32 = 1
+priv const REFUSED: i32 = 1
+
 priv const EXCEPTION: u32 = 1
 
 /// False once the guest has turned the CPU off.
-priv fn Machine.handle_exit(m: Machine, cpu: Cpu, n: u64) -> bool needs { Mac, Hypervisor } fails { Problem } {
+priv fn Machine.handle_exit(m: Machine, cpu: Cpu, n: u64, mut desk: Desk) -> bool needs { Mac, Hypervisor, Threads } fails { Problem } {
     if Mac.load_u32(cpu.exit, RELAXED) != EXCEPTION { return true }
     let syndrome = Mac.load_u64(cpu.exit + 8, RELAXED)
     let at = Mac.load_u64(cpu.exit + 24, RELAXED)
@@ -131,7 +146,7 @@ priv fn Machine.handle_exit(m: Machine, cpu: Cpu, n: u64) -> bool needs { Mac, H
             cpu.skip()
         }
         .Store { size, register } => {
-            m.write_device(at, extend(cpu.get(register), size, false, false))?
+            m.write_device(at, extend(cpu.get(register), size, false, false), mut desk)?
             cpu.skip()
         }
         .Hypercall => return m.answer_power_call(cpu)
@@ -147,7 +162,7 @@ priv fn Machine.handle_exit(m: Machine, cpu: Cpu, n: u64) -> bool needs { Mac, H
         .Other { class } => {
             // Another CPU gives this memory back right now, and it returns in a moment.
             if class is 0x20 | 0x24 && m.memory.holds(at) { return true }
-            fail Problem { what: "CPU $n stopped at 0x${hex(cpu.get(PC))} for 0x${hex(syndrome)} at 0x${hex(at)}" }
+            fail Problem { what: "CPU $n stopped at 0x${hex(cpu.place())} for 0x${hex(syndrome)} at 0x${hex(at)}" }
         }
     }
     true

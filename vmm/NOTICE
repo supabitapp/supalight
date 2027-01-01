@@ -31,6 +31,12 @@ vmm/hypervisor.blood, vmm/watch.blood, vmm/packet.blood, vmm/streams.blood and v
   pkg/virtio/{queue,device,block,balloon,packet,streams,vsock}.blood of https://github.com/tomanagle/vial at e258b8d, MIT License,
   Copyright (c) 2026 The Vial authors. Cut down and changed here.
 
+vmm/facts.blood, vmm/fuse.blood, vmm/nodes.blood, vmm/mounts.blood, vmm/listings.blood, vmm/folders.blood and vmm/share.blood
+  Began as pkg/sharefs/{mac,wire,nodes,open,folders,server,device}.blood of the same commit of Vial, MIT License,
+  Copyright (c) 2026 The Vial authors. Which replies the guest gets, and when, follows
+  https://github.com/fieldwork-ai/lighter at 358e01241dbf, Copyright 2026 Fieldwork AI Inc., MIT OR Apache-2.0.
+  No lines of that are copied.
+
 vmm/network.blood
   How it calls vmnet from Blood follows engine/hv/wire.blood of https://github.com/ZNZ-systems/boxcrane at 9b332e1,
   MIT License. No lines are copied.
