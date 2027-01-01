@@ -55,31 +55,35 @@ const SET_CHANGED_NOW: u32 = 1 << 8
 
 priv const VERSION: u32 = 7
 priv const MINOR_VERSION: u32 = 45
-/// Big writes, lists with attributes when they help, direct input at the same time, several lists at once, no old content after a
-/// change, large requests, remembered links, rights that macOS drops with a write, and a second word of features.
-priv const FUSE_FEATURES: u32 = 1 << 5 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 18 | 1 << 19 | 1 << 22 | 1 << 23 | 1 << 28 | 1 << 30
-/// Create without a lookup before that, and owners that are whoever asks.
-priv const MORE_FEATURES: u32 = 1 << 28 | 1 << 24
+priv const BIG_WRITES: u32 = 1 << 5
+priv const AUTO_INVALIDATE: u32 = 1 << 12
+priv const LIST_WITH_ATTRIBUTES: u32 = 1 << 13
+priv const LIST_WITH_ATTRIBUTES_IF_USED: u32 = 1 << 14
+priv const PARALLEL_DIRECT_IO: u32 = 1 << 15
+priv const PARALLEL_LISTS: u32 = 1 << 18
+priv const DROPS_RIGHTS_ON_WRITE: u32 = 1 << 19 | 1 << 28
+priv const MANY_PAGES: u32 = 1 << 22
+priv const CACHE_LINKS: u32 = 1 << 23
+priv const MORE_FLAGS: u32 = 1 << 30
+priv const FUSE_FEATURES: u32 = BIG_WRITES | AUTO_INVALIDATE | LIST_WITH_ATTRIBUTES | LIST_WITH_ATTRIBUTES_IF_USED | PARALLEL_DIRECT_IO | PARALLEL_LISTS
+    | DROPS_RIGHTS_ON_WRITE | MANY_PAGES | CACHE_LINKS | MORE_FLAGS
+priv const CREATE_WITHOUT_LOOKUP: u32 = 1 << 28
+priv const CALLER_OWNS: u32 = 1 << 24
 
-/// The owner or the group is whoever asks. Only the guest changed the file since it last heard of it, and changed it last.
 const OWNED_BY_CALLER: u32 = 1 << 30
 const GROUP_OF_CALLER: u32 = 1 << 31
 const UNTOUCHED_BY_MAC: u32 = 1 << 29
 const LAST_CHANGED_BY_GUEST: u32 = 1 << 28
 
-/// What the guest remembers of the file is right as long as its change time is.
 const KEEP_CONTENT: u32 = 1 << 1
 const CREATED_NOW: u32 = 1 << 15
 
-/// How long the guest may believe what it hears, in nanoseconds.
-priv const TRUST: u32 = 100000000
+priv const BELIEVED_NANOSECONDS: u32 = 100000000
 
-/// A request, without the content of a file. Everything in it was copied, so the guest cannot change it any more.
 struct Request {
     kind: u32 = 0
     unique: u64 = 0
     node: u64 = 0
-    /// The folder that the guest calls 1.
     root: u64 = 0
     body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
@@ -89,7 +93,6 @@ fn Request.u64_at(r: Request, at: u64) -> u64 { if at + 8 <= r.body.len() { std.
 
 fn Request.node_at(r: Request, at: u64) -> u64 { if r.u64_at(at) == ROOT { r.root } else { r.u64_at(at) } }
 
-/// The text from `at` until a zero.
 fn Request.text(r: Request, at: u64) -> [u8] fails { std.os.Errno } {
     let b = r.body.view_of()
     if at >= b.len() { fail errno(EINVAL) }
@@ -98,7 +101,6 @@ fn Request.text(r: Request, at: u64) -> [u8] fails { std.os.Errno } {
     b[at..end]
 }
 
-/// The text at `at`, if it can only be a name inside its folder.
 fn Request.name(r: Request, at: u64) -> [u8] fails { std.os.Errno } {
     let name = r.text(at)?
     if name.len() > 255 { fail errno(ENAMETOOLONG) }
@@ -106,7 +108,6 @@ fn Request.name(r: Request, at: u64) -> [u8] fails { std.os.Errno } {
     name
 }
 
-/// What the guest sees of a file.
 @derive(Copy)
 struct Shown { node: u64, inode: u64, facts: view Facts, mode: u32, owner: u32, group: u32, flags: u32 }
 
@@ -120,17 +121,16 @@ priv fn put_facts(mut out: std.bytes.Bytes, s: Shown) {
 
 fn put_attributes(mut out: std.bytes.Bytes, s: Shown) {
     out.push_u64_le(0)
-    out.push_u32_le(TRUST)
+    out.push_u32_le(BELIEVED_NANOSECONDS)
     out.push_u32_le(0)
     put_facts(mut out, s)
 }
 
-/// The guest looks up a `fleeting` name each time it uses it.
 fn put_entry(mut out: std.bytes.Bytes, s: Shown, fleeting: bool) {
     // Disks with a coarse clock can change a file twice at the same time, and nobody can tell.
     let coarse = s.facts.mode & KIND != FOLDER && s.facts.touched.nanoseconds % 10000000 == 0
     for n in [s.node, 0, 0, 0] { out.push_u64_le(n) }
-    for n in [if fleeting || coarse { 0 } else { TRUST }, TRUST] { out.push_u32_le(n) }
+    for n in [if fleeting || coarse { 0 } else { BELIEVED_NANOSECONDS }, BELIEVED_NANOSECONDS] { out.push_u32_le(n) }
     put_facts(mut out, s)
 }
 
@@ -142,7 +142,6 @@ fn put_opened(mut out: std.bytes.Bytes, handle: u64, flags: u32) {
     out.push_u32_le(0)
 }
 
-/// A line of a folder. The guest goes on after it at `next`.
 fn put_line(mut out: std.bytes.Bytes, file: u64, next: u64, mode: u32, name: [u8]) {
     for n in [file, next] { out.push_u64_le(n) }
     for n in [name.len().to_u32(), mode >> 12] { out.push_u32_le(n) }
@@ -154,14 +153,13 @@ fn line_size(name: [u8]) -> u64 { 24 + name.len() + 7 & ~7 }
 
 fn put_greeting(mut out: std.bytes.Bytes, r: Request) fails { std.os.Errno } {
     if r.u32_at(0) != VERSION { fail errno(EINVAL) }
-    let more = if r.u32_at(12) >> 30 & 1 == 1 { r.u32_at(16) & MORE_FEATURES } else { 0 }
+    let more = if r.u32_at(12) & MORE_FLAGS != 0 { r.u32_at(16) & (CREATE_WITHOUT_LOOKUP | CALLER_OWNS) } else { 0 }
     for n in [VERSION, MINOR_VERSION, r.u32_at(8), r.u32_at(12) & FUSE_FEATURES, 0, TRANSFER_MAX.to_u32(), 1, (TRANSFER_MAX / LINUX_PAGE).to_u32(), more] {
         out.push_u32_le(n)
     }
     out.resize(out.len() + 28, 0)
 }
 
-/// What every reply starts with. `size` counts this as well.
 fn put_head(mut out: std.bytes.Bytes, size: u64, code: i32, unique: u64) {
     out.clear()
     out.push_u32_le(size.to_u32())

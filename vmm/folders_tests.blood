@@ -8,7 +8,7 @@ priv fn Shop.open() -> Shop needs { Mac, std.sys.Env, std.sys.Fs } fails { Probl
     let facts = look_at(whole(path))?
     let place = Span { at: scratch(0x10000)?, len: 0x10000 }
     let folders = Folders.new(facts.device, 0, false)?
-    Shop { root: folders.nodes.enter(facts, 0, b"", ALWAYS), folders: move folders, path, place }
+    Shop { root: folders.nodes.enter(facts, 0, b"", NEVER_FORGOTTEN), folders: move folders, path, place }
 }
 
 priv fn Shop.close(move s: Shop) needs { std.sys.Fs } {
@@ -24,7 +24,7 @@ priv fn Shop.ask(s: Shop, kind: u32, node: u64, body: std.bytes.Bytes, content: 
     write_bytes(from, content)
     let room = if kind == FUSE_READ { REPLY_HEAD + request.u32_at(16).to_u64() } else { 0x8000 }
     let reply = std.bytes.Bytes.new()
-    let size = s.folders.finish(request, [from], [Span { at: s.place.at, len: room }], mut reply)
+    let .Written { size } = s.folders.finish(request, [from], [Span { at: s.place.at, len: room }], mut reply) else { return (35, []) }
     if size == 0 { return (0, []) }
     let got = std.bytes.Bytes.zeroed(size)
     read_bytes(Span { at: s.place.at, len: size }, mut got.slice_mut(0, size))

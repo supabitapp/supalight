@@ -1,17 +1,14 @@
 namespace supalight.vmm
 
-/// Answers what the guest asks about files of the Mac, with the rights of the user who runs us. All shared folders have this in
-/// common.
 linear struct Folders {
     nodes: Nodes
     listings: std.sync.Shared<std.sync.Mutex<Listings>>
     mounts: std.sync.Shared<std.sync.Mutex<Mounts>>
     me: u32
     my_group: u32
-    /// Rights that macOS takes away from every new file.
     mask: u32
     full_sync: bool
-    /// The folder where macOS attaches disks. It makes an empty folder there first, and then puts the disk over that.
+    /// Where macOS attaches disks. It makes an empty folder there first, and then puts the disk over that.
     disks: u64
 }
 
@@ -54,7 +51,6 @@ priv const ASKED_ABOUT: [str; 8] = [
     "Desktop", "Documents", "Downloads", "Mobile Documents", "CloudStorage", "Containers", "Group Containers", "Photos Library.photoslibrary"
 ]
 
-/// Whether the answer may take so long that no CPU should wait for it.
 fn Folders.takes_long(f: Folders, r: Request) -> bool {
     if r.kind is FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT | FUSE_INIT { return false }
     if f.nodes.is_far(r.node) || r.kind is FUSE_FSYNC | FUSE_FSYNCDIR | FUSE_SYNCFS | FUSE_FALLOCATE { return true }
@@ -70,7 +66,6 @@ priv fn asks_user(name: [u8]) -> bool {
     false
 }
 
-/// Answers one request, except for those that read or write a file's content. The answer goes behind what is in `out` already.
 fn Folders.answer(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
     match r.kind {
         FUSE_LOOKUP => {
@@ -160,26 +155,22 @@ fn Folders.answer(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac 
     }
 }
 
-/// Forgets what the guest says it does not know any more. That gets no answer.
 fn Folders.forget(f: Folders, r: Request) needs { Mac } {
     if r.kind == FUSE_FORGET { return f.nodes.forget(r.node, r.u64_at(0)) }
     let count = std.num.min(r.u32_at(0).to_u64(), r.body.len() / 16)
     for n in 0..count { f.nodes.forget(r.u64_at(8 + n * 16), r.u64_at(16 + n * 16)) }
 }
 
-/// Without waiting, so that no pipe can hold us up, and never through a link.
 fn open_file(p: Place, flags: i32, mode: u32) -> i32 needs { Mac } fails { std.os.Errno } {
     Mac.open(p.at, p.name.view_of(), flags | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0, 0, 0, 0, 0, mode.to_u64())?
 }
 
-/// Looks into a folder, so that macOS asks the user now if it wants to.
 priv fn knock(path: std.bytes.Bytes) needs { Mac } {
     let fd = open_file(Place { name: path.clone() }, O_RDONLY, 0) ?? return
-    let _ = (try list_folder(fd)).ok()
+    let _ = (try list_some(fd, mut std.bytes.Bytes.zeroed(LIST_SIZE))).ok()
     let _ = Mac.close(fd)
 }
 
-/// Answers with what `name` is in `folder`, and the guest knows that from then on.
 priv fn Folders.find(f: Folders, folder: u64, name: [u8], mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
     let place = f.nodes.place(folder, name)?
     let found = try look_at(place)
@@ -188,7 +179,6 @@ priv fn Folders.find(f: Folders, folder: u64, name: [u8], mut out: std.bytes.Byt
     put_entry(mut out, f.show(facts, f.nodes.enter(facts, folder, name, 1)), folder == f.disks)
 }
 
-/// What the guest sees of a file that it knows.
 fn Folders.show(f: Folders, facts: Facts, node: u64) -> Shown needs { Mac } {
     let record = if facts.tagged { f.record_of(facts, node) } else { Record.Nobody }
     let inode = if facts.device == f.nodes.main { facts.file } else { facts.file ^ facts.device.to_u64() << 40 }
@@ -204,7 +194,6 @@ fn Folders.show(f: Folders, facts: Facts, node: u64) -> Shown needs { Mac } {
         }
         .Somebody { owner, group, mode } => {
             let rights = if mode == SAME_RIGHTS { facts.mode } else { facts.mode & ~0o7777 | mode }
-            // A record that only keeps rights leaves the file with whoever asks.
             let flags = if (owner, group) == (0, 0) { history | OWNED_BY_CALLER | GROUP_OF_CALLER } else { history }
             Shown { node, inode, facts, mode: rights, owner, group, flags }
         }
@@ -219,7 +208,6 @@ priv fn Folders.record_of(f: Folders, facts: Facts, node: u64) -> Record needs {
     record
 }
 
-/// An open file is quicker to look at, and maybe has no name any more.
 priv fn Folders.facts(f: Folders, node: u64) -> Facts needs { Mac } fails { std.os.Errno } {
     let .Some(fd) = f.nodes.join(node, false) else { return look_at(Place { name: f.nodes.path(node, b"")? })? }
     let facts = try look_at_open(fd)
@@ -227,15 +215,12 @@ priv fn Folders.facts(f: Folders, node: u64) -> Facts needs { Mac } fails { std.
     facts?
 }
 
-/// Opens a file that the guest knows, unless it is open already. Call `leave` afterwards.
 fn Folders.open(f: Folders, node: u64, writes: bool) -> i32 needs { Mac } fails { std.os.Errno } {
     if f.nodes.join(node, writes) is .Some(fd) { return fd }
     let fd = f.open_anyway(Place { name: f.nodes.path(node, b"")? }, if writes { O_RDWR } else { O_RDONLY })?
     f.nodes.keep_open(node, fd, writes) ?? fail errno(ESTALE)
 }
 
-/// Linux already decided that the guest may do this, where the Mac can still refuse its user their own file. Then they get the
-/// rights for a moment.
 priv fn Folders.open_anyway(f: Folders, p: Place, flags: i32) -> i32 needs { Mac } fails { std.os.Errno } {
     match (try open_file(p, flags, 0)) {
         .Ok(fd) => return fd
@@ -257,7 +242,6 @@ priv fn Folders.write_record_anyway(f: Folders, path: std.bytes.Bytes, record: R
     write_record(path, record)?
 }
 
-/// Returns the rights that the file had.
 priv fn Folders.lend_rights(f: Folders, p: Place) -> u32 needs { Mac } fails { std.os.Errno } {
     let facts = look_at(p)?
     if facts.owner != f.me || facts.mode & KIND == LINK || facts.mode & 0o600 == 0o600 { fail errno(EACCES) }
@@ -265,7 +249,6 @@ priv fn Folders.lend_rights(f: Folders, p: Place) -> u32 needs { Mac } fails { s
     facts.mode & 0o7777
 }
 
-/// Changes a file, and keeps count of who changed it last.
 priv fn Folders.change(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
     let what = r.u32_at(0)
     let before = f.facts(r.node)?
@@ -288,12 +271,10 @@ priv fn Folders.change(f: Folders, r: Request, mut out: std.bytes.Bytes) needs {
     put_attributes(mut out, f.show(after, r.node))
 }
 
-/// Seconds and nanoseconds, or what stands for now and for no change.
 priv fn time_to_set(wanted: bool, now: bool, seconds: u64, nanoseconds: u32) -> (i64, i64) {
     if !wanted { (0, -2) } else if now { (0, -1) } else { (seconds.cast_signed(), nanoseconds.to_i64()) }
 }
 
-/// Sets rights and owners. The file on the Mac stays its user's, and a record keeps what it cannot have.
 priv fn Folders.give(f: Folders, r: Request, facts: Facts, path: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
     let what = r.u32_at(0)
     let folder = facts.mode & KIND == FOLDER
@@ -314,7 +295,6 @@ priv fn Folders.give(f: Folders, r: Request, facts: Facts, path: std.bytes.Bytes
     if new != old { f.write_record_anyway(path, new)? }
 }
 
-/// Gives a new file the rights that macOS held back.
 priv fn Folders.finish_rights(f: Folders, path: std.bytes.Bytes, rights: u32, folder: bool) needs { Mac } fails { std.os.Errno } {
     let possible = possible_rights(rights, folder)
     if possible & (f.mask | 0o7000) != 0 { let _ = Mac.set_rights(HERE, path.view_of(), possible, 0)? }
@@ -339,7 +319,6 @@ priv fn Folders.create(f: Folders, r: Request, mut out: std.bytes.Bytes) needs {
     let facts = looked?
     let node = f.nodes.enter(facts, r.node, name, 1)
     if new { f.nodes.changed(node, Moment {}, facts.touched) }
-    // Everybody who uses a file shares one descriptor, so one that can only write is of no use.
     if new || flags & LINUX_ACCESS != 1 {
         let _ = f.nodes.keep_open(node, fd, new || flags & LINUX_ACCESS == 2)
         f.nodes.leave(node)
@@ -350,14 +329,20 @@ priv fn Folders.create(f: Folders, r: Request, mut out: std.bytes.Bytes) needs {
     put_opened(mut out, 0, KEEP_CONTENT | if new { CREATED_NOW } else { 0 })
 }
 
-/// Returns whether the file is new.
 priv fn Folders.make_or_open(f: Folders, p: Place, flags: u32, rights: u32) -> (i32, bool) needs { Mac } fails { std.os.Errno } {
-    match (try open_file(p, O_RDWR | O_CREAT | O_EXCL, possible_rights(rights, false))) {
-        .Ok(fd) => return (fd, true)
-        .Err(e) => if e.code != EEXIST || flags & LINUX_EXCLUSIVE != 0 { fail e }
-    }
     let access = (flags & LINUX_ACCESS).cast_signed() | if flags & LINUX_TRUNCATE != 0 { O_TRUNC } else { 0 }
-    (f.open_anyway(p, access)?, false)
+    let deleted_meanwhile = false
+    loop {
+        match (try open_file(p, O_RDWR | O_CREAT | O_EXCL, possible_rights(rights, false))) {
+            .Ok(fd) => return (fd, true)
+            .Err(e) => if e.code != EEXIST || flags & LINUX_EXCLUSIVE != 0 { fail e }
+        }
+        match (try f.open_anyway(p, access)) {
+            .Ok(fd) => return (fd, false)
+            .Err(e) => if e.code != ENOENT || deleted_meanwhile { fail e }
+        }
+        deleted_meanwhile = true
+    }
 }
 
 priv fn Folders.finish_rights_of(f: Folders, folder: u64, name: [u8], rights: u32) needs { Mac } fails { std.os.Errno } {
@@ -387,14 +372,16 @@ priv fn Folders.make_special(f: Folders, path: std.bytes.Bytes, mode: u32) needs
     f.finish_rights(path, rights, false)?
 }
 
-/// Keeps a file open that is about to lose its last name, in case the guest still uses it.
 priv fn Folders.hold(f: Folders, p: Place) -> Option<Facts> needs { Mac } {
     let facts = (try look_at(p)).ok() ?? return .None
     if facts.mode & KIND != REGULAR || facts.links != 1 { return .Some(facts) }
     let node = f.nodes.number_of(facts) ?? return .Some(facts)
     if !f.nodes.knows(node) || f.nodes.is_far(node) { return .Some(facts) }
-    let got = try f.open(node, true)
-    if got is .Ok(_) || (try f.open(node, false)) is .Ok(_) {
+    let fd = f.nodes.join(node, false)
+    for (access, writes) in [(O_RDWR, true), (O_RDONLY, false)] {
+        if fd is .None && (try open_file(p, access, 0)) is .Ok(opened) { fd = f.nodes.keep_open(node, opened, writes) }
+    }
+    if fd is .Some(_) {
         f.nodes.lose_name(node)
         f.nodes.leave(node)
     }
@@ -416,11 +403,9 @@ priv fn Folders.remove(f: Folders, r: Request) needs { Mac } fails { std.os.Errn
     }
 }
 
-/// `names` is where the old and the new name are in the request.
 priv fn Folders.rename(f: Folders, r: Request, names: u64, flags: u32) needs { Mac } fails { std.os.Errno } {
     let how: u32 = match flags {
         0 => 0
-        // Only if there is nothing yet, and both for each other.
         1 => 4
         2 => 2
         _ => fail errno(EINVAL)
@@ -444,7 +429,6 @@ priv fn Folders.save(f: Folders, fd: i32, node: u64) needs { Mac } fails { std.o
     got?
 }
 
-/// Waits until macOS has saved a file, and the drive as well if the user wants that.
 priv fn save_file(fd: i32, full: bool) needs { Mac } fails { std.os.Errno } {
     if full {
         match (try Mac.control(fd, F_FULLFSYNC, 0, 0, 0, 0, 0, 0, [0u64])) {
@@ -468,35 +452,32 @@ priv fn Folders.read_folder(f: Folders, node: u64) -> Vec<Entry> needs { Mac } f
     list_folder(fd)?
 }
 
-/// Fills `out` with lines of a folder. With `full`, each begins with what the guest would look up next.
 priv fn Folders.list(f: Folders, r: Request, full: bool, mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
     let (handle, from) = (r.u64_at(0), r.u64_at(8))
+    let listing = f.listings.with_mutex { mut l => l.borrow(handle) } ?? fail errno(EINVAL)
+    if from == 0 && listing.begun && (try f.read_folder(r.node)) is .Ok(entries) { listing.entries = entries }
+    listing.begun = true
+    f.put_lines(mut out, r, listing, full)
+    f.listings.with_mutex { mut l => l.give_back(handle, move listing) }
+}
+
+priv fn Folders.put_lines(f: Folders, mut out: std.bytes.Bytes, r: Request, listing: Listing, full: bool) needs { Mac } {
     let end = out.len() + std.num.min(r.u32_at(16).to_u64(), TRANSFER_MAX)
-    let again = f.listings.with_mutex { mut l => l.restarts(handle, from) }
-    if again {
-        let entries = f.read_folder(r.node)?
-        f.listings.with_mutex { mut l => l.renew(handle, move entries) }
-    }
-    f.listings.with_mutex { mut l =>
-        l.begin(handle)
-        let .Some(listing) = l.all.get_view(handle) else { return }
-        let head = if full { ENTRY_SIZE } else { 0 }
-        for n in from..listing.entries.len() + 2 {
-            let name: [u8] = if n == 0 { b"." } else if n == 1 { b".." } else { listing.entries[n - 2].name }
-            if out.len() + head + line_size(name) > end { return }
-            if n < 2 {
-                out.resize(out.len() + head, 0)
-                put_line(mut out, listing.file, n + 1, FOLDER, name)
-                continue
-            }
-            let entry = listing.entries[n - 2]
-            if full { f.put_known(mut out, r.node, entry) }
-            put_line(mut out, entry.file, n + 1, entry.mode, name)
+    let head = if full { ENTRY_SIZE } else { 0 }
+    for n in r.u64_at(8)..listing.entries.len() + 2 {
+        let name: [u8] = if n == 0 { b"." } else if n == 1 { b".." } else { listing.entries[n - 2].name }
+        if out.len() + head + line_size(name) > end { return }
+        if n < 2 {
+            out.resize(out.len() + head, 0)
+            put_line(mut out, listing.file, n + 1, FOLDER, name)
+            continue
         }
+        let entry = listing.entries[n - 2]
+        if full { f.put_known(mut out, r.node, entry) }
+        put_line(mut out, entry.file, n + 1, entry.mode, name)
     }
 }
 
-/// What a line begins with. The guest asks for itself where we leave that empty.
 priv fn Folders.put_known(f: Folders, mut out: std.bytes.Bytes, folder: u64, entry: Entry) needs { Mac } {
     if entry.facts is .Some(facts) && !asks_user(entry.name) {
         put_entry(mut out, f.show(facts, f.nodes.enter(facts, folder, entry.name, 1)), folder == f.disks)
@@ -505,12 +486,10 @@ priv fn Folders.put_known(f: Folders, mut out: std.bytes.Bytes, folder: u64, ent
     }
 }
 
-/// Makes a file longer, or a part of it empty.
 priv fn Folders.make_room(f: Folders, r: Request) needs { Mac } fails { std.os.Errno } {
     let (keep_size, hole): (u32, u32) = (1, 2)
     let how = r.u32_at(24)
     let (start, size) = (r.u64_at(8), r.u64_at(16))
-    // The Mac can only empty whole pages.
     if how & ~(keep_size | hole) != 0 || how & hole != 0 && (start | size) % LINUX_PAGE != 0 { fail errno(ENOTSUP) }
     let fd = f.open(r.node, true)?
     let got = try {
@@ -533,7 +512,6 @@ priv fn Folders.make_room(f: Folders, r: Request) needs { Mac } fails { std.os.E
 
 priv const F_PREALLOCATE: i32 = 42
 
-/// Programs in the guest can keep attributes of their own. The Mac has no place for the others, which are about the system.
 priv fn attribute_name(name: [u8], otherwise: i32) -> std.bytes.Bytes fails { std.os.Errno } {
     if !name.starts_with(b"user.") { fail errno(otherwise) }
     let out = std.bytes.Bytes.new()
@@ -567,7 +545,6 @@ priv fn Folders.list_attributes(f: Folders, r: Request, mut out: std.bytes.Bytes
     put_value(mut out, ours.view_of(), r.u32_at(0))?
 }
 
-/// Says how long a value is if the guest has no room for it, or else what it is.
 priv fn put_value(mut out: std.bytes.Bytes, value: [u8], room: u32) fails { std.os.Errno } {
     if room == 0 {
         out.push_u32_le(value.len().to_u32())
@@ -578,7 +555,6 @@ priv fn put_value(mut out: std.bytes.Bytes, value: [u8], room: u32) fails { std.
     out.push_bytes(value)
 }
 
-/// Reads a part of a file into `to`.
 fn Folders.read(f: Folders, r: Request, to: [Span]) -> u64 needs { Mac } fails { std.os.Errno } {
     let fd = f.open(r.node, false)?
     let got = try Mac.read_spans(fd, to, to.len().to_i32(), r.u64_at(8).cast_signed())

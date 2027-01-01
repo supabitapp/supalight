@@ -1,16 +1,13 @@
 namespace supalight.vmm
 
-/// Folders that programs in the guest are reading. Each sees what was there when it began, whatever happens meanwhile.
 struct Listings { all: Map<u64, Listing>, next: u64, entries: u64 }
 
 struct Listing {
     file: u64
     entries: Vec<Entry>
-    /// The guest has begun to read it. If it starts over, it wants to see what is new.
     begun: bool = false
 }
 
-/// What the guest can have us keep at the same time.
 priv const LISTINGS_MAX: u64 = 16384
 priv const KEPT_MAX: u64 = 4000000
 
@@ -29,16 +26,13 @@ fn Listings.remove(mut l: Listings, handle: u64) {
     if l.all.remove(handle) is .Some(gone) { l.entries -= gone.entries.len() }
 }
 
-/// Whether the guest starts over with a listing.
-fn Listings.restarts(l: Listings, handle: u64, from: u64) -> bool {
-    if l.all.get_view(handle) is .Some(known) { from == 0 && known.begun } else { false }
+fn Listings.borrow(mut l: Listings, handle: u64) -> Option<Listing> {
+    let listing = l.all.remove(handle)?
+    l.entries -= listing.entries.len()
+    .Some(listing)
 }
 
-fn Listings.begin(mut l: Listings, handle: u64) { let _ = l.all.modify(handle) { mut known => known.begun = true } }
-
-fn Listings.renew(mut l: Listings, handle: u64, move entries: Vec<Entry>) {
-    let i = l.all.index_of_opt(handle) ?? return
-    l.entries = l.entries - l.all.values_view_mut()[i].entries.len() + entries.len()
-    let all = l.all.values_view_mut()
-    all[i].entries = entries
+fn Listings.give_back(mut l: Listings, handle: u64, move listing: Listing) {
+    l.entries += listing.entries.len()
+    l.all.insert(handle, listing)
 }

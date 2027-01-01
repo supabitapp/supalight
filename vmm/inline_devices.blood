@@ -7,7 +7,6 @@ priv const REPORTING: u64 = 1 << 5
 /// Linux leaves out the queues of features that it did not get.
 priv const REPORTS: u64 = 2
 priv const TO_MAC: u64 = 1
-/// So many random bytes that no CPU is held up.
 priv const ENTROPY_MAX: u64 = 65536
 /// macOS takes no more in one call.
 const SPANS_MAX: u64 = 1024
@@ -35,7 +34,6 @@ fn Port.fill_with_entropy(p: Port) needs { Mac, Hypervisor } {
     }
 }
 
-/// The guest does not use reported memory until this has answered.
 fn Port.give_back(p: Port, queue: u64, memory: Memory) needs { Mac, Hypervisor } fails { Problem } {
     if queue != REPORTS { return }
     p.answer(queue) { chain =>
@@ -44,13 +42,12 @@ fn Port.give_back(p: Port, queue: u64, memory: Memory) needs { Mac, Hypervisor }
     }?
 }
 
-/// Answers everything in a queue while its lock is held. `each` returns how much it wrote.
 priv fn Port.answer(p: Port, queue: u64, each: Chain -> u64 from { each } fails E) needs { Mac, Hypervisor } fails E {
     let wanted = p.queues[queue].with_mutex { mut q =>
         let chain = Chain {}
         loop {
             while q.pop(mut chain) { q.push(chain.head, each(chain)?) }
-            if !q.listen() { break }
+            if !q.listen_and_recheck() { break }
         }
         q.should_interrupt()
     }

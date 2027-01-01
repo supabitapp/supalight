@@ -5,7 +5,6 @@ shareable extern service Threads {
     fn set_stack(mut attributes: Attributes, size: u64) -> i32 = "pthread_attr_setstacksize"
     fn create(mut thread: u64, attributes: Attributes, start: std.ffi.CFn<u64>, argument: u64) -> i32 = "pthread_create"
     fn detach(thread: u64) -> i32 = "pthread_detach"
-    fn set_name(name: std.ffi.CStr) -> i32 = "pthread_setname_np"
     fn set_quality(class: u32, less: i32) -> i32 = "pthread_set_qos_class_self_np"
     @c_symbol("sl_vmm_thread") fn start() -> std.ffi.CFn<u64>
     fn work(job: u64) -> bool = "sl_vmm_work"
@@ -28,10 +27,8 @@ linear struct Duty { machine: Machine, part: Part }
 
 priv const STACK: u64 = 0x200000
 const USER_INTERACTIVE: u32 = 0x21
-/// How long the CPUs have to leave the guest after a thread failed, in tenths of a second.
-priv const PATIENCE: u64 = 50
+priv const PATIENCE_TENTHS: u64 = 50
 
-/// Starts a thread of its own for `part`.
 fn Machine.begin(m: Machine, part: Part) needs { Threads } fails { Problem } {
     let attributes = Attributes {}
     let _ = Threads.attributes(mut attributes)
@@ -42,12 +39,11 @@ fn Machine.begin(m: Machine, part: Part) needs { Threads } fails { Problem } {
     let _ = Threads.detach(thread)
 }
 
-/// A number that stands for a job, for the thread that is going to do it.
-priv fn packed(move job: Duty) -> u64 {
+priv fn packed(move duty: Duty) -> u64 {
     loop {
-        match move std.hot.try_box_new_shared(move job) {
+        match move std.hot.try_box_new_shared(move duty) {
             .Ok(number) => return number
-            .Err(back) => { job = move back }
+            .Err(back) => { duty = move back }
         }
     }
 }
@@ -56,16 +52,16 @@ priv fn packed(move job: Duty) -> u64 {
 @export("sl_vmm_thread")
 fn start(number: u64) -> u64 {
     provide { std.Unsafe, Callback, Mac, Hypervisor, Threads } {
-        let job = std.hot.box_take<Duty>(number)
-        if !Threads.work(packed(Duty { machine: job.machine.share(), part: job.part })) {
-            log("${job.part} failed: ${trap_text()}")
-            job.machine.stop(FAILED)
-            if job.part is .Cpu { .. } { job.machine.leave() }
-            job.machine.outlast()
-        } else if job.part is .Cpu { .. } {
-            job.machine.leave()
+        let duty = std.hot.box_take<Duty>(number)
+        if !Threads.work(packed(Duty { machine: duty.machine.share(), part: duty.part })) {
+            log("${duty.part} failed: ${trap_text()}")
+            duty.machine.stop(FAILED)
+            if duty.part is .Cpu { .. } { duty.machine.leave() }
+            duty.machine.outlast()
+        } else if duty.part is .Cpu { .. } {
+            duty.machine.leave()
         }
-        std.hot.box_put(number, move job)
+        std.hot.box_put(number, move duty)
         0
     }
 }
@@ -73,13 +69,13 @@ fn start(number: u64) -> u64 {
 @export("sl_vmm_work")
 fn work(number: u64) -> bool {
     provide { std.Unsafe, Callback, Mac, Hypervisor, Vmnet, Threads } {
-        let job = std.hot.box_take<Duty>(number)
+        let duty = std.hot.box_take<Duty>(number)
         let _ = Threads.set_quality(USER_INTERACTIVE, 0)
-        if (try job.machine.run(job.part)) is .Err(e) {
-            log("${job.part}: ${e.what}")
-            job.machine.stop(FAILED)
+        if (try duty.machine.run(duty.part)) is .Err(e) {
+            log("${duty.part}: ${e.what}")
+            duty.machine.stop(FAILED)
         }
-        std.hot.box_put(number, move job)
+        std.hot.box_put(number, move duty)
         true
     }
 }
@@ -100,9 +96,8 @@ priv fn Machine.leave(m: Machine) needs { Callback } {
     if running == 1 { m.tell() }
 }
 
-/// The CPUs may wait for the thread that failed, and then the last one never leaves.
 priv fn Machine.outlast(m: Machine) needs { Mac, Callback } {
-    for _ in 0..PATIENCE {
+    for _ in 0..PATIENCE_TENTHS {
         let told = m.fate.with { f => f.told.load(.SeqCst) }
         if told { return }
         let _ = Mac.sleep(100000)
@@ -116,10 +111,9 @@ priv fn Machine.tell(m: Machine) needs { Callback } {
     Callback.stopped(m.owner.stopped, m.owner.context, status)
 }
 
-/// Leaves a machine as it is for as long as the process lives.
-fn keep(move m: Machine) { let _ = packed(Duty { machine: move m, part: .Cpu { n: 0 } }) }
+fn keep(move m: Machine) { let _ = packed(Duty { machine: move m, part: .Keeper }) }
 
-/// Why this thread trapped. Only libraries have that function, so programs that test us would not link with it.
+/// Only libraries have this function of Blood, so programs that test us would not link with it.
 fn trap_text() -> str needs { Threads, Callback } {
     let function = Threads.symbol(THIS_LIBRARY, c"blood_last_trap_msg")
     if function == 0 { "trap" } else { Callback.trap_text(function).to_str() ?? "trap" }

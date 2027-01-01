@@ -1,11 +1,9 @@
 namespace supalight.vmm
 
-/// Memory of the guest that was checked, by its address in this process.
 @derive(Copy, Eq)
 @repr(C)
 struct Span { at: u64, len: u64 }
 
-/// The guest's memory. Every byte of it is always there for this process, whatever the guest does.
 @derive(Copy)
 struct Memory { host: u64, size: u64 }
 
@@ -51,7 +49,6 @@ fn Memory.find(m: Memory, at: u64, len: u64) -> Option<Span> {
 
 fn Memory.holds(m: Memory, at: u64) -> bool { at.wrapping_sub(RAM) < m.size }
 
-/// Gives the whole blocks inside `span` back to macOS. The guest finds zeros there afterwards.
 fn Memory.give_back(m: Memory, span: Span) needs { Mac, Hypervisor } fails { Problem } {
     let start = span.at - m.host
     for n in (start + BLOCK - 1) / BLOCK..(start + span.len) / BLOCK {
@@ -60,7 +57,6 @@ fn Memory.give_back(m: Memory, span: Span) needs { Mac, Hypervisor } fails { Pro
     }
 }
 
-/// Memory of our own at an address that stays.
 fn scratch(size: u64) -> u64 needs { Mac } fails { Problem } {
     let at = Mac.mmap(0, size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
     if at == MAP_FAILED { fail Problem { what: "macOS has no memory left" } }
@@ -79,7 +75,6 @@ fn total(spans: [Span]) -> u64 {
     size
 }
 
-/// Appends the first `len` bytes of `spans` to `out`, and removes them from `spans`.
 fn take_front(mut spans: Vec<Span>, mut out: std.bytes.Bytes, len: u64) -> bool needs { Mac } {
     if total(spans) < len { return false }
     let at = out.len()
@@ -108,7 +103,6 @@ fn skip_front(mut spans: Vec<Span>, len: u64) {
     spans.truncate(spans.len() - gone)
 }
 
-/// Writes `from` to the start of `spans`, and returns how much had room.
 fn fill_front(spans: [Span], from: [u8]) -> u64 needs { Mac } {
     let at: u64 = 0
     for s in spans {

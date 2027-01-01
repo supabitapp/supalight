@@ -1,13 +1,11 @@
 namespace supalight.vmm
 
-/// A disk of the guest and the file behind it. Its threads take turns with the queue, and carry out requests at the same time.
 linear struct Disk {
     slot: u64
     fd: i32
     sectors: u64
     writable: bool
     full_sync: bool
-    /// `ZEROS` bytes that are all zero.
     zeros: u64
     workers: std.sync.Shared<Workers>
 }
@@ -16,9 +14,7 @@ struct DiskPlan { path: str, writable: bool, full_sync: bool }
 
 struct Workers {
     bell: std.sync.Semaphore
-    /// Rung, and nobody has heard it yet.
     rung: std.sync.Atomic<bool>
-    /// Requests that are neither in the queue nor answered.
     taken: std.sync.Atomic<u64>
 }
 
@@ -32,13 +28,10 @@ priv const FLUSH: u64 = 1 << 9
 priv const TOPOLOGY: u64 = 1 << 10
 priv const DISCARD: u64 = 1 << 13
 priv const WRITE_ZEROES: u64 = 1 << 14
-/// A chain as long as the queue, without the header and the status.
 priv const SEGMENTS_MAX: u32 = 254
-/// Discards and zeroes come as a list of parts of the disk.
 priv const PARTS_MAX: u64 = 256
 priv const PART: u64 = 16
-/// To give less than this back takes macOS longer than it is worth.
-priv const WORTH_GIVING: u64 = 262144
+priv const SMALLEST_HOLE: u64 = 262144
 
 priv const ZEROS: u64 = 65536
 
@@ -108,18 +101,16 @@ fn Disk.serve(d: Disk, port: Port) needs { Mac, Hypervisor } {
     }
 }
 
-/// Takes the next request, and has another thread look at the rest.
 priv fn Disk.take(d: Disk, port: Port, mut chain: Chain) -> bool needs { Mac } {
     let (taken, more) = port.queues[0].with_mutex { mut q =>
-        let taken = q.pop(mut chain) || q.listen() && q.pop(mut chain)
+        let taken = q.pop(mut chain) || q.listen_and_recheck() && q.pop(mut chain)
         if taken { d.workers.with { k => let _ = k.taken.fetch_add(1, .SeqCst) } }
-        (taken, taken && q.listen())
+        (taken, taken && q.listen_and_recheck())
     }
     if more { d.ring() }
     taken
 }
 
-/// Carries out one request, and returns how much it wrote for the guest.
 fn Disk.answer(d: Disk, mut chain: Chain) -> u64 needs { Mac } {
     let count = chain.writable.len()
     if count == 0 { return 0 }
@@ -153,12 +144,10 @@ priv fn Disk.carry_out(d: Disk, kind: u32, sector: u64, mut chain: Chain) -> Out
     }
 }
 
-/// Whether `size` bytes from `sector` on are whole sectors of this disk.
 priv fn Disk.holds(d: Disk, sector: u64, size: u64) -> bool {
     size > 0 && size % SECTOR == 0 && sector <= d.sectors && size / SECTOR <= d.sectors - sector
 }
 
-/// Moves all of `spans`, which is no longer what it was afterwards.
 priv fn Disk.move_all(d: Disk, writes: bool, offset: u64, mut spans: Vec<Span>) -> bool needs { Mac } {
     let at = offset.cast_signed()
     while !spans.is_empty() {
@@ -176,7 +165,6 @@ priv fn Disk.move_all(d: Disk, writes: bool, offset: u64, mut spans: Vec<Span>) 
     true
 }
 
-/// Empties the parts of the disk that a request lists. Unless they have to be `zero`, small pieces may keep what they have.
 priv fn Disk.empty_parts(d: Disk, mut chain: Chain, zero: bool) -> bool needs { Mac } {
     let parts = std.bytes.Bytes.new()
     let size = total(chain.readable)
@@ -188,7 +176,7 @@ priv fn Disk.empty_parts(d: Disk, mut chain: Chain, zero: bool) -> bool needs { 
         let (from, to) = (sector * SECTOR, (sector + count) * SECTOR)
         // macOS can only take whole pages out of a file, which then reads as zeros there.
         let (start, end) = ((from + PAGE - 1) / PAGE * PAGE, to / PAGE * PAGE)
-        let taken = end >= start + WORTH_GIVING && (try Mac.control(d.fd, F_PUNCHHOLE, 0, 0, 0, 0, 0, 0, [0u64, start, end - start])) is .Ok(_)
+        let taken = end >= start + SMALLEST_HOLE && (try Mac.control(d.fd, F_PUNCHHOLE, 0, 0, 0, 0, 0, 0, [0u64, start, end - start])) is .Ok(_)
         if !zero { continue }
         let rest: [(u64, u64); 2] = if taken { [(from, start), (end, to)] } else { [(from, to), (to, to)] }
         for (at, stop) in rest { if !d.write_zeros(at, stop) { return false } }

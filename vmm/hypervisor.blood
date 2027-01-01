@@ -40,7 +40,6 @@ fn hex(value: u64) -> str {
     digits.into_str_lossy()
 }
 
-/// `end` is the first guest address that the machine will never use.
 fn create_machine(end: u64) needs { Hypervisor } fails { Problem } {
     let bits: u32 = 0
     allowed("find the address size", Hypervisor.usual_address_bits(mut bits))?

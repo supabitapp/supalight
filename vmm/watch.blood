@@ -1,6 +1,5 @@
 namespace supalight.vmm
 
-/// A kernel queue of macOS. One thread waits with it, and any thread can wake that one.
 @derive(Copy)
 @repr(C)
 struct Watch { priv queue: i32 }
@@ -12,7 +11,9 @@ struct Change { what: u64 = 0, filter: i16, flags: u16 = 0, notes: u32 = 0, data
 @derive(Copy)
 struct News { token: u64, readable: bool, writable: bool, ended: bool, value: u32 }
 
-/// What `tell` can be about, and the token that it is reported with.
+@derive(Copy, Eq)
+enum Next { Again, Wait }
+
 const WOKEN: u64 = 0
 const ANSWER: u64 = 1
 const PACKETS: u64 = 2
@@ -24,13 +25,12 @@ priv const WRITE: i16 = -2
 priv const USER: i16 = -10
 priv const FILE_SYSTEMS: i16 = -9
 priv const ADD: u16 = 1
-/// Report each change once, and not for as long as it lasts.
 priv const ONCE: u16 = 0x20
 priv const ENDED: u16 = 0x8000
 /// Report the event now, with the lowest 24 bits as its value.
 priv const TRIGGER: u32 = 0x1000000 | 0xc0000000
 priv const VALUE: u32 = 0xffffff
-priv const AT_ONCE: u32 = 1
+priv const WITHOUT_WAITING: u32 = 1
 priv const NEWS_MAX: u64 = 64
 
 fn Watch.new() -> Watch needs { Mac } fails { Problem } {
@@ -41,20 +41,16 @@ fn Watch.new() -> Watch needs { Mac } fails { Problem } {
     w
 }
 
-/// Reports `fd` with `token` whenever there is something to read.
 fn Watch.input(w: Watch, fd: i32, token: u64) needs { Mac } fails { Problem } {
     w.add(Change { what: fd.to_u64(), filter: READ, flags: ADD, token })?
 }
 
-/// Reports `fd` with `token` each time it gets something to read or room to write.
 fn Watch.changes(w: Watch, fd: i32, token: u64) needs { Mac } fails { Problem } {
     for filter in [READ, WRITE] { w.add(Change { what: fd.to_u64(), filter, flags: ADD | ONCE, token })? }
 }
 
-/// A watch that is somewhere in the memory of C.
 fn Watch.at(at: u64) -> Watch needs { Mac } { Watch { queue: Mac.load_u32(at, RELAXED).cast_signed() } }
 
-/// Reports with `DISKS` when a disk comes or goes.
 fn Watch.disks(w: Watch) needs { Mac } fails { Problem } { w.add(Change { filter: FILE_SYSTEMS, flags: ADD | ONCE, token: DISKS })? }
 
 fn Watch.wake(w: Watch) needs { Mac } { w.tell(WOKEN, 0) }
@@ -67,11 +63,10 @@ priv fn Watch.add(w: Watch, change: Change) needs { Mac } fails { Problem } {
     if Mac.change_queue(w.queue, [change], 1, 0, 0, 0, 0) < 0 { fail Problem { what: "watch a file" } }
 }
 
-/// Replaces `news` with what happened, and waits up to `longest` nanoseconds for that.
 fn Watch.wait(w: Watch, mut news: Vec<News>, longest: u64) needs { Mac } {
     let events: [Change; 64] = [Change { filter: 0 }; 64]
     let time: [u64; 2] = [longest / 1000000000, longest % 1000000000]
-    let flags = if longest == 0 { AT_ONCE } else { 0 }
+    let flags = if longest == 0 { WITHOUT_WAITING } else { 0 }
     let count = Mac.wait_queue(w.queue, 0, 0, mut events, NEWS_MAX.to_i32(), flags, if longest == FOREVER { .None } else { .Some(time) })
     news.clear()
     for n in 0..std.num.max(count, 0).to_u64() {

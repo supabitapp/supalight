@@ -20,12 +20,10 @@ priv const NON_BLOCKING: u64 = 4
 const SOCKET_DEVICE: u32 = 19
 const TO_GUEST: u64 = 0
 const FROM_GUEST: u64 = 1
-/// Keys of streams are larger than this.
 priv const DIALS: u64 = 4
 
 fn would_block(e: std.os.Errno) -> bool { e.code == std.os.EAGAIN || e.code == std.os.EINTR }
 
-/// Two ends of a new connection. Ours never blocks.
 fn open_pair(kind: i32) -> Option<Pair> needs { Mac } {
     let pair = Pair {}
     if Mac.pair(AF_UNIX, kind, 0, mut pair) != 0 { return .None }
@@ -43,7 +41,6 @@ priv fn set_option(fd: i32, name: i32, value: i32) needs { Mac } {
     let _ = Mac.set_option(fd, SOL_SOCKET, name, mut wanted, 4)
 }
 
-/// The guest's vsock: what the thread that serves it waits with, and where calls of the Mac arrive.
 @derive(Copy)
 struct Exchange { slot: u64, watch: Watch, dials: i32, listen_port: u32 }
 
@@ -65,20 +62,20 @@ fn Exchange.serve(x: Exchange, port: Port, owner: Owner) needs { Mac, Hypervisor
     let streams = Streams { listen_port: x.listen_port }
     let news: Vec<News> = []
     let epoch: u64 = 0
-    let busy = false
+    let next = Next.Wait
     while true {
-        x.watch.wait(mut news, if busy { 0 } else { FOREVER })
+        x.watch.wait(mut news, if next == .Again { 0 } else { FOREVER })
         for n in news { if n.token != WOKEN && n.token != DIALS { streams.wake(n) } }
-        let (again, received, sent) = port.queues[TO_GUEST].with_mutex { mut to_guest => port.queues[FROM_GUEST].with_mutex { mut from_guest =>
+        let (then, received, sent) = port.queues[TO_GUEST].with_mutex { mut to_guest => port.queues[FROM_GUEST].with_mutex { mut from_guest =>
             if to_guest.epoch != epoch {
                 epoch = to_guest.epoch
                 streams.shut()
             }
             x.take_calls(mut streams, to_guest.size != 0)
-            let again = streams.turn(mut to_guest, mut from_guest)
-            (again, to_guest.should_interrupt(), from_guest.should_interrupt())
+            let next = streams.turn(mut to_guest, mut from_guest)
+            (next, to_guest.should_interrupt(), from_guest.should_interrupt())
         } }
-        busy = again
+        next = then
         if received || sent { port.interrupt() }
         for fd in streams.arrived { Callback.arrived(owner.arrived, owner.context, fd) }
         streams.arrived.clear()
@@ -89,7 +86,6 @@ fn Exchange.serve(x: Exchange, port: Port, owner: Owner) needs { Mac, Hypervisor
     }
 }
 
-/// Takes in what `dial` sent. While the guest has no vsock, nobody is there to answer.
 priv fn Exchange.take_calls(x: Exchange, mut streams: Streams, answered: bool) needs { Mac } {
     let call: [u8; 8] = [0; 8]
     while (try Mac.read(x.dials, mut call)) is .Ok(_) {
@@ -98,7 +94,6 @@ priv fn Exchange.take_calls(x: Exchange, mut streams: Streams, answered: bool) n
     }
 }
 
-/// Connects to `port` of the guest, and waits until that answers.
 fn dial(port: u32) -> Option<i32> needs { Mac } {
     let .Some(pair) = open_pair(SOCK_STREAM) else { return .None }
     let call = std.bytes.Bytes.new()

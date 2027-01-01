@@ -1,6 +1,5 @@
 namespace supalight.vmm
 
-/// Writes a flattened device tree. A node's properties come before the nodes inside it.
 struct Tree {
     priv nodes: std.bytes.Bytes = std.bytes.Bytes.new()
     priv names: std.bytes.Bytes = std.bytes.Bytes.new()

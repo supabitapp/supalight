@@ -1,10 +1,8 @@
 namespace supalight.vmm
 
-/// What macOS knows about a file.
 struct Facts {
     device: u32
     file: u64
-    /// With the kind of file it is.
     mode: u32
     links: u32
     owner: u32
@@ -13,10 +11,8 @@ struct Facts {
     space: u64
     used: Moment
     changed: Moment
-    /// When anything about it last changed.
     touched: Moment
     born: Moment
-    /// Whether it may have extended attributes.
     tagged: bool
 }
 
@@ -30,12 +26,27 @@ const LINK: u32 = 0o120000
 const PIPE: u32 = 0o010000
 const SOCKET: u32 = 0o140000
 
+priv const RETURNED: u32 = 0x80000000
+priv const ENTRY_ERROR: u32 = 0x20000000
+priv const NAME_DEVICE_KIND: u32 = 0x1 | 0x2 | 0x8
+priv const FOUR_TIMES: u32 = 0x200 | 0x400 | 0x800 | 0x1000
+priv const OWNER_GROUP_RIGHTS_FLAGS: u32 = 0x8000 | 0x10000 | 0x20000 | 0x40000
+priv const FILE_NUMBER: u32 = 0x2000000
+priv const COMMON: u32 = NAME_DEVICE_KIND | FOUR_TIMES | OWNER_GROUP_RIGHTS_FLAGS | FILE_NUMBER
+priv const MOUNTED: u32 = 0x4
+priv const FOLDER_SIZE: u32 = 0x20
+priv const LINKS: u32 = 0x1
+priv const SPACE: u32 = 0x4
+priv const SIZE: u32 = 0x200
+priv const EXTENDED_FLAGS: u32 = 0x200
+
 /// `struct attrlist`: five sets, and what we want of each. macOS answers in the order of the bits.
-priv const WANTED: [u32; 6] = [5, 0x82079e0b, 0, 0x24, 0x205, 0x200]
+priv const WANTED: [u32; 6] = [5, RETURNED | COMMON, 0, MOUNTED | FOLDER_SIZE, LINKS | SPACE | SIZE, EXTENDED_FLAGS]
 /// A list of a folder can also say what went wrong with an entry, right after what it returns.
-priv const WANTED_OF_ENTRIES: [u32; 6] = [5, 0xa2079e0b, 0, 0x24, 0x205, 0x200]
-/// Do not follow a link, leave room for what is missing, and take the last set for more about all files.
-priv const HOW: u64 = 0x1 | 0x8 | 0x20
+priv const WANTED_OF_ENTRIES: [u32; 6] = [5, RETURNED | ENTRY_ERROR | COMMON, 0, MOUNTED | FOLDER_SIZE, LINKS | SPACE | SIZE, EXTENDED_FLAGS]
+priv const NO_FOLLOW: u64 = 0x1
+priv const ROOM_FOR_MISSING: u64 = 0x8
+priv const WITH_EXTENDED: u64 = 0x20
 priv const AT_FACTS: u64 = 24
 priv const AT_ENTRY_FACTS: u64 = 28
 priv const FACTS_SIZE: u64 = 132
@@ -44,20 +55,19 @@ priv const NO_TAGS: u64 = 2
 const HERE: i32 = -2
 const AT_NO_FOLLOW: i32 = 0x20
 
-/// A file by its name in the open folder `at`, or by a whole path if that is `HERE`. Both end with a zero.
 struct Place { at: i32 = HERE, name: std.bytes.Bytes }
 
 fn whole(path: str) -> Place { Place { name: ended(path) } }
 
 fn look_at(p: Place) -> Facts needs { Mac } fails { std.os.Errno } {
     let b: [u8; 1100] = [0; 1100]
-    let _ = Mac.about(p.at, p.name.view_of(), WANTED, mut b, HOW)?
+    let _ = Mac.about(p.at, p.name.view_of(), WANTED, mut b, NO_FOLLOW | ROOM_FOR_MISSING | WITH_EXTENDED)?
     read_facts(b, AT_FACTS)
 }
 
 fn look_at_open(fd: i32) -> Facts needs { Mac } fails { std.os.Errno } {
     let b: [u8; 1100] = [0; 1100]
-    let _ = Mac.about_open(fd, WANTED, mut b, HOW)?
+    let _ = Mac.about_open(fd, WANTED, mut b, NO_FOLLOW | ROOM_FOR_MISSING | WITH_EXTENDED)?
     read_facts(b, AT_FACTS)
 }
 
@@ -78,36 +88,39 @@ priv fn read_facts(b: [u8], at: u64) -> Facts {
     }
 }
 
-/// An entry of a folder.
 struct Entry {
     name: Vec<u8>
-    /// Nothing if another disk may be there, which these facts are not about.
     facts: Option<Facts>
     file: u64
     mode: u32
 }
 
-priv const LIST_SIZE: u64 = 65536
-/// More entries than this would be somebody who wants to use up our memory.
+const LIST_SIZE: u64 = 65536
 priv const ENTRIES_MAX: u64 = 2000000
 
-/// Everything in an open folder.
 fn list_folder(fd: i32) -> Vec<Entry> needs { Mac } fails { std.os.Errno } {
     let all: Vec<Entry> = []
-    let part = std.bytes.Bytes.zeroed(LIST_SIZE)
+    let room = std.bytes.Bytes.zeroed(LIST_SIZE)
     while all.len() < ENTRIES_MAX {
-        let count = Mac.list(fd, WANTED_OF_ENTRIES, mut part.slice_mut(0, LIST_SIZE), HOW & ~1)?
-        if count <= 0 { break }
-        let at: u64 = 0
-        for _ in 0..count {
-            if at + 4 > LIST_SIZE { break }
-            let size = std.bytes.load_u32_le(part.view_of(), at).to_u64()
-            if size < AT_ENTRY_FACTS + FACTS_SIZE - 8 || size > LIST_SIZE - at { break }
-            if read_entry(part.view_range(at, at + size)) is .Some(e) { all.push(e) }
-            at += size
-        }
+        let some = list_some(fd, mut room)?
+        if some.is_empty() { break }
+        all.append_move(move some)
     }
     all
+}
+
+fn list_some(fd: i32, mut room: std.bytes.Bytes) -> Vec<Entry> needs { Mac } fails { std.os.Errno } {
+    let some: Vec<Entry> = []
+    let count = Mac.list(fd, WANTED_OF_ENTRIES, mut room.slice_mut(0, LIST_SIZE), ROOM_FOR_MISSING | WITH_EXTENDED)?
+    let at: u64 = 0
+    for _ in 0..count {
+        if at + 4 > LIST_SIZE { break }
+        let size = std.bytes.load_u32_le(room.view_of(), at).to_u64()
+        if size < AT_ENTRY_FACTS + FACTS_SIZE - 8 || size > LIST_SIZE - at { break }
+        if read_entry(room.view_range(at, at + size)) is .Some(e) { some.push(e) }
+        at += size
+    }
+    some
 }
 
 priv fn read_entry(b: [u8]) -> Option<Entry> {
@@ -122,7 +135,6 @@ priv fn read_entry(b: [u8]) -> Option<Entry> {
     .Some(Entry { name: b[name..end - 1].to_vec(), file: facts.file, facts: if covered { .None } else { .Some(facts) }, mode })
 }
 
-/// Linux's number for an error of macOS.
 fn to_linux(code: i32) -> i32 {
     match code {
         11 => 35
@@ -143,13 +155,11 @@ fn to_linux(code: i32) -> i32 {
     }
 }
 
-/// Errors have the numbers of macOS until `to_linux`.
 fn errno(code: i32) -> std.os.Errno { std.os.Errno { code } }
 
 const EPERM: i32 = 1
 const ENOENT: i32 = 2
 const EIO: i32 = 5
-/// Reading it would wait for a download, which this thread does not want.
 const EDEADLK: i32 = 11
 const EACCES: i32 = 13
 const EEXIST: i32 = 17
@@ -160,7 +170,6 @@ const ENOSPC: i32 = 28
 const ERANGE: i32 = 34
 const ENOTSUP: i32 = 45
 const ENAMETOOLONG: i32 = 63
-/// The file is gone, while its name may lead to another one.
 const ESTALE: i32 = 70
 const ENOSYS: i32 = 78
 const ENOATTR: i32 = 93

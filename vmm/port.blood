@@ -1,11 +1,8 @@
 namespace supalight.vmm
 
-/// The registers of one virtio device over memory-mapped I/O, its queues and its interrupt line. Every thread that works for the
-/// device has its own handles to them.
 linear struct Port {
     line: u32
     registers: std.sync.Shared<std.sync.Mutex<Registers>>
-    /// Reasons for the interrupt that the guest has not acknowledged.
     pending: std.sync.Shared<std.sync.Mutex<u32>>
     queues: Vec<std.sync.Shared<std.sync.Mutex<Queue>>>
 }
@@ -23,7 +20,6 @@ struct Registers {
     setups: Vec<Setup>
 }
 
-/// What a write to a register asks the device to do.
 @derive(Copy, Eq)
 enum Event { Nothing, Kick { queue: u64 }, Started, Reset }
 
@@ -38,8 +34,7 @@ priv const STATUS: u64 = 0x070
 priv const CONFIG: u64 = 0x100
 priv const DRIVER_OK: u32 = 4
 priv const FEATURES_OK: u32 = 8
-priv const QUEUE_NEWS: u32 = 1
-/// `virt` and `SLVM`
+priv const USED_BUFFERS: u32 = 1
 priv const MAGIC: u32 = 0x74726976
 priv const VENDOR: u32 = 0x4d564c53
 
@@ -108,11 +103,10 @@ priv fn Port.set_status(p: Port, value: u32) -> Event needs { Hypervisor } {
     .Started
 }
 
-/// The line changes only under the lock, so that it never stays low with a reason pending.
 fn Port.interrupt(p: Port) needs { Hypervisor } {
     p.pending.with_mutex { mut raised =>
-        if raised & QUEUE_NEWS == 0 {
-            raised = raised | QUEUE_NEWS
+        if raised & USED_BUFFERS == 0 {
+            raised = raised | USED_BUFFERS
             let _ = Hypervisor.interrupt(p.line, true)
         }
     }
@@ -134,7 +128,6 @@ priv fn Registers.reset(mut r: Registers) {
     for s in mut r.setups { s = Setup {} }
 }
 
-/// Takes the next step of the handshake. True when the guest has just finished it.
 priv fn Registers.advance(mut r: Registers, value: u32) -> bool {
     let before = r.status
     let acceptable = r.accepted & ~r.offered == 0 && r.accepted & VERSION_1 != 0

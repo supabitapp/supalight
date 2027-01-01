@@ -25,8 +25,8 @@ guest/fex
   Copyright (c) 2026 The Vial authors. Names in comments and flags are changed. It builds FEX 2612.1,
   https://github.com/FEX-Emu/FEX, MIT License, Copyright (c) 2019 Ryan Houdek.
 
-vmm/tree.blood, vmm/boot.blood, vmm/cpu.blood, vmm/queue.blood, vmm/port.blood, vmm/disk.blood, vmm/small.blood,
-vmm/hypervisor.blood, vmm/watch.blood, vmm/packet.blood, vmm/streams.blood and vmm/sockets.blood
+vmm/tree.blood, vmm/boot.blood, vmm/cpu.blood, vmm/queue.blood, vmm/port.blood, vmm/disk.blood,
+vmm/inline_devices.blood, vmm/hypervisor.blood, vmm/watch.blood, vmm/packet.blood, vmm/streams.blood and vmm/sockets.blood
   Began as pkg/vmm/{tree,describe,layout,image,trap,power,machine}.blood, pkg/hv/{hv,cpu,machine,watch}.blood and
   pkg/virtio/{queue,device,block,balloon,packet,streams,vsock}.blood of https://github.com/tomanagle/vial at e258b8d, MIT License,
   Copyright (c) 2026 The Vial authors. Cut down and changed here.

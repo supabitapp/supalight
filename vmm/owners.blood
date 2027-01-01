@@ -1,12 +1,9 @@
 namespace supalight.vmm
 
-/// Who a container gave a file to, and rights that its file on the Mac cannot have. The file stays the Mac user's, so an extended
-/// attribute says this.
 @derive(Copy, Eq)
 enum Record { Nobody, Somebody { owner: u32, group: u32, mode: u32 } }
 
 priv const RECORD: [u8; 20] = b"app.supalight.owner\0"
-/// The rights are those of the file itself.
 const SAME_RIGHTS: u32 = 0xffffffff
 priv const RECORD_MAX: u64 = 64
 
@@ -47,5 +44,4 @@ fn write_record(path: std.bytes.Bytes, record: Record) needs { Mac } fails { std
     let _ = Mac.write_attribute(path.view_of(), RECORD, text, 0, 1)?
 }
 
-/// What macOS gets when a container wants these rights. Without the first ones we could not open the file again.
 fn possible_rights(mode: u32, folder: bool) -> u32 { mode & 0o7777 | if folder { 0o700 } else { 0o600 } }

@@ -1,6 +1,5 @@
 namespace supalight.vmm
 
-/// `struct sl_vmm` and its parts, as host/vmm.h has them.
 @repr(C)
 struct Config {
     cpus: u32
@@ -29,7 +28,7 @@ struct DiskConfig { path: std.ffi.Ptr<u8>, writable: bool, full_sync: bool }
 @repr(C)
 struct ShareConfig { tag: std.ffi.Ptr<u8>, path: std.ffi.Ptr<u8> }
 
-/// A trap makes an exported function answer 0, which means success here. So another one does the work, for which it means failure.
+/// A trap makes an exported function return 0, which means success here. So another one does the work, where it means failure.
 @export("sl_vmm_start")
 fn start_machine(config: Config) -> i32 {
     provide { std.Unsafe, Callback, Mac, Threads } {
@@ -39,7 +38,7 @@ fn start_machine(config: Config) -> i32 {
     }
 }
 
-/// Waits until the guest answers at `port`. Returns -1 if it refuses.
+/// Waits until the guest accepts a connection at `port`, and returns its descriptor, or -1 if the guest refuses.
 @export("sl_vmm_dial")
 fn dial_guest(port: u32) -> i32 { provide { Threads } { Threads.dial(port) - 1 } }
 
@@ -106,7 +105,7 @@ priv fn build(config: Config, disks: [DiskPlan], shares: [SharePlan]) needs { Ma
     }
     for share in shares {
         let facts = look_at(whole(share.path)) catch { e => fail problem("look at ${share.path}", e.code) }
-        machine.shares.push(Share { slot: devices.len(), root: machine.folders.nodes.enter(facts, 0, b"", ALWAYS) })
+        machine.shares.push(Share { slot: devices.len(), root: machine.folders.nodes.enter(facts, 0, b"", NEVER_FORGOTTEN) })
         models.push(share_model(share.tag, config.cpus))
         devices.push(.Share { n: machine.shares.len() - 1 })
     }
@@ -126,7 +125,6 @@ priv fn build(config: Config, disks: [DiskPlan], shares: [SharePlan]) needs { Ma
 
 priv const DISK_THREADS: u64 = 4
 
-/// A text of C. What is not UTF-8 in it would not survive, and no path or command line of ours has any.
 priv fn text_at(place: std.ffi.Ptr<u8>) -> str needs { Mac } {
     let size = Mac.length(place.raw())
     let text = std.bytes.Bytes.zeroed(size)

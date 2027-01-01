@@ -79,9 +79,9 @@ test "the guest rings again when it adds to requests that were too few" {
         let q = Queue { memory: g.memory }
         q.open(g.setup, true)
         let _ = g.ask(b"one", 0)
-        assert !q.listen_for_more()
+        assert !q.listen_for_more_and_recheck()
         assert std.bytes.load_u16_le(g.get(g.setup.used + 4 + 8 * 8, 2), 0) == 1
         let _ = g.ask(b"two", 0)
-        assert q.listen()
+        assert q.listen_and_recheck()
     }
 }

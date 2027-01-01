@@ -16,7 +16,6 @@ priv const DEVICE_LINE: u32 = 16
 
 fn line_of(slot: u64) -> u32 { FIRST_LINE + DEVICE_LINE + slot.to_u32() }
 
-/// Where a CPU starts, and what it finds in its first register.
 @derive(Copy)
 struct Start { entry: u64, context: u64 }
 
@@ -161,7 +160,6 @@ priv fn describe_cpus(mut t: Tree, cpus: u32) {
 
 priv const CLOCK_IDENTITY: [u32; 8] = [0x31, 0x10, 0x04, 0x00, 0x0d, 0xf0, 0x05, 0xb1]
 
-/// A PL031 clock that only tells the time.
 fn read_clock(offset: u64) -> u32 needs { Mac } {
     match offset {
         0x000 => (Mac.clock(CLOCK_REALTIME) / 1000000000).to_u32()

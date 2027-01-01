@@ -1,6 +1,5 @@
 namespace supalight.vmm
 
-/// The header of everything that crosses the guest's vsock.
 @derive(Copy, Eq)
 struct Packet {
     source: u64 = HOST
@@ -11,7 +10,6 @@ struct Packet {
     kind: u16 = STREAM
     op: u16
     flags: u32 = 0
-    /// How much the sender has room for, and how much it has passed on in all.
     window: u32 = 0
     consumed: u32 = 0
 }

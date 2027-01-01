@@ -1,13 +1,10 @@
 namespace supalight.vmm
 
-/// Everything that the threads of the machine share, through handles of their own. A thread changes something only under the
-/// `Mutex` around it, or when it is an atomic number. The memory, the files and what the devices are never change.
 linear struct Machine {
     memory: Memory
     owner: Owner
     fate: std.sync.Shared<Fate>
     cpus: std.sync.Shared<Cpus>
-    /// By slot, like `devices`.
     ports: Vec<Port>
     devices: Vec<Device>
     console: i32
@@ -17,11 +14,9 @@ linear struct Machine {
     shares: Vec<Share>
     folders: Folders
     crew: std.sync.Shared<std.sync.Mutex<Crew>>
-    /// Rung for a clerk who is free.
     calls: std.sync.Shared<Bell>
 }
 
-/// What the program that started us wants to hear.
 @derive(Copy)
 struct Owner { context: u64, arrived: u64, stopped: u64 }
 
@@ -30,7 +25,6 @@ struct Cpus {
     created: std.sync.Barrier
 }
 
-/// How the machine ends. Only the first reason counts.
 struct Fate {
     stopping: std.sync.Atomic<bool>
     status: std.sync.Atomic<i32>
@@ -45,7 +39,6 @@ const RESTARTED: i32 = 3
 @derive(Copy)
 enum Device { Console, Entropy, Balloon, Exchange, Network, Disk { n: u64 }, Share { n: u64 } }
 
-/// What one thread does.
 @derive(Copy, Show)
 enum Part { Cpu { n: u64 }, Disk { n: u64, worker: u64 }, Exchange, Network, Clerk, Keeper }
 
@@ -76,7 +69,6 @@ fn Machine.share(m: Machine) -> Machine {
 
 fn Machine.is_stopping(m: Machine) -> bool { m.fate.with { f => f.stopping.load(.SeqCst) } }
 
-/// Has every CPU leave the guest. The last one tells the owner.
 fn Machine.stop(m: Machine, status: i32) needs { Hypervisor } {
     m.fate.with { f =>
         let _ = f.status.compare_exchange(UNDECIDED, status, .SeqCst, .SeqCst)
@@ -102,7 +94,6 @@ fn Machine.write_device(m: Machine, at: u64, value: u64, mut desk: Desk) needs {
     }
 }
 
-/// The guest has something in a queue. What takes no time happens right here.
 priv fn Machine.kick(m: Machine, slot: u64, queue: u64, mut desk: Desk) needs { Mac, Hypervisor, Threads } fails { Problem } {
     match m.devices[slot] {
         .Console => m.ports[slot].print(queue, m.console)
@@ -115,7 +106,6 @@ priv fn Machine.kick(m: Machine, slot: u64, queue: u64, mut desk: Desk) needs { 
     }
 }
 
-/// Returns once no thread uses memory that it got from the device's queues before the reset.
 priv fn Machine.settle(m: Machine, slot: u64) needs { Mac } {
     match m.devices[slot] {
         .Disk { n } => while m.disks[n].is_busy() && !m.is_stopping() { let _ = Mac.sleep(100) }
