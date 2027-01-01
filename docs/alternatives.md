@@ -12,3 +12,13 @@
 - [Orchard](https://github.com/andrew-waters/orchard)
 - [Podman Desktop](https://github.com/podman-desktop/podman-desktop)
 - [Rancher Desktop](https://github.com/rancher-sandbox/rancher-desktop)
+
+## Hypervisors written in Blood
+
+These run Linux or Android on Apple silicon through Hypervisor.framework. Read them before you write our own. All five are under the MIT License.
+
+- [boxcrane](https://github.com/ZNZ-systems/boxcrane) runs Linux VMs and containers. `engine/hv` holds the hypervisor and returns freed memory to the Mac.
+- [Vial](https://github.com/tomanagle/vial) runs Docker containers. `pkg/hv`, `pkg/vmm` and `pkg/virtio` hold the hypervisor, and `pkg/sharefs` serves shared folders.
+- [BloodVM](https://github.com/Deepam02/bloodvm) runs small VMs on Linux and macOS. `host` shows how to share memory with a guest safely.
+- [flick](https://github.com/Rohithgilla12/flick) runs each command of an image in its own VM.
+- [bloodsim](https://github.com/icantcodefyi/bloodsim) runs Android, and saves and restores the whole machine.
