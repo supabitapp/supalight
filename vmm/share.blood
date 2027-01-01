@@ -125,7 +125,7 @@ priv fn Folders.answer_at_once(f: Folders, mut d: Desk, share: Share) -> u64 nee
 
 /// Carries out a request, and returns how much it wrote for the guest. `DECLINED` if that would have to wait for a download, and then
 /// nothing has happened.
-priv fn Folders.finish(f: Folders, r: Request, content: [Span], writable: [Span], mut reply: std.bytes.Bytes) -> u64 needs { Mac } {
+fn Folders.finish(f: Folders, r: Request, content: [Span], writable: [Span], mut reply: std.bytes.Bytes) -> u64 needs { Mac } {
     if r.kind is FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT {
         if r.kind != FUSE_INTERRUPT { f.forget(r) }
         return 0

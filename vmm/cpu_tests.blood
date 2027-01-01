@@ -1,0 +1,28 @@
+namespace supalight.vmm
+
+test "a load fills its register as the instruction wants it" {
+    assert extend(0x1ff, 1, false, true) == 0xff
+    assert extend(0xff, 1, true, true) == 0xffffffffffffffff
+    assert extend(0x8000, 2, true, false) == 0xffff8000
+    assert extend(0x7f, 1, true, true) == 0x7f
+    assert extend(0xffffffff12345678, 4, false, false) == 0x12345678
+}
+
+test "a trap says which register it is about" {
+    assert Trap.parse(0x24 << 26 | 1 << 24 | 2 << 22 | 5 << 16 | 1 << 6) == .Store { size: 4, register: 5 }
+    assert Trap.parse(0x24 << 26 | 1 << 24 | 3 << 22 | 31 << 16 | 1 << 15) == .Load { size: 8, register: 31, extended: false, wide: true }
+    assert Trap.parse(0x24 << 26) == .Other { class: 0x24 }
+    assert Trap.parse(0x16 << 26) == .Hypercall
+}
+
+test "every CPU has a name that leads back to it" {
+    for n in 0u32..64 { assert cpu_at(affinity(n).to_u64(), 64) == .Some(n.to_u64()) }
+    assert cpu_at(4, 4) is .None && cpu_at(16, 64) is .None && cpu_at(1 << 32, 64) is .None
+}
+
+test "the first status decides how a machine ends" {
+    let f = Fate.new(1)
+    assert f.status.compare_exchange(UNDECIDED, 0, .SeqCst, .SeqCst).1
+    assert !f.status.compare_exchange(UNDECIDED, FAILED, .SeqCst, .SeqCst).1
+    assert f.status.load(.SeqCst) == 0
+}

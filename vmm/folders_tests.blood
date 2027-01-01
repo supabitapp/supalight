@@ -1,0 +1,188 @@
+namespace supalight.vmm
+
+/// A shared folder, and what a guest gets when it asks there.
+linear struct Shop { folders: Folders, path: str, root: u64, place: Span }
+
+priv fn Shop.open() -> Shop needs { Mac, std.sys.Env, std.sys.Fs } fails { Problem, std.os.Errno, std.sys.IoError } {
+    let path = std.sys.Fs.resolve(std.r#test.TempDir.with_prefix("share")?.keep())?
+    let facts = look_at(ended(path))?
+    let place = Span { at: scratch(0x10000)?, len: 0x10000 }
+    let folders = Folders.new(facts.device, 0, false)?
+    Shop { root: folders.nodes.enter(facts, ended(path), ALWAYS), folders: move folders, path, place }
+}
+
+priv fn Shop.close(move s: Shop) needs { std.sys.Fs } {
+    let Shop { folders, path, .. } = move s
+    folders.release()
+    let _ = (try std.sys.Fs.remove_tree(path)).ok()
+}
+
+/// The error that Linux gets, and what follows the head of the reply.
+priv fn Shop.ask(s: Shop, kind: u32, node: u64, body: std.bytes.Bytes, content: [u8] = b"") -> (i32, Vec<u8>) needs { Mac } {
+    let request = Request { kind, unique: 77, node, root: s.root, body: body.clone() }
+    let from = Span { at: s.place.at + 0x8000, len: content.len() }
+    write_bytes(from, content)
+    let room = if kind == FUSE_READ { REPLY_HEAD + request.u32_at(16).to_u64() } else { 0x8000 }
+    let reply = std.bytes.Bytes.new()
+    let size = s.folders.finish(request, [from], [Span { at: s.place.at, len: room }], mut reply)
+    if size == 0 { return (0, []) }
+    let got = std.bytes.Bytes.zeroed(size)
+    read_bytes(Span { at: s.place.at, len: size }, mut got.slice_mut(0, size))
+    assert got.len() == std.bytes.load_u32_le(got.view_of(), 0).to_u64() && std.bytes.load_u64_le(got.view_of(), 8) == 77
+    (-std.bytes.load_u32_le(got.view_of(), 4).cast_signed(), got.view_range(16, size).to_vec())
+}
+
+priv fn words(numbers: [u32], name: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for n in numbers { b.push_u32_le(n) }
+    b.push_str(name)
+    b.push_byte(0)
+    b
+}
+
+priv fn Shop.create(s: Shop, name: str, mode: u32) -> u64 needs { Mac } {
+    let (code, entry) = s.ask(FUSE_CREATE, s.root, words([0o102, mode, 0, 0], name))
+    assert code == 0
+    std.bytes.load_u64_le(entry, 0)
+}
+
+priv fn transfer(size: u64) -> std.bytes.Bytes { words([0, 0, 0, 0, size.to_u32(), 0, 0, 0, 0, 0], "") }
+
+/// What a reply about a file says from its 88 bytes at `at`: mode, owner and flags.
+priv fn shown(b: [u8], at: u64) -> (u32, u32, u32) { (std.bytes.load_u32_le(b, at + 60), std.bytes.load_u32_le(b, at + 68), std.bytes.load_u32_le(b, at + 84)) }
+
+priv fn settings(what: u32, mode: u32, owner: u32) -> std.bytes.Bytes {
+    words([what, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, mode, 0, owner, owner], "")
+}
+
+test "a guest makes, writes, reads and loses a file" {
+    provide { Mac, std.sys.Host } {
+        let s = Shop.open()?
+        defer s.close()
+        let node = s.create("file", 0o640)
+        assert s.ask(FUSE_WRITE, node, transfer(5), b"hello").0 == 0
+        assert std.sys.Fs.read_text("${s.path}/file")? == "hello"
+        assert s.ask(FUSE_READ, node, transfer(100)) == (0, b"hello".to_vec())
+
+        // A program that still has it open goes on with it after it is deleted.
+        assert s.ask(FUSE_UNLINK, s.root, words([], "file")).0 == 0
+        assert !std.sys.Fs.exists("${s.path}/file")?
+        assert s.ask(FUSE_READ, node, transfer(100)) == (0, b"hello".to_vec())
+        assert s.ask(FUSE_GETATTR, node, words([0, 0, 0, 0], "")).0 == 0
+        s.folders.nodes.forget(node, 1)
+        assert s.ask(FUSE_READ, node, transfer(100)).0 == 116
+    }
+}
+
+test "a guest gets nowhere outside the folder" {
+    provide { Mac, std.sys.Host } {
+        let s = Shop.open()?
+        defer s.close()
+        for name in ["..", ".", "", "a/b", "../etc"] { assert s.ask(FUSE_LOOKUP, s.root, words([], name)).0 == 22 }
+        assert s.ask(FUSE_LOOKUP, s.root, words([], "x" .repeat(256))).0 == 36
+        // The Mac has a file 2 on this disk, but nobody told the guest.
+        for node in [2u64, 99, std.u64.MAX] {
+            assert s.ask(FUSE_GETATTR, node, words([0, 0, 0, 0], "")).0 == 116
+            assert s.ask(FUSE_LOOKUP, node, words([], "etc")).0 == 116
+            assert s.ask(FUSE_READ, node, transfer(10)).0 == 116
+        }
+        // A link is the guest's to follow.
+        assert s.ask(FUSE_SYMLINK, s.root, words([], "link\0/etc/passwd")).0 == 0
+        assert s.ask(FUSE_CREATE, s.root, words([2, 0o600, 0, 0], "link")).0 == 40
+    }
+}
+
+test "a request without all it should have is refused" {
+    provide { Mac, std.sys.Host } {
+        let s = Shop.open()?
+        defer s.close()
+        let none = std.bytes.Bytes.new()
+        let node = s.create("file", 0o600)
+        for kind in [FUSE_LOOKUP, FUSE_MKDIR, FUSE_RENAME, FUSE_RENAME2, FUSE_LINK, FUSE_CREATE, FUSE_SYMLINK, FUSE_SETXATTR, FUSE_INIT] {
+            assert s.ask(kind, s.root, none).0 == 22
+        }
+        // It says that there is more to write than there is.
+        assert s.ask(FUSE_WRITE, node, transfer(50), b"hello").0 == 22
+        assert s.ask(1000, s.root, none).0 == 38
+        assert s.ask(FUSE_BATCH_FORGET, 0, words([0xffffffff, 0], "")) == (0, [])
+    }
+}
+
+test "the guest hears who changed a file last" {
+    provide { Mac, std.sys.Host } {
+        let s = Shop.open()?
+        defer s.close()
+        let node = s.create("file", 0o600)
+        let _ = s.ask(FUSE_WRITE, node, transfer(5), b"guest")
+        let found = s.ask(FUSE_LOOKUP, s.root, words([], "file")).1
+        assert shown(found, 40).2 & (UNTOUCHED_BY_MAC | LAST_CHANGED_BY_GUEST) == UNTOUCHED_BY_MAC | LAST_CHANGED_BY_GUEST
+        std.sys.Fs.write("${s.path}/file", b"the Mac".to_vec())?
+        let changed = s.ask(FUSE_LOOKUP, s.root, words([], "file")).1
+        assert shown(changed, 40).2 & (UNTOUCHED_BY_MAC | LAST_CHANGED_BY_GUEST) == 0
+        let again = s.ask(FUSE_LOOKUP, s.root, words([], "file")).1
+        assert shown(again, 40).2 & (UNTOUCHED_BY_MAC | LAST_CHANGED_BY_GUEST) == UNTOUCHED_BY_MAC
+    }
+}
+
+test "owners and rights that the Mac cannot have are kept with the file" {
+    provide { Mac, std.sys.Host } {
+        let s = Shop.open()?
+        defer s.close()
+        let node = s.create("file", 0o644)
+        let given = s.ask(FUSE_SETATTR, node, settings(SET_OWNER | SET_GROUP, 0, 999)).1
+        assert shown(given, 16) == (0o100644, 999, LAST_CHANGED_BY_GUEST | UNTOUCHED_BY_MAC) || shown(given, 16).1 == 999
+        let locked = s.ask(FUSE_SETATTR, node, settings(SET_MODE, 0, 0)).1
+        assert shown(locked, 16).0 == 0o100000 && shown(locked, 16).1 == 999
+        // Whoever may read everything in the guest still can.
+        s.folders.nodes.rest()
+        s.folders.nodes.rest()
+        assert s.ask(FUSE_READ, node, transfer(1)).0 == 0
+        let back = s.ask(FUSE_SETATTR, node, settings(SET_MODE | SET_OWNER | SET_GROUP, 0o600, 0)).1
+        assert shown(back, 16).0 == 0o100600 && shown(back, 16).2 & OWNED_BY_CALLER != 0
+        assert read_record(ended("${s.path}/file")) == .Nobody
+    }
+}
+
+test "a listing stays what it was while the folder changes" {
+    provide { Mac, std.sys.Host } {
+        let s = Shop.open()?
+        defer s.close()
+        for n in 0..50 { std.sys.Fs.write("${s.path}/file-$n", [])? }
+        let handle = std.bytes.load_u64_le(s.ask(FUSE_OPENDIR, s.root, words([0, 0], "")).1, 0)
+        let seen: Set<str> = Set.new()
+        let next: u64 = 0
+        while true {
+            let body = std.bytes.Bytes.new()
+            for n in [handle, next] { body.push_u64_le(n) }
+            body.push_u64_le(400)
+            let lines = s.ask(FUSE_READDIR, s.root, body).1
+            if lines.is_empty() { break }
+            let at: u64 = 0
+            while at < lines.len() {
+                let size = std.bytes.load_u32_le(lines, at + 16).to_u64()
+                assert seen.insert(std.text.from_utf8_lossy(lines[at + 24..at + 24 + size]))
+                next = std.bytes.load_u64_le(lines, at + 8)
+                at += 24 + size + 7 & ~7
+            }
+            std.sys.Fs.remove("${s.path}/file-${seen.len() % 50}")?
+        }
+        assert seen.len() == 52
+    }
+}
+
+test "a record says who a file belongs to" {
+    assert Record.parse(b"1000:50") == .Somebody { owner: 1000, group: 50, mode: SAME_RIGHTS }
+    for record in [Record.Somebody { owner: 1, group: 2, mode: 0o444 }, Record.Somebody { owner: 0, group: 0, mode: 0 }] {
+        let text = record.text()
+        assert Record.parse(text) == record
+    }
+    for text in ["", "1000", "a:b", "1:2:3:4"] { assert Record.parse(std.bytes.of_str(text)) == .Nobody }
+}
+
+test "a name that leads to another computer is known by its folder" {
+    let name = std.bytes.Bytes.new()
+    name.push_str("drive")
+    let m = Mounts { all: [Mount { device: 1, folder: 20, name }], disks: [1] }
+    assert m.reaches((1, 20), .Some(b"drive")) && m.reaches((1, 20), .None)
+    assert !m.reaches((1, 20), .Some(b"other")) && !m.reaches((2, 20), .Some(b"drive"))
+}

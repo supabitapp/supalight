@@ -1,0 +1,107 @@
+namespace supalight.vmm
+
+/// The guest's side of a vsock with two queues, and ours.
+priv struct Line { receives: Guest, sends: Guest, to_guest: Queue, from_guest: Queue, streams: Streams, room: u64 = 0 }
+
+priv fn Line.new() -> Line needs { Mac } fails { Problem } {
+    let memory = new_memory()?
+    let (receives, sends) = (Guest.new(memory, 0), Guest.new(memory, 1))
+    Line { to_guest: receives.queue(), from_guest: sends.queue(), receives, sends, streams: Streams { listen_port: 9 } }
+}
+
+/// Gives us a buffer, has us take a turn, and returns what came in it.
+priv fn Line.hear(mut l: Line) -> Option<(Packet, Vec<u8>)> needs { Mac } {
+    if l.room == 0 { l.room = l.receives.ask(b"", PACKET_HEADER + 1000) }
+    let _ = l.streams.turn(mut l.to_guest, mut l.from_guest)
+    let (count, size) = l.receives.answers()
+    if count == 0 { return .None }
+    let packet = Packet.parse(l.receives.get(l.room, PACKET_HEADER))
+    let data = l.receives.get(l.room + PACKET_HEADER, size.to_u64() - PACKET_HEADER)
+    l.room = 0
+    .Some((packet, data))
+}
+
+priv fn Line.say(mut l: Line, packet: Packet, data: [u8]) needs { Mac } {
+    let b = std.bytes.Bytes.new()
+    Packet { source: GUEST, target: HOST, len: data.len().to_u32(), window: 100000, ..packet }.encode(mut b)
+    b.push_bytes(data)
+    let _ = l.sends.ask(b.view_of(), 0)
+    let _ = l.streams.turn(mut l.to_guest, mut l.from_guest)
+}
+
+priv fn read_some(fd: i32) -> Vec<u8> needs { Mac } {
+    let b: [u8; 100] = [0; 100]
+    b[0..bytes_moved(try Mac.read(fd, mut b)) ?? 0].to_vec()
+}
+
+test "a call from the Mac reaches the guest, and both hear each other" {
+    provide { Mac } {
+        let l = Line.new()?
+        let .Some(pair) = open_pair(SOCK_STREAM) else { assert false; return }
+        l.streams.call(pair.ours, 7)
+        let .Some((call, _)) = l.hear() else { assert false; return }
+        assert call.op == OP_REQUEST && call.target_port == 7
+        let reply = Packet { source_port: 7, target_port: call.source_port, op: OP_RESPONSE }
+        l.say(reply, b"")
+        assert read_some(pair.theirs).view_of() == ACCEPTED
+
+        let _ = Mac.write(pair.theirs, b"question")?
+        l.streams.wake(News { token: key_of(call.source_port, 7), readable: true, writable: true, ended: false, value: 0 })
+        let .Some((asked, text)) = l.hear() else { assert false; return }
+        assert asked.op == OP_DATA && text.view_of() == b"question"
+        l.say(Packet { op: OP_DATA, ..reply }, b"answer")
+        assert read_some(pair.theirs).view_of() == b"answer"
+
+        l.say(Packet { op: OP_SHUTDOWN, flags: WONT_SEND | WONT_RECEIVE, ..reply }, b"")
+        let .Some((end, _)) = l.hear() else { assert false; return }
+        assert end.op == OP_RESET && l.streams.closed.len() == 1
+    }
+}
+
+test "the guest may call one port, and gets a refusal at others" {
+    provide { Mac } {
+        let l = Line.new()?
+        l.say(Packet { source_port: 50, target_port: 9, op: OP_REQUEST }, b"")
+        assert l.streams.arrived.len() == 1
+        let .Some((yes, _)) = l.hear() else { assert false; return }
+        assert yes.op == OP_RESPONSE && yes.target_port == 50
+        l.say(Packet { source_port: 51, target_port: 10, op: OP_REQUEST }, b"")
+        let .Some((no, _)) = l.hear() else { assert false; return }
+        assert no.op == OP_RESET && no.target_port == 51 && l.streams.arrived.len() == 1
+    }
+}
+
+test "what a socket has no room for waits, and the guest may not send more than it was told" {
+    provide { Mac } {
+        let l = Line.new()?
+        let from = Packet { source_port: 50, target_port: 9, op: OP_REQUEST }
+        l.say(from, b"")
+        let .Some(_) = l.hear() else { assert false; return }
+        let data = Vec.filled(4000, 1u8)
+        let sent: u64 = 0
+        let reset = false
+        while sent < 4000000 && !reset {
+            l.say(Packet { op: OP_DATA, ..from }, data)
+            sent += 4000
+            while l.hear() is .Some((news, _)) { if news.op == OP_RESET { reset = true } }
+        }
+        assert reset && sent > WINDOW.to_u64()
+    }
+}
+
+test "garbage from the guest ends a connection or nothing at all" {
+    provide { Mac } {
+        let l = Line.new()?
+        let from = Packet { source_port: 50, target_port: 9, op: OP_REQUEST }
+        l.say(from, b"")
+        let .Some(_) = l.hear() else { assert false; return }
+        let _ = l.sends.ask(b"short", 0)
+        assert l.hear() is .None
+        l.say(Packet { op: 99, ..from }, b"")
+        let .Some((end, _)) = l.hear() else { assert false; return }
+        assert end.op == OP_RESET
+        l.say(Packet { op: OP_DATA, ..from }, b"late")
+        let .Some((again, _)) = l.hear() else { assert false; return }
+        assert again.op == OP_RESET
+    }
+}

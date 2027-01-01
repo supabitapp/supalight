@@ -74,6 +74,13 @@ fn Nodes.share(n: Nodes) -> Nodes {
     Nodes { main: n.main, keeper: n.keeper, parts: move parts, others: n.others.share(), descriptors: n.descriptors.share() }
 }
 
+fn Nodes.release(move n: Nodes) {
+    let Nodes { parts, others, descriptors, .. } = move n
+    parts.drain_with { move p => p.release_mutex() }
+    others.release_mutex()
+    descriptors.release()
+}
+
 /// Files of a folder often have numbers in a row, and should not meet in one part.
 priv fn part_of(number: u64) -> u64 { (number ^ number >> 6) % PARTS }
 

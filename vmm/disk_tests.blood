@@ -1,0 +1,54 @@
+namespace supalight.vmm
+
+priv fn header(kind: u32, sector: u64, data: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(kind)
+    b.push_u32_le(0)
+    b.push_u64_le(sector)
+    b.push_bytes(data)
+    b
+}
+
+/// Sends one request, and returns its status and what the guest got.
+priv fn Disk.ask(d: Disk, mut g: Guest, mut q: Queue, request: std.bytes.Bytes, room: u64) -> (u8, Vec<u8>) needs { Mac } {
+    let at = g.ask(request.view_of(), room + 1)
+    let chain = Chain {}
+    assert q.pop(mut chain)
+    let _ = d.answer(mut chain)
+    (g.get(at + room, 1)[0], g.get(at, room))
+}
+
+test "a disk reads what it wrote, and nothing beyond its end" {
+    provide { Mac, std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("disk")?.keep()
+        defer { let _ = (try std.sys.Fs.remove_tree(folder)).ok() }
+        let path = "$folder/disk"
+        std.sys.Fs.write(path, std.bytes.Bytes.zeroed(8192).into_vec())?
+        let g = Guest.new(new_memory()?, 0)
+        let q = g.queue()
+        let d = Disk.open(0, DiskPlan { path: path.clone(), writable: true, full_sync: false })?
+        defer d.release()
+        let data = Vec.filled(512, 7u8)
+        assert d.ask(mut g, mut q, header(1, 3, data), 0).0 == 0
+        assert d.ask(mut g, mut q, header(0, 3, b""), 512) == (0, data.clone())
+        assert std.sys.Fs.read(path)?[3 * 512] == 7
+        assert d.ask(mut g, mut q, header(4, 0, b""), 0).0 == 0
+        assert d.ask(mut g, mut q, header(0, 16, b""), 512).0 == 1
+
+        let _ = d.ask(mut g, mut q, header(1, 4, data), 0)
+        let part = std.bytes.Bytes.new()
+        part.push_u64_le(3)
+        part.push_u64_le(1)
+        assert d.ask(mut g, mut q, header(13, 0, part.view_of()), 0).0 == 0
+        assert d.ask(mut g, mut q, header(0, 3, b""), 512) == (0, Vec.filled(512, 0u8))
+        assert d.ask(mut g, mut q, header(0, 4, b""), 512) == (0, data.clone())
+        part.put_u64_le(0, 16)
+        assert d.ask(mut g, mut q, header(13, 0, part.view_of()), 0).0 == 1
+        assert d.ask(mut g, mut q, header(1, std.u64.MAX, data), 0).0 == 1
+        assert d.ask(mut g, mut q, header(0, 0, b""), 100).0 == 1
+        assert d.ask(mut g, mut q, header(99, 0, b""), 0).0 == 2
+        let fixed = Disk.open(0, DiskPlan { path, writable: false, full_sync: false })?
+        defer fixed.release()
+        assert fixed.ask(mut g, mut q, header(1, 0, data), 0).0 == 1
+    }
+}

@@ -180,7 +180,7 @@ priv enum Trap {
     Other { class: u32 }
 }
 
-priv fn Trap.parse(syndrome: u64) -> Trap {
+fn Trap.parse(syndrome: u64) -> Trap {
     let class = (syndrome >> 26 & 0x3f).to_u32()
     match class {
         0x01 => .Skipped

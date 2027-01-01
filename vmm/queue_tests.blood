@@ -1,0 +1,87 @@
+namespace supalight.vmm
+
+test "memory outside the guest is never found" {
+    let m = Memory { host: 0x7000000000, size: BLOCK }
+    assert m.find(RAM, BLOCK) is .Some(_)
+    assert m.find(RAM + BLOCK, 0) is .Some(_)
+    for (at, len) in [(RAM - 1, 1u64), (RAM, BLOCK + 1), (RAM + BLOCK, 1), (0, 1), (std.u64.MAX, 2), (RAM + 8, std.u64.MAX)] {
+        assert m.find(at, len) is .None
+    }
+}
+
+test "a request has its spans in order, and neighbours are joined" {
+    provide { Mac } {
+        let g = Guest.new(new_memory()?, 0)
+        let q = g.queue()
+        let chain = Chain {}
+        assert !q.pop(mut chain)
+        g.describe(3, BUFFERS_AT, 16, 1, 1)
+        g.describe(1, BUFFERS_AT + 16, 32, 1, 2)
+        g.describe(2, BUFFERS_AT + 4096, 8, 2, 0)
+        g.offer(3)
+        assert q.pop(mut chain)
+        assert chain.head == 3 && chain.readable.len() == 1 && chain.readable[0].len == 48
+        assert chain.writable.len() == 1 && chain.writable[0].len == 8
+        q.push(3, 5)
+        assert g.answers() == (1, 5)
+        assert q.should_interrupt() && !q.should_interrupt()
+    }
+}
+
+test "a table of its own can describe a request" {
+    provide { Mac } {
+        let g = Guest.new(new_memory()?, 0)
+        let q = g.queue()
+        let table = Guest { setup: Setup { descriptors: BUFFERS_AT, ..g.setup }, ..Guest.new(g.memory, 0) }
+        table.describe(0, BUFFERS_AT + 4096, 8, 1, 1)
+        table.describe(1, BUFFERS_AT + 8192, 8, 2, 0)
+        g.describe(0, BUFFERS_AT, 32, 4, 0)
+        g.offer(0)
+        let chain = Chain {}
+        assert q.pop(mut chain) && chain.readable.len() == 1 && chain.writable.len() == 1
+    }
+}
+
+test "a request that makes no sense has no spans" {
+    provide { Mac } {
+        let chain = Chain {}
+        // A loop, memory that is not there, a descriptor that is not there, and a table inside a table.
+        for (at, len, flags, next) in [
+            (BUFFERS_AT, 16u64, 1u16, 0u16), (RAM + BLOCK, 16, 0, 0), (BUFFERS_AT, 0xffffffff, 2, 0), (BUFFERS_AT, 16, 1, 8), (BUFFERS_AT, 24, 4, 0)
+            (BUFFERS_AT, 16, 5, 0)
+        ] {
+            let g = Guest.new(new_memory()?, 0)
+            let q = g.queue()
+            g.describe(0, at, len, flags, next)
+            g.offer(0)
+            assert q.pop(mut chain) && chain.readable.is_empty() && chain.writable.is_empty()
+        }
+    }
+}
+
+test "a queue outside the guest's memory stays closed" {
+    provide { Mac } {
+        let g = Guest.new(new_memory()?, 0)
+        for setup in [
+            Setup { used: RAM + BLOCK - 8, ..g.setup }, Setup { available: 0, ..g.setup }, Setup { descriptors: std.u64.MAX - 7, ..g.setup }
+            Setup { size: 7, ..g.setup }, Setup { ready: false, ..g.setup }
+        ] {
+            let q = Queue { memory: g.memory }
+            q.open(setup, false)
+            assert q.size == 0 && !q.has_request()
+        }
+    }
+}
+
+test "the guest rings again when it adds to requests that were too few" {
+    provide { Mac } {
+        let g = Guest.new(new_memory()?, 0)
+        let q = Queue { memory: g.memory }
+        q.open(g.setup, true)
+        let _ = g.ask(b"one", 0)
+        assert !q.listen_for_more()
+        assert std.bytes.load_u16_le(g.get(g.setup.used + 4 + 8 * 8, 2), 0) == 1
+        let _ = g.ask(b"two", 0)
+        assert q.listen()
+    }
+}

@@ -1,0 +1,84 @@
+namespace supalight.vmm
+
+/// The guest's side of a queue, for tests.
+@derive(Copy)
+struct Guest {
+    memory: Memory
+    setup: Setup
+    /// Where the next buffer goes.
+    free: u64
+    added: u16 = 0
+    seen: u16 = 0
+}
+
+priv const TABLE: u64 = RAM
+priv const AVAILABLE: u64 = RAM + 0x1000
+priv const USED: u64 = RAM + 0x2000
+const BUFFERS_AT: u64 = RAM + 0x10000
+
+fn new_memory() -> Memory needs { Mac } fails { Problem } {
+    let m = Memory.reserve(BLOCK)?
+    m.refill(0)?
+    m
+}
+
+fn Guest.new(memory: Memory, at: u64) -> Guest {
+    Guest {
+        memory, free: BUFFERS_AT + at * 0x10000
+        setup: Setup { size: 8, ready: true, descriptors: TABLE + at * 0x4000, available: AVAILABLE + at * 0x4000, used: USED + at * 0x4000 }
+    }
+}
+
+fn Guest.queue(g: Guest) -> Queue {
+    let q = Queue { memory: g.memory }
+    q.open(g.setup, false)
+    q
+}
+
+fn Guest.put(g: Guest, at: u64, data: [u8]) needs { Mac } { if g.memory.find(at, data.len()) is .Some(span) { write_bytes(span, data) } }
+
+fn Guest.get(g: Guest, at: u64, len: u64) -> Vec<u8> needs { Mac } {
+    let out = std.bytes.Bytes.zeroed(len)
+    if g.memory.find(at, len) is .Some(span) { read_bytes(span, mut out.slice_mut(0, len)) }
+    out.into_vec()
+}
+
+fn Guest.describe(g: Guest, n: u64, at: u64, len: u64, flags: u16, next: u16) needs { Mac } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(at)
+    b.push_u32_le(len.to_u32())
+    b.push_u16_le(flags)
+    b.push_u16_le(next)
+    g.put(g.setup.descriptors + n * 16, b.view_of())
+}
+
+/// Offers the chain that starts at descriptor `head`.
+fn Guest.offer(mut g: Guest, head: u16) needs { Mac } {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(head)
+    g.put(g.setup.available + 4 + (g.added % g.setup.size).to_u64() * 2, b.view_of())
+    g.added = g.added.wrapping_add(1)
+    b.clear()
+    b.push_u16_le(g.added)
+    g.put(g.setup.available + 2, b.view_of())
+}
+
+/// Offers a request of one buffer with `data` and one of `room` bytes, and returns where the second one is.
+fn Guest.ask(mut g: Guest, data: [u8], room: u64) -> u64 needs { Mac } {
+    let n = (g.added % 4).to_u64() * 2
+    let at = g.free + n * 0x1000
+    g.put(at, data)
+    g.describe(n, at, data.len(), if room > 0 { 1 } else { 0 }, n.to_u16() + 1)
+    g.describe(n + 1, at + 0x1000, room, 2, 0)
+    g.offer(n.to_u16())
+    at + 0x1000
+}
+
+/// How many requests came back since the last call, and how much was written for the last one.
+fn Guest.answers(mut g: Guest) -> (u16, u32) needs { Mac } {
+    let index = std.bytes.load_u16_le(g.get(g.setup.used + 2, 2), 0)
+    let count = index.wrapping_sub(g.seen)
+    g.seen = index
+    let last = (index.wrapping_sub(1) % g.setup.size).to_u64()
+    (count, std.bytes.load_u32_le(g.get(g.setup.used + 4 + last * 8 + 4, 4), 0))
+}

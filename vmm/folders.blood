@@ -41,6 +41,13 @@ fn Folders.share(f: Folders) -> Folders {
     }
 }
 
+fn Folders.release(move f: Folders) {
+    let Folders { nodes, listings, mounts, .. } = move f
+    nodes.release()
+    listings.release_mutex()
+    mounts.release_mutex()
+}
+
 /// Folders that macOS asks the user about before we may look inside. That call returns when they have answered.
 priv const ASKED_ABOUT: [str; 8] = [
     "Desktop", "Documents", "Downloads", "Mobile Documents", "CloudStorage", "Containers", "Group Containers", "Photos Library.photoslibrary"

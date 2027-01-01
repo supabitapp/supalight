@@ -7,6 +7,8 @@ linear struct Disk {
     sectors: u64
     writable: bool
     full_sync: bool
+    /// `ZEROS` bytes that are all zero.
+    zeros: u64
     workers: std.sync.Shared<Workers>
 }
 
@@ -29,12 +31,16 @@ priv const BLOCK_SIZE: u64 = 1 << 6
 priv const FLUSH: u64 = 1 << 9
 priv const TOPOLOGY: u64 = 1 << 10
 priv const DISCARD: u64 = 1 << 13
+priv const WRITE_ZEROES: u64 = 1 << 14
 /// A chain as long as the queue, without the header and the status.
 priv const SEGMENTS_MAX: u32 = 254
-priv const DISCARDS_MAX: u64 = 256
-priv const DISCARD_PART: u64 = 16
+/// Discards and zeroes come as a list of parts of the disk.
+priv const PARTS_MAX: u64 = 256
+priv const PART: u64 = 16
 /// To give less than this back takes macOS longer than it is worth.
 priv const WORTH_GIVING: u64 = 262144
+
+priv const ZEROS: u64 = 65536
 
 priv const LOCK_ALONE: i32 = 2 | 4
 priv const F_PUNCHHOLE: i32 = 99
@@ -46,24 +52,32 @@ fn Disk.open(slot: u64, plan: DiskPlan) -> Disk needs { Mac } fails { Problem } 
     if plan.writable { let _ = Mac.lock(fd, LOCK_ALONE) catch { e => fail problem("another machine uses disk $slot", e.code) } }
     let size = file_size(fd) ?? fail Problem { what: "read the size of disk $slot" }
     let workers = Workers { bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(false), taken: std.sync.Atomic.new(0u64) }
-    Disk { slot, fd, sectors: size / SECTOR, writable: plan.writable, full_sync: plan.full_sync, workers: std.sync.Shared.new(move workers) }
+    Disk { slot, fd, sectors: size / SECTOR, writable: plan.writable, full_sync: plan.full_sync, zeros: scratch(ZEROS)?, workers: std.sync.Shared.new(move workers) }
 }
 
-fn Disk.share(d: Disk) -> Disk { Disk { slot: d.slot, fd: d.fd, sectors: d.sectors, writable: d.writable, full_sync: d.full_sync, workers: d.workers.share() } }
+fn Disk.share(d: Disk) -> Disk { Disk { slot: d.slot, fd: d.fd, sectors: d.sectors, writable: d.writable, full_sync: d.full_sync, zeros: d.zeros, workers: d.workers.share() } }
+
+fn Disk.release(move d: Disk) needs { Mac } {
+    let Disk { fd, workers, .. } = move d
+    let _ = Mac.close(fd)
+    workers.release()
+}
 
 fn Disk.model(d: Disk) -> Model {
-    let config = std.bytes.Bytes.zeroed(60)
+    let config = std.bytes.Bytes.zeroed(64)
     config.put_u64_le(0, d.sectors)
     config.put_u32_le(12, SEGMENTS_MAX)
     config.put_u32_le(20, SECTOR.to_u32())
     config.set(24, 3)
     config.put_u16_le(26, 8)
     config.put_u32_le(36, std.u32.MAX)
-    config.put_u32_le(40, DISCARDS_MAX.to_u32())
+    config.put_u32_le(40, PARTS_MAX.to_u32())
     config.put_u32_le(44, (PAGE / SECTOR).to_u32())
+    config.put_u32_le(48, std.u32.MAX)
+    config.put_u32_le(52, PARTS_MAX.to_u32())
     Model {
         kind: BLOCK_DEVICE, config
-        features: SEGMENTS | BLOCK_SIZE | FLUSH | TOPOLOGY | if d.writable { DISCARD } else { READ_ONLY }
+        features: SEGMENTS | BLOCK_SIZE | FLUSH | TOPOLOGY | if d.writable { DISCARD | WRITE_ZEROES } else { READ_ONLY }
     }
 }
 
@@ -106,7 +120,7 @@ priv fn Disk.take(d: Disk, port: Port, mut chain: Chain) -> bool needs { Mac } {
 }
 
 /// Carries out one request, and returns how much it wrote for the guest.
-priv fn Disk.answer(d: Disk, mut chain: Chain) -> u64 needs { Mac } {
+fn Disk.answer(d: Disk, mut chain: Chain) -> u64 needs { Mac } {
     let count = chain.writable.len()
     if count == 0 { return 0 }
     let last = chain.writable[count - 1]
@@ -133,7 +147,8 @@ priv fn Disk.carry_out(d: Disk, kind: u32, sector: u64, mut chain: Chain) -> Out
         1 => done_if(d.writable && d.holds(sector, total(chain.readable)) && d.move_all(true, sector * SECTOR, mut chain.readable))
         4 => done_if((if d.full_sync { try Mac.control(d.fd, F_FULLFSYNC, 0, 0, 0, 0, 0, 0, [0u64]) } else { try Mac.sync(d.fd) }) is .Ok(_))
         8 => done_if(fill_front(chain.writable, b"supalight\0\0\0\0\0\0\0\0\0\0\0") == 20)
-        11 => done_if(d.writable && d.discard(mut chain))
+        11 => done_if(d.writable && d.empty_parts(mut chain, false))
+        13 => done_if(d.writable && d.empty_parts(mut chain, true))
         _ => .Unknown
     }
 }
@@ -161,18 +176,34 @@ priv fn Disk.move_all(d: Disk, writes: bool, offset: u64, mut spans: Vec<Span>) 
     true
 }
 
-priv fn Disk.discard(d: Disk, mut chain: Chain) -> bool needs { Mac } {
+/// Empties the parts of the disk that a request lists. Unless they have to be `zero`, small pieces may keep what they have.
+priv fn Disk.empty_parts(d: Disk, mut chain: Chain, zero: bool) -> bool needs { Mac } {
     let parts = std.bytes.Bytes.new()
     let size = total(chain.readable)
-    if size > DISCARDS_MAX * DISCARD_PART || size % DISCARD_PART != 0 || !take_front(mut chain.readable, mut parts, size) { return false }
-    for n in 0..size / DISCARD_PART {
-        let sector = std.bytes.load_u64_le(parts.view_of(), n * DISCARD_PART)
-        let count = std.bytes.load_u32_le(parts.view_of(), n * DISCARD_PART + 8).to_u64()
+    if size > PARTS_MAX * PART || size % PART != 0 || !take_front(mut chain.readable, mut parts, size) { return false }
+    for n in 0..size / PART {
+        let sector = std.bytes.load_u64_le(parts.view_of(), n * PART)
+        let count = std.bytes.load_u32_le(parts.view_of(), n * PART + 8).to_u64()
         if !d.holds(sector, count * SECTOR) { return false }
-        let start = (sector * SECTOR + PAGE - 1) / PAGE * PAGE
-        let end = (sector + count) * SECTOR / PAGE * PAGE
-        if end < start + WORTH_GIVING { continue }
-        if (try Mac.control(d.fd, F_PUNCHHOLE, 0, 0, 0, 0, 0, 0, [0u64, start, end - start])) is .Err(_) { return false }
+        let (from, to) = (sector * SECTOR, (sector + count) * SECTOR)
+        // macOS can only take whole pages out of a file, which then reads as zeros there.
+        let (start, end) = ((from + PAGE - 1) / PAGE * PAGE, to / PAGE * PAGE)
+        let taken = end >= start + WORTH_GIVING && (try Mac.control(d.fd, F_PUNCHHOLE, 0, 0, 0, 0, 0, 0, [0u64, start, end - start])) is .Ok(_)
+        if !zero { continue }
+        let rest: [(u64, u64); 2] = if taken { [(from, start), (end, to)] } else { [(from, to), (to, to)] }
+        for (at, stop) in rest { if !d.write_zeros(at, stop) { return false } }
+    }
+    true
+}
+
+priv fn Disk.write_zeros(d: Disk, from: u64, to: u64) -> bool needs { Mac } {
+    let at = from
+    while at < to {
+        let spans: Vec<Span> = []
+        while at + total(spans) < to && spans.len() < SPANS_MAX { spans.push(Span { at: d.zeros, len: std.num.min(ZEROS, to - at - total(spans)) }) }
+        let size = total(spans)
+        if !d.move_all(true, at, mut spans) { return false }
+        at += size
     }
     true
 }
