@@ -2,11 +2,7 @@ namespace supalight.app
 
 priv const LIST_PATH: str = "root/content/list"
 
-priv struct ListStage { s: State, sent: Vec<Msg> = [] }
-
-priv struct ListDesk { scene: ui.Scene<Msg>, stage: ListStage }
-
-priv fn draw_list_stage(stage: ListStage, mut v: ui.View<Msg>) { draw(stage.s, mut v) }
+struct ListDesk { scene: ui.Scene<Msg>, stage: Probe }
 
 priv fn list_node(path: str) -> ui.Id {
     let id = ui.key("window")
@@ -14,8 +10,8 @@ priv fn list_node(path: str) -> ui.Id {
     id
 }
 
-priv fn list_desk(s: State, w: f32, h: f32) -> ListDesk {
-    let d = ListDesk { scene: ui.Scene.open<Msg>(512, w, h), stage: ListStage { s: s.clone() } }
+fn list_desk(s: State, w: f32, h: f32) -> ListDesk {
+    let d = ListDesk { scene: ui.Scene.open<Msg>(512, w, h), stage: Probe { s: s.clone(), sent: [] } }
     d.paint()
     d
 }
@@ -23,7 +19,7 @@ priv fn list_desk(s: State, w: f32, h: f32) -> ListDesk {
 priv fn ListDesk.paint(mut d: ListDesk) {
     let shell = ui.FakeShell {}
     d.scene.invalidate()
-    let _ = d.scene.step_with(d.stage, mut shell, ui.OutlineText {}, draw_list_stage)
+    let _ = d.scene.step_with(d.stage, mut shell, ui.OutlineText {}, paint)
 }
 
 priv fn ListDesk.shows(d: ListDesk, path: str) -> bool { d.scene.rect_of(list_node(path)).is_some() }
@@ -54,7 +50,7 @@ priv fn ListDesk.send(mut d: ListDesk, event: ui.Input, meta: ui.engine.InputMet
     d.paint()
 }
 
-priv fn ListDesk.key(mut d: ListDesk, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+fn ListDesk.key(mut d: ListDesk, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
     d.send(.Key { key, mods }, ui.engine.InputMeta { mods })
 }
 

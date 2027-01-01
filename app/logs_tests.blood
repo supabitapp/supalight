@@ -2,24 +2,7 @@ namespace supalight.app
 
 priv const AT: str = "2026-12-30T23:10:07.123456789Z"
 
-priv struct LogProbe { s: State, sent: Vec<Msg> }
-
-priv fn paint_logs(p: LogProbe, mut v: ui.View<Msg>) { draw(p.s, mut v) }
-
-priv fn note_logs(mut p: LogProbe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    p.sent.push(move msg)
-    move cmds
-}
-
-priv fn sent_by(s: State, event: ui.Input) -> Vec<Msg> {
-    let probe = LogProbe { s: s.clone(), sent: [] }
-    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
-    let shell = ui.FakeShell {}
-    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint_logs)
-    scene.input_with(mut probe, event, paint_logs, note_logs)
-    let LogProbe { sent, .. } = move probe
-    sent
-}
+fn sent_by(s: State, event: ui.Input) -> Vec<Msg> { deliver(s, event, 620.0, 360.0) }
 
 priv fn watching(lines: str) -> State {
     let s = preview.sample(true)
@@ -151,10 +134,10 @@ test "every log control fits the smallest window" {
     let s = watching("$AT one\n")
     search(mut s, "one")
     update_logs(mut s, .Stamps)
-    let probe = LogProbe { s, sent: [] }
+    let probe = Probe { s, sent: [] }
     let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
     let shell = ui.FakeShell {}
-    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint_logs)
+    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
     let tools = ui.key("window").child("root").child("content").child("log-tools")
     let edge: f32 = 188.0
     for key in ["search", "only", "stamps", "wrap", "follow", "copy"] {
@@ -170,17 +153,17 @@ test "every log control fits the smallest window" {
 
 priv fn long_log(count: u64) -> str { std.text.join([if i == 5 { "needle" } else { "line $i" } for i in 0..count], "\n") }
 
-priv fn settle_logs(mut scene: ui.Scene<Msg>, mut p: LogProbe) {
+priv fn settle_logs(mut scene: ui.Scene<Msg>, mut p: Probe) {
     let shell = ui.FakeShell {}
     for _ in 0..4 {
         scene.invalidate()
-        let _ = scene.step_with(p, mut shell, ui.OutlineText {}, paint_logs)
+        let _ = scene.step_with(p, mut shell, ui.OutlineText {}, paint)
         let _ = place_logs(mut scene, mut p.s, 0)
     }
 }
 
-priv fn wheel(mut scene: ui.Scene<Msg>, mut p: LogProbe, dy: f32) {
-    scene.input_with(mut p, .Wheel { x: 400.0, y: 300.0, dy, precise: true }, paint_logs, note_logs)
+priv fn wheel(mut scene: ui.Scene<Msg>, mut p: Probe, dy: f32) {
+    scene.input_with(mut p, .Wheel { x: 400.0, y: 300.0, dy, precise: true }, paint, note)
     let _ = place_logs(mut scene, mut p.s, 0)
     settle_logs(mut scene, mut p)
 }
@@ -188,7 +171,7 @@ priv fn wheel(mut scene: ui.Scene<Msg>, mut p: LogProbe, dy: f32) {
 priv fn bottom(scene: ui.Scene<Msg>) -> f32 { match scene.scroll_range_of(log_scroll_id()) { .Some(range) => range.most, .None => -1.0 } }
 
 test "the log follows new lines until the reader scrolls up, and again from the end" {
-    let p = LogProbe { s: watching(long_log(200)), sent: [] }
+    let p = Probe { s: watching(long_log(200)), sent: [] }
     let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
     settle_logs(mut scene, mut p)
     let end = bottom(scene)
@@ -207,7 +190,7 @@ test "the log follows new lines until the reader scrolls up, and again from the 
 }
 
 test "a paused log at its end stays paused, and turning wrapping off does not pause" {
-    let p = LogProbe { s: watching("${std.text.repeat("wide ", 400)}\n${long_log(100)}"), sent: [] }
+    let p = Probe { s: watching("${std.text.repeat("wide ", 400)}\n${long_log(100)}"), sent: [] }
     let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
     settle_logs(mut scene, mut p)
     let wrapped = bottom(scene)
@@ -220,7 +203,7 @@ test "a paused log at its end stays paused, and turning wrapping off does not pa
 }
 
 test "a match out of view is scrolled into view, and leaving the filter keeps it there" {
-    let p = LogProbe { s: watching(long_log(200)), sent: [] }
+    let p = Probe { s: watching(long_log(200)), sent: [] }
     let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
     settle_logs(mut scene, mut p)
     let row = log_scroll_id().child("pane").child("lines").index(5)
@@ -250,26 +233,11 @@ test "with wrapping off a sideways scroll moves long lines and stops at their en
 }
 
 test "Cmd-F moves the keyboard to the search field and Escape gives it back" {
-    provide { ui.WindowHost } {
-        let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>()
-        defer runner.close()
-        let s = watching("one\n")
-        let focus: Vec<ui.Id> = []
-        for step in 0..12u64 {
-            if step == 3 { update_logs(mut s, .Find) }
-            if step == 8 { update_logs(mut s, .Leave) }
-            let _ = runner.next(
-                mut s,
-                { s, mut shell => shell.window_with(ui.app.MAIN, "Supalight", ui.app.WindowSpec { kind: WINDOW, theme: s.theme() }) },
-                { _, s, mut v => draw(s, mut v) },
-                { mut _s, move _msg, mut _cmds => () },
-            )
-            follow(mut runner, mut s)
-            let .Some(slot) = runner.find_slot(ui.app.MAIN) else { fail std.Malformed { at: step } }
-            let .Some(window) = runner.take_slot(slot) else { fail std.Malformed { at: step } }
-            focus.push(window.session.scene.focused())
-            runner.restore_slot(slot, move window)
-        }
-        assert focus[2].is_none() && focus[7] == log_search_id() && focus[11].is_none()
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+        let d = list_desk(watching("one\n"), 860.0, 560.0)
+        d.key(.Char { ch: 'f' }, ui.Mods { cmd: true })
+        assert d.scene.focused() == log_search_id()
+        d.key(.Escape)
+        assert d.scene.focused().is_none()
     }
 }

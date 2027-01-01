@@ -2,14 +2,11 @@ namespace supalight.app
 
 fn copy_pending(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
     let .Some(text) = std.mem.replace(mut s.clipboard, .None) else { return }
-    let .Some(slot) = runner.find_slot(ui.app.MAIN) else { return }
-    let .Some(window) = runner.take_slot(slot) else { return }
-    let copied = window.sh.clipboard_write(text)
-    runner.restore_slot(slot, move window)
-    if !copied {
-        s.problem = "Could not copy to the clipboard."
-        runner.invalidate(ui.app.MAIN)
-    }
+    let copied = true
+    let _ = runner.with_window(ui.app.MAIN) { mut sh => copied = sh.clipboard_write(text) }
+    if copied { return }
+    s.problem = "Could not copy to the clipboard."
+    runner.invalidate(ui.app.MAIN)
 }
 
 fn State.reset_detail(mut s: State, move open: Option<str>, tab: Tab) {

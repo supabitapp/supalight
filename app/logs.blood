@@ -22,7 +22,6 @@ pub struct LogState {
     scans: u64 = 0
     slide: f32 = 0.0
     reveal: Option<LogReveal> = .None
-    focus: Option<ui.Id> = .None
     typing: bool = false
     copied: Option<i64> = .None
 }
@@ -220,7 +219,7 @@ fn update_logs(mut s: State, move action: LogMsg) {
     match move action {
         .Find => {
             s.log_view.search.select_all()
-            s.log_view.focus = .Some(log_search_id())
+            s.listing.focus = .Some(log_search_id())
         }
         .Search { change } => {
             let before = s.log_view.search.value.clone()
@@ -231,7 +230,7 @@ fn update_logs(mut s: State, move action: LogMsg) {
             }
         }
         .Leave => {
-            s.log_view.focus = .Some(ui.Id.none())
+            s.listing.focus = .Some(ui.Id.none())
             if s.log_view.search.value == "" { return }
             s.log_view.search.set("")
             scan_logs(mut s)
@@ -463,9 +462,6 @@ fn follow(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.
     if !s.combined() && (s.open.is_none() || s.tab != .Logs) {
         s.logs_end = 0.0
         return
-    }
-    if std.mem.replace(mut s.log_view.focus, .None) is .Some(id) {
-        let _ = runner.send(mut s, ui.app.MAIN, .LogAction { action: .Find }, { mut _s, move _msg, mut cmds => cmds.focus(id) })
     }
     let .Some(slot) = runner.find_slot(ui.app.MAIN) else { return }
     let .Some(window) = runner.take_slot(slot) else { return }

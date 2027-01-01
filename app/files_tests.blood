@@ -49,16 +49,16 @@ test "folders come first and case does not split names" {
 
 test "a very large folder shows its items in steps" {
     provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
-        let probe = FileProbe { s: browsing(), sent: [] }
+        let probe = Probe { s: browsing(), sent: [] }
         probe.s.files.entries = [FileEntry { name: "f$i", kind: .File } for i in 0..FILE_ROWS + 5]
         let last = ui.key("window").child("root").child("content").child("files").child("in-/etc").child("rows").child("item-f${FILE_ROWS + 4}")
         let shell = ui.FakeShell {}
         let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
-        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, show_probe)
+        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
         assert scene.rect_of(last).is_none()
         update_files(mut probe.s, .More)
         scene.invalidate()
-        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, show_probe)
+        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
         assert scene.rect_of(last).is_some()
     }
 }
@@ -241,25 +241,10 @@ test "errors read as sentences without shell noise" {
     assert file_sentence("Could not save x", "read-only file system") == "Could not save x. Read-only file system."
 }
 
-priv struct FileProbe { s: State, sent: Vec<Msg> }
-
-priv fn show_probe(p: FileProbe, mut v: ui.View<Msg>) { draw(p.s, mut v) }
-
-priv fn note_probe(mut p: FileProbe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    p.sent.push(move msg)
-    move cmds
-}
-
-priv fn activate(s: State, path: [str]) -> Vec<Msg> {
-    let probe = FileProbe { s: s.clone(), sent: [] }
-    let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
-    let shell = ui.FakeShell {}
-    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, show_probe)
-    let id = ui.key("window").child("root").child("content").child("files")
-    for part in path { id = id.child(part) }
-    scene.input_with(mut probe, .Activate { id }, show_probe, note_probe)
-    let FileProbe { sent, .. } = move probe
-    sent
+fn activate(s: State, path: [str]) -> Vec<Msg> {
+    let full: Vec<str> = ["root", "content", "files"]
+    for part in path { full.push(part.clone()) }
+    press(s, full)
 }
 
 test "rows open folders and files and offer downloads" {
@@ -275,19 +260,19 @@ test "rows open folders and files and offer downloads" {
 
 test "typing in the editor reaches the document" {
     provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
-        let probe = FileProbe { s: editing("one\ntwo"), sent: [] }
+        let probe = Probe { s: editing("one\ntwo"), sent: [] }
         let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
         let shell = ui.FakeShell {}
-        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, show_probe)
+        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
         let id = ui.key("window").child("root").child("content").child("files").child("text")
         let .Some(area) = scene.rect_of(id) else { fail std.NotFound {} }
         assert area.x + area.w <= 620.5 && area.y + area.h <= 360.5 && area.h > 180.0
-        scene.input_with(mut probe, .Down { x: area.x + 60.0, y: area.y + FILE_PAD + FILE_LINE * 1.5 }, show_probe, note_probe)
+        scene.input_with(mut probe, .Down { x: area.x + 60.0, y: area.y + FILE_PAD + FILE_LINE * 1.5 }, paint, note)
         assert !probe.sent.is_empty()
         for msg in probe.sent { if msg is .FileAction { action } { update_files(mut probe.s, action.clone()) } }
         assert probe.s.files.doc.text.line_of(probe.s.files.doc.text.caret) == 1
         probe.sent.clear()
-        scene.input_with(mut probe, .Key { key: .Backspace, mods: ui.Mods {} }, show_probe, note_probe)
+        scene.input_with(mut probe, .Key { key: .Backspace, mods: ui.Mods {} }, paint, note)
         assert probe.sent.len() == 1 && probe.sent[0] is .FileAction { action: .Input { input: .Key { key, .. }, .. } } && key == .Backspace
     }
 }
@@ -296,11 +281,11 @@ test "the wheel scrolls within the text and typing brings the caret back" {
     provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
         let text = ""
         for i in 0..100u64 { text.push("line $i\n") }
-        let probe = FileProbe { s: editing(text), sent: [] }
+        let probe = Probe { s: editing(text), sent: [] }
         let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
         let shell = ui.FakeShell {}
-        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, show_probe)
-        scene.input_with(mut probe, .Wheel { x: 400.0, y: 250.0, dy: 99999.0 }, show_probe, note_probe)
+        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
+        scene.input_with(mut probe, .Wheel { x: 400.0, y: 250.0, dy: 99999.0 }, paint, note)
         for msg in probe.sent { if msg is .FileAction { action } { update_files(mut probe.s, action.clone()) } }
         let bottom = probe.s.files.doc.down
         assert bottom > 1000.0 && bottom < 101.0 * FILE_LINE

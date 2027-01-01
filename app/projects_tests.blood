@@ -46,7 +46,7 @@ priv fn asked_for(s: State) -> Vec<str> {
 priv fn project_frame(s: State) -> ui.Scene<Msg> {
     let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
     let shell = ui.FakeShell {}
-    let _ = scene.step_with(LogProbe { s: s.clone(), sent: [] }, mut shell, ui.OutlineText {}, paint_logs)
+    let _ = scene.step_with(Probe { s: s.clone(), sent: [] }, mut shell, ui.OutlineText {}, paint)
     scene
 }
 

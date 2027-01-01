@@ -106,13 +106,11 @@ test "graph scales use round numbers above the peak" {
     assert Metric.Cpu.show(0.04) == "0.0%" && Metric.Cpu.show(12.34) == "12.3%" && Metric.Cpu.show(182.6) == "183%"
 }
 
-priv fn show_stats(s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
-
 test "all four graphs fit the smallest window" {
     let s = stats_probe(UNIFIED)
     let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
     let shell = ui.FakeShell {}
-    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, show_stats)
+    let _ = scene.step_with(Probe { s, sent: [] }, mut shell, ui.OutlineText {}, paint)
     let pane = ui.key("window").child("root").child("content").child("stats")
     let .Some(room) = scene.rect_of(pane) else { assert false; return }
     for title in ["CPU", "Memory", "Network", "Disk"] {

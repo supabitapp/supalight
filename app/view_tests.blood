@@ -1,17 +1,17 @@
 namespace supalight.app
 
-priv struct Probe { s: State, sent: Vec<Msg> }
+struct Probe { s: State, sent: Vec<Msg> }
 
-priv fn paint(p: Probe, mut v: ui.View<Msg>) { draw(p.s, mut v) }
+fn paint(p: Probe, mut v: ui.View<Msg>) { draw(p.s, mut v) }
 
-priv fn note(mut p: Probe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+fn note(mut p: Probe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     p.sent.push(move msg)
     move cmds
 }
 
-priv fn deliver(s: State, event: ui.Input) -> Vec<Msg> {
+fn deliver(s: State, event: ui.Input, w: f32 = 860.0, h: f32 = 560.0) -> Vec<Msg> {
     let probe = Probe { s: s.clone(), sent: [] }
-    let scene = ui.Scene.open<Msg>(256, 860.0, 560.0)
+    let scene = ui.Scene.open<Msg>(512, w, h)
     let shell = ui.FakeShell {}
     let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
     scene.input_with(mut probe, event, paint, note)

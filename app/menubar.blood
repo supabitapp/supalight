@@ -63,8 +63,5 @@ fn drive_menubar(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut 
 
 priv fn reveal(mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { MenuBarSys, ui.WindowHost } {
     MenuBarSys.reveal()
-    let .Some(slot) = runner.find_slot(ui.app.MAIN) else { return }
-    let .Some(window) = runner.take_slot(slot) else { return }
-    window.sh.set_visible(true)
-    runner.restore_slot(slot, move window)
+    let _ = runner.with_window(ui.app.MAIN) { mut sh => sh.set_visible(true) }
 }
