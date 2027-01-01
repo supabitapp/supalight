@@ -151,12 +151,37 @@ def rewritten(folder):
 def volume(folder, kind):
     name = f"SL{os.getpid()}{kind[0]}"
     image = folder / f"{kind.split()[-1]}.dmg"
-    subprocess.run(["hdiutil", "create", "-quiet", "-size", "64m", "-fs", kind, "-volname", name, image], check=True)
+    subprocess.run(["hdiutil", "create", "-quiet", "-ov", "-size", "64m", "-fs", kind, "-volname", name, image], check=True)
     subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", image], check=True)
     try:
         yield Path("/Volumes") / name
     finally:
         subprocess.run(["hdiutil", "detach", "-quiet", "-force", f"/Volumes/{name}"], check=True)
+
+
+def swapped(folder):
+    for content in ("first", "second", "third"):
+        with volume(folder, "APFS") as drive:
+            (drive / "file").write_text(content)
+            reply = run("-v", f"{drive}:/shared", IMAGE, "cat", "/shared/file")
+            check(reply == content, f"A container read {reply!r} from a drive that replaced another and holds {content!r}")
+
+
+def reconnected(folder):
+    image = folder / "APFS.dmg"
+    with volume(folder, "APFS") as drive:
+        (drive / "file").write_text("before")
+        container = docker("run", "-d", "--pull=never", "--network=none", "-v", f"{drive}:/shared", IMAGE, "inotifyd", "-", "/shared:c")
+        try:
+            time.sleep(2)
+            subprocess.run(["hdiutil", "detach", "-quiet", "-force", drive], check=True)
+            subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", image], check=True)
+            (drive / "file").write_text("after")
+            docker("restart", "-t", "0", container)
+            reply = docker("exec", container, "cat", "/shared/file")
+            check(reply == "after", f"A restarted container read {reply!r} from a reconnected drive")
+        finally:
+            docker("rm", "-f", container)
 
 
 def instance_directory():
@@ -190,6 +215,8 @@ def main():
                 drive = drives.enter_context(volume(Path(fixed), kind))
                 fresh(drive)
                 rewritten(drive)
+        swapped(Path(fixed))
+        reconnected(Path(fixed))
     instance_directory()
 
 

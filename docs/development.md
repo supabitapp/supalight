@@ -59,6 +59,8 @@ For applications that watch files, three components deliver change notifications
 
 The module records the state that a container's own write produced, so that write is not announced a second time.
 
+macOS gives a new drive the device number of one that left, and its file server then confuses the files of the two for as long as Linux remembers the old ones. When any volume is unmounted, the worker tells the module to drop every cached entry of the shared folders that no process uses. Entries still in use go when the last process lets go of them, so the module must not hold files itself.
+
 ## The kernel
 
 `guest/Dockerfile` compiles Linux from the kernel.org archive with `guest/kernel.config`. The archive, the Alpine base image and the crun binary are pinned by checksum. The kernel release ends in `-supalight`, and `make smoke` checks that.

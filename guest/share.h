@@ -11,6 +11,7 @@ enum {
     SL_SHARE_DIRECTORY = 0x08,
     SL_SHARE_BITS = 0x0f,
     SL_SHARE_INTENT = 0x40,
+    SL_SHARE_UNMOUNTED = 0x80,
 };
 
 struct sl_share_state {

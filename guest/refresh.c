@@ -45,7 +45,7 @@ static struct local locals[1 << LOCAL_BITS];
 static DEFINE_MUTEX(batch);
 static struct change changes[CHANGES_A_ROUND];
 static struct task_struct *applier;
-static DEFINE_XARRAY(remembered);
+static struct xarray remembered[ARRAY_SIZE(roots)];
 static unsigned long window;
 static unsigned int spent;
 
@@ -309,38 +309,53 @@ static unsigned long path_key(const char *path)
     return (unsigned long)full_name_hash(roots, path, length) << 32 | full_name_hash(NULL, path, length);
 }
 
-static void remember(struct inode *inode, unsigned long key)
+static void remember(unsigned int share, struct inode *inode, unsigned long key)
 {
-    if (xa_load(&remembered, key) != inode) {
-        struct inode *old;
+    u64 node = get_node_id(inode);
 
-        ihold(inode);
-        old = xa_store(&remembered, key, inode, GFP_KERNEL);
-        iput(xa_is_err(old) ? inode : old);
-    }
-    xa_set_mark(&remembered, key, XA_MARK_0);
+    if (node > LONG_MAX) return;
+    xa_store(&remembered[share], key, xa_mk_value(node), GFP_KERNEL);
+    xa_set_mark(&remembered[share], key, XA_MARK_0);
+}
+
+static int is_node(struct inode *inode, void *node)
+{
+    return get_node_id(inode) == *(u64 *)node;
+}
+
+static struct inode *stranded_at(unsigned int share, unsigned long key)
+{
+    void *entry = xa_load(&remembered[share], key);
+    struct inode *inode;
+    u64 node;
+
+    if (!xa_is_value(entry)) return NULL;
+    node = xa_to_value(entry);
+    inode = ilookup5(shares[share].dentry->d_sb, node, is_node, &node);
+    if (inode && stranded(inode)) return inode;
+    iput(inode);
+    return NULL;
 }
 
 static void forget_unlisted(void)
 {
-    struct inode *inode;
+    unsigned int share;
     unsigned long key;
+    void *entry;
 
-    xa_for_each(&remembered, key, inode) {
-        if (xa_get_mark(&remembered, key, XA_MARK_0)) {
-            xa_clear_mark(&remembered, key, XA_MARK_0);
-        } else if (!stranded(inode)) {
-            xa_erase(&remembered, key);
+    for (share = 0; share < ARRAY_SIZE(roots); share++) {
+        xa_for_each(&remembered[share], key, entry) {
+            struct inode *inode;
+
+            if (xa_get_mark(&remembered[share], key, XA_MARK_0)) {
+                xa_clear_mark(&remembered[share], key, XA_MARK_0);
+                continue;
+            }
+            inode = stranded_at(share, key);
+            if (!inode) xa_erase(&remembered[share], key);
             iput(inode);
         }
     }
-}
-
-static struct inode *stranded_at(unsigned long key)
-{
-    struct inode *inode = xa_load(&remembered, key);
-
-    return inode && stranded(inode) ? igrab(inode) : NULL;
 }
 
 static void release(struct change *change)
@@ -410,7 +425,7 @@ static int refresh(struct change *change, char *path)
     if (!change->directory) return -ENOENT;
     known = cached(change->parent.dentry, name, change->name.len);
     if (known) change->before = inode_of(known);
-    else if (!(change->before = stranded_at(key)) && !watched(change->directory)) return -ENOENT;
+    else if (!(change->before = stranded_at(share - shares, key)) && !watched(change->directory)) return -ENOENT;
     dput(known);
     ret = look(change, change->parent.dentry, name, 2, 0);
     if (ret) return ret;
@@ -499,6 +514,17 @@ static unsigned int announce_all(unsigned int count)
     return 0;
 }
 
+static void forget_when_unused(struct super_block *sb)
+{
+    struct inode *inode;
+
+    shrink_dcache_sb(sb);
+    spin_lock(&sb->s_inode_list_lock);
+    list_for_each_entry(inode, &sb->s_inodes, i_sb_list) d_mark_dontcache(inode);
+    spin_unlock(&sb->s_inode_list_lock);
+    shrink_dcache_sb(sb);
+}
+
 static ssize_t apply(struct file *file, const char __user *input, size_t size, loff_t *offset)
 {
     char *records, *record, *next, *end;
@@ -518,6 +544,11 @@ static ssize_t apply(struct file *file, const char __user *input, size_t size, l
 
         next = path + strlen(path) + 1 + sizeof(change->mac);
         if (next > end) break;
+        if (record[0] == (char)SL_SHARE_UNMOUNTED) {
+            unsigned int index;
+
+            for (index = 0; index < ARRAY_SIZE(roots); index++) forget_when_unused(shares[index].dentry->d_sb);
+        }
         if ((record[0] & ~SL_SHARE_BITS) != SL_SHARE_INTENT) continue;
         change->intent = record[0];
         memcpy(&change->mac, next - sizeof(change->mac), sizeof(change->mac));
@@ -533,7 +564,7 @@ free:
     return ret;
 }
 
-static ssize_t name_watched(struct inode *inode, const char *root, char *names, size_t space, char *scratch)
+static ssize_t name_watched(struct inode *inode, unsigned int share, char *names, size_t space, char *scratch)
 {
     struct dentry *alias = reachable(inode);
     char *name = alias ? dentry_path_raw(alias, scratch, PATH_MAX) : NULL;
@@ -541,9 +572,9 @@ static ssize_t name_watched(struct inode *inode, const char *root, char *names, 
 
     dput(alias);
     if (IS_ERR_OR_NULL(name)) return 0;
-    length = snprintf(names, space, "%s%s", root, name[1] ? name : "");
+    length = snprintf(names, space, "%s%s", roots[share] + 1, name[1] ? name : "");
     if (length >= space) return -ENOSPC;
-    remember(inode, path_key(names));
+    remember(share, inode, path_key(names));
     return length + 1;
 }
 
@@ -571,7 +602,7 @@ static ssize_t watching(struct file *file, char __user *output, size_t size, lof
             spin_unlock(&sb->s_inode_list_lock);
             iput(kept);
             kept = inode;
-            length = name_watched(inode, roots[index] + 1, names + used, size - used, scratch);
+            length = name_watched(inode, index, names + used, size - used, scratch);
             if (length >= 0) used += length;
             cond_resched();
             spin_lock(&sb->s_inode_list_lock);
@@ -628,6 +659,7 @@ static int __init start(void)
     unsigned int index, marked = 0;
     int ret = PTR_ERR_OR_ZERO(group);
 
+    for (index = 0; index < ARRAY_SIZE(roots); index++) xa_init(&remembered[index]);
     for (index = 0; index < ARRAY_SIZE(roots) && !ret; index++) {
         ret = kern_path(roots[index], LOOKUP_DIRECTORY, &shares[index]);
         if (!ret && strcmp(shares[index].dentry->d_sb->s_type->name, "virtiofs")) ret = -EINVAL;

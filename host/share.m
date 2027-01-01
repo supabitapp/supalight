@@ -3,6 +3,8 @@
 #include <CoreServices/CoreServices.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/event.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -52,6 +54,8 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     NSMutableData *_batch;
     NSData *_inventory;
     unsigned _behind;
+    dispatch_source_t _mounts;
+    BOOL _unmounted;
 }
 
 - (instancetype)initWithDevice:(VZVirtioSocketDevice *)device {
@@ -66,7 +70,36 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     dispatch_queue_attr_t background = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
     _queue = dispatch_queue_create("supalight.share", background);
     _reader = dispatch_queue_create("supalight.share.reader", background);
+    [self followMounts];
     return self;
+}
+
+- (void)followMounts {
+    int events = kqueue();
+    struct kevent event;
+    EV_SET(&event, 0, EVFILT_FS, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (events < 0 || kevent(events, &event, 1, NULL, 0, NULL)) {
+        fprintf(stderr, "Watch for removed drives: %s\n", strerror(errno));
+        if (events >= 0) close(events);
+        return;
+    }
+    _mounts = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, events, 0, _queue);
+    dispatch_source_set_event_handler(_mounts, ^{
+        struct kevent change;
+        struct timespec now = {0};
+        if (kevent(events, NULL, 0, &change, 1, &now) == 1 && change.fflags & VQ_UNMOUNT) [self unmounted];
+    });
+    dispatch_resume(_mounts);
+}
+
+- (void)unmounted {
+    static const char record[1 + 1 + sizeof(struct sl_share_state)] = {(char)SL_SHARE_UNMOUNTED};
+    _unmounted = YES;
+    [self send];
+    if (!_guest) return;
+    [_batch appendBytes:record length:sizeof(record)];
+    [self send];
+    _unmounted = !_guest;
 }
 
 - (void)connect:(unsigned)delay {
@@ -116,6 +149,7 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     });
     _incoming = incoming;
     dispatch_resume(incoming);
+    if (_unmounted) [self unmounted];
 }
 
 - (void)leave {
