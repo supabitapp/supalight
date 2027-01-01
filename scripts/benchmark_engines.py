@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import signal
+import socket as sockets
 import subprocess
 import sys
 import tempfile
@@ -17,11 +18,13 @@ BASE = ROOT / ".build/benchmarks"
 PROFILES = ROOT / "benchmark.local.json"
 CLIENT = "docker-cli@29.10.0"
 LOCAL = {
-    "env": {"SUPALIGHT_HOME": "{vm}/data", "SUPALIGHT_CPUS": "{cpus}", "SUPALIGHT_MEMORY_MIB": "{mib}"},
+    "env": {"SUPALIGHT_HOME": "{vm}/data", "SUPALIGHT_CPUS": "{cpus}", "SUPALIGHT_MEMORY_MIB": "{mib}",
+            "SUPALIGHT_IDLE_SECONDS": "0"},
     "start": ["{root}/.build/supalight", "start"],
     "stop": ["{root}/.build/supalight", "stop"],
     "socket": "{vm}/data/docker.sock",
 }
+BOOTS = 5
 
 
 def environment(home, tmp):
@@ -54,17 +57,25 @@ def install(spec):
     return dest
 
 
-def wait_ready(socket, env, process):
+def answers(socket):
+    try:
+        with sockets.socket(sockets.AF_UNIX) as client:
+            client.settimeout(20)
+            client.connect(str(socket))
+            client.sendall(b"GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            return client.recv(64).startswith(b"HTTP/1.1 200")
+    except OSError:
+        return False
+
+
+def wait_ready(socket, process):
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         if process and process.poll() is not None:
             raise RuntimeError(f"Daemon exited with status {process.returncode}")
-        if socket.is_socket():
-            probe = subprocess.run(["docker", "--host", f"unix://{socket}", "version", "--format", "{{.Server.Version}}"],
-                                   env=env, capture_output=True, timeout=20)
-            if probe.returncode == 0:
-                return
-        time.sleep(0.5)
+        if answers(socket):
+            return
+        time.sleep(0.005)
     raise RuntimeError(f"Timed out waiting for {socket}")
 
 
@@ -88,6 +99,7 @@ def engine(profile, env, values, log):
     if "configure" in profile:
         run("configure")
     daemon = None
+    began = time.perf_counter()
     if "daemon" in profile:
         daemon = subprocess.Popen(command("daemon"), env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     elif not profile.get("start") or not profile.get("stop"):
@@ -95,7 +107,8 @@ def engine(profile, env, values, log):
     try:
         if not daemon:
             run("start")
-        wait_ready(socket, env, daemon)
+        wait_ready(socket, daemon)
+        log.write(f"Ready after {(time.perf_counter() - began) * 1000:.0f} ms\n")
         yield socket
     finally:
         if daemon:
@@ -115,11 +128,21 @@ def measure(name, profile, bins, args, folder):
             directory.mkdir(mode=0o700)
         values = dict(root=ROOT, home=home, vm=vm, cpus=args.cpus, gib=args.memory, mib=args.memory * 1024)
         output = folder / f"{name}.json"
-        with (folder / f"{name}.log").open("w") as log:
+        status = 0
+        with (folder / f"{name}.log").open("w", buffering=1) as log:
             with engine(profile, env, values, log) as socket:
-                status = subprocess.run([sys.executable, ROOT / "scripts/benchmark.py", f"{name}=unix://{socket}",
-                                         "--runs", str(args.runs), "--warmups", str(args.warmups), "--output", output],
-                                        env=env, stdout=log).returncode
+                if "speed" in args.suites:
+                    status |= subprocess.run([sys.executable, ROOT / "scripts/benchmark.py", f"{name}=unix://{socket}",
+                                              "--runs", str(args.runs), "--warmups", str(args.warmups),
+                                              "--output", output], env=env, stdout=log).returncode
+                if "memory" in args.suites:
+                    marks = profile.get("processes", [str(home.resolve()), str(vm.resolve())])
+                    status |= subprocess.run([sys.executable, ROOT / "scripts/benchmark_memory.py", socket, *marks,
+                                              "--output", folder / f"{name}.memory"], env=env, stdout=log).returncode
+            if "boot" in args.suites and "attach" not in profile:
+                for _ in range(BOOTS):
+                    with engine(profile, env, values, log):
+                        pass
     return status
 
 
@@ -130,6 +153,7 @@ def main():
     parser = argparse.ArgumentParser(description="Run Docker benchmarks one engine at a time.")
     parser.add_argument("engines", nargs="*", help=f"Default: {', '.join(profiles)}")
     parser.add_argument("--prepare", action="store_true", help="Download tools without starting engines")
+    parser.add_argument("--suites", nargs="+", choices=["speed", "memory", "boot"], default=["speed"])
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--cpus", type=int, default=8)

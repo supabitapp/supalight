@@ -156,9 +156,17 @@ Build Supalight with `make` first. The benchmark task uses [mise install-into](h
 mise run benchmark --prepare
 mise run benchmark
 mise run benchmark supalight --cpus 8 --memory 8 --runs 5
+mise run benchmark supalight --suites memory boot
 ```
 
 `--prepare` only downloads tools. A normal run downloads missing tools, then benchmarks each selected engine in order. With no names, it runs Supalight and all local profiles. Each managed VM defaults to 8 CPUs and 8 GiB. Use `--cpus` and `--memory` to match the engines you compare.
+
+`--suites` chooses what to measure. The default is `speed`, the table at the end of this page.
+
+- `memory` adds up the Mac memory of every process the engine owns, while a container holds 3 GiB, after it exits, after another container writes and reads a 2 GiB file, and after that file is gone. `footprint` is the number Activity Monitor shows. `resident` also counts file pages that macOS can drop. The last line of the log checks the method: close to 100% of the 3 GiB must show up in the footprint.
+- `boot` starts the engine five more times with an existing disk and logs the time until Docker answers.
+
+The memory suite finds processes by the files they have open. For an attached engine, list path fragments in `processes`. You can run the memory suite for several engines at once. Run the speed suite for one engine at a time on a quiet Mac.
 
 The task creates a private home and Docker configuration for each target. VM data lives in a temporary directory under `/tmp` to keep Unix socket paths short. The task stops each managed engine and removes its temporary files. It keeps downloads, logs and JSON reports under `.build/benchmarks/`.
 
@@ -168,7 +176,7 @@ For an engine you already run, use a socket path in a profile like this:
 
 ```json
 {
-  "existing": {"attach": "~/.supalight/docker.sock"}
+  "existing": {"attach": "~/.supalight/docker.sock", "processes": ["/.supalight/"]}
 }
 ```
 
