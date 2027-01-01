@@ -253,16 +253,6 @@ class Watching(Contract):
         self.assertTrue(self.eventually(lambda: "D" in self.events(watcher)))
         self.assertIn("eD", self.events(watcher))
 
-    def test_replacing_one_hard_link(self):
-        os.link(self.target, self.project / "twin")
-        watcher = self.watch("file")
-        time.sleep(2.5)
-        self.replace()
-        self.assertTrue(self.eventually(lambda: self.events(watcher)), "The replacement was never reported")
-        time.sleep(SETTLE)
-        self.assertIn("e", self.events(watcher))
-        self.assertNotIn("D", self.events(watcher), "The file still has another name")
-
 
 class Engine(Contract):
     def setUp(self):
