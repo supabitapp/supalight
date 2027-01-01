@@ -272,8 +272,9 @@ def check_stranded(watcher, above):
         time.sleep(BOUND)
         os.rename(deep, deep.with_name("deep.old"))
         os.rename(deep.with_name("deep.new"), deep)
-        found = eventually(lambda: docker("logs", follower))
-        check(found.startswith("D"), f"A file watcher under a replaced directory in {above} saw {found!r}")
+        eventually(lambda: "D" in docker("logs", follower))
+        found = docker("logs", follower)
+        check(found.startswith("e") and found.splitlines()[1].startswith("D"), f"A file watcher under a replaced directory in {above} saw {found!r}")
         check(watcher.run(f"cat /share/{above}/deep/child/file") == new, "A replaced directory served its old file")
 
 

@@ -241,6 +241,11 @@ class Watching(Contract):
                 reported = self.eventually(lambda watcher=watcher, wanted=wanted: wanted in self.events(watcher))
                 self.assertTrue(reported, "The save was never reported")
 
+    def test_save_before_start(self):
+        watcher = self.watch("file")
+        time.sleep(2.5)
+        self.assertEqual(self.events(watcher), "", "A save from before the watch was reported")
+
     def test_replacement_changes_attributes(self):
         watcher = self.watch("file")
         time.sleep(2.5)
@@ -279,6 +284,7 @@ class Engine(Contract):
             (("sh", "-c", "exit 7"), 7),
             (("sh", "-c", "sh -c 'kill -9 $$'; exit $?"), 137),
             (("/etc/passwd",), 126),
+            (("/etc",), 126),
             (("absent",), 127),
             (("/absent",), 127),
         ):
@@ -384,6 +390,18 @@ class Crash(Contract):
         self.crash()
         self.pull(PYTHON)
         self.python()
+
+    def test_build_survives(self):
+        self.pull(ALPINE)
+        (self.project / "Dockerfile").write_text(
+            f"FROM {ALPINE}\nRUN head -c 8000000 /dev/urandom >/file && sha256sum /file >/sum\n")
+        self.docker("build", "-t", "built", ".")
+        self.crash()
+        for stage in ("after the crash", "after building again"):
+            with self.subTest(stage=stage):
+                result = self.attempt("run", "--rm", "--pull=never", "built", "sha256sum", "-c", "/sum")
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.docker("build", "-t", "built", ".")
 
     def test_synced_volume(self):
         self.pull(ALPINE)

@@ -39,7 +39,7 @@ If the direct route is missing or refuses the connection, the connection goes ov
 
 UDP ports use `host/datagram.m` and `guest/datagram.blood`.
 
-`host.docker.internal` resolves to 192.0.2.254 in the guest. The same program, started without arguments, listens there and forwards each connection to the worker, which connects to the Mac's loopback if `SUPALIGHT_HOST_PORTS` allows the port.
+`host.docker.internal` resolves to 192.0.2.254 in the guest. That address and the DNS server's are on a dummy interface, which Docker ignores when it picks the address of a swarm. The same program, started without arguments, listens there and forwards each connection to the worker, which connects to the Mac's loopback if `SUPALIGHT_HOST_PORTS` allows the port.
 
 ## File changes in shared folders
 
@@ -47,7 +47,13 @@ The worker shares `/Users`, `/Volumes` and `/private` with the guest over virtio
 
 When an editor replaces a file on the Mac, Linux can still have the old file cached under that name. On FAT32 and exFAT, a file also gets a new identity when it becomes empty or gets its first byte. In both cases the open returns `ENOENT` although the file exists. [The guest kernel patch](../guest/virtiofs-open.patch) then expires the cached entry and asks Linux to look up the path and open it once more. This works even when no process watches the directory. macOS also rejects an open that empties a file on those drives, after it has emptied the file. `refresh.c` makes Linux open the file first and empty it second. A failed open then changes nothing and is safe to repeat.
 
-Linux keeps the contents of a shared file in memory after it is closed. [A second patch](../guest/virtiofs-cache.patch) asks the Mac for the file's attributes at each open and keeps the contents only if the change time (`ctime`) is the same. Tools can set the modification time, so the patch does not rely on it. HFS+ and exFAT round the change time, so the patch reads files on those volumes again at each open. The patch also stops a read from expiring the file's attributes and lets a program close a file without waiting for the Mac, unless the file holds a lock. `refresh.c` turns this on for the shared folders only.
+Linux keeps the contents of a shared file in memory after it is closed. [A second patch](../guest/virtiofs-cache.patch) asks the Mac for the file's attributes at each open, so that a read does not stop at an old size, and keeps the contents only if the change time (`ctime`) is the same. Tools can set the modification time, so the patch does not rely on it. HFS+ and exFAT round the change time, so the patch reads files on those volumes again at each open. The patch also stops a read from expiring the file's attributes and lets a program close a file without waiting for the Mac, unless the file holds a lock. `refresh.c` turns this on for the shared folders only.
+
+[A third patch](../guest/virtiofs-mac.patch) covers three more differences between macOS and Linux:
+
+- Linux trusts the name of a shared folder for 0.1 seconds instead of one second, because a renamed or replaced folder makes every path through it stale.
+- Setting a Linux access control list fails with `EOPNOTSUPP`. macOS would store the list without applying it, and tools such as GNU `sed -i` would leave the file with the wrong mode. After the error they use `chmod`.
+- macOS cannot create a file that its owner may not read. Linux creates the file readable and then sets the mode.
 
 macOS does not move the change time while a program writes through a memory map. The contents become current when that program calls `msync` or unmaps the file.
 
@@ -56,6 +62,8 @@ For applications that watch files, three components deliver change notifications
 1. The `refresh.c` module lists the paths that containers watch. `guest/share.blood` sends that list to the worker once a second over port 2381.
 2. The worker follows those directories with the Mac's file event service, and also compares each watched path with its last known state once a second (`host/share.m`). It sends the paths that changed back to the guest.
 3. `guest/share.blood` writes them to `/dev/refresh`. The module drops the cached pages of each path and raises the inotify events that a watcher expects.
+
+A watch reaches the worker up to a second after it starts. When the worker first sees a file that changed since the previous list, it reports that file, and the module ignores the report if Linux already had the new state.
 
 The module records the state that a container's own write produced, so that write is not announced a second time.
 
@@ -68,6 +76,10 @@ macOS gives a new drive the device number of one that left, and its file server 
 The worker boots it with `rcu_nocbs=all` (`host/worker.blood`). Removing a container's network link waits for the kernel's deferred cleanup. With this option a thread runs that cleanup at once instead of at the next timer tick, which cuts the wait from about 2.4 ms to 0.5 ms.
 
 To change the configuration, edit `guest/kernel.config` and run `make`. The build stops if the configuration that Kconfig resolves drops a line of the file. To move to another kernel version, change the archive address and checksum in `guest/Dockerfile`. Alpine updates do not change the kernel. Run `make smoke` after either change.
+
+The Dockerfile rewrites three error messages in the crun binary. The Docker CLI searches the message for exact words to choose exit code 126 or 127, and crun's wording does not match.
+
+`guest/containerd.toml` makes containerd flush each image layer to the data disk before it records the layer as unpacked. Without it, a crash after a pull leaves an image with empty files that another pull does not repair.
 
 The system image is a read-only EROFS filesystem, compressed with LZ4 in 16 KiB clusters. The block and EROFS drivers are built in, so the kernel mounts it without an initrd. The `cache_strategy=readahead` mount option keeps less compressed data in guest memory than the default. `flow.c` and `refresh.c` are built against the same tree in the same Dockerfile stage.
 

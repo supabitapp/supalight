@@ -1,0 +1,5 @@
+version = 4
+
+# Flush each image layer to the disk before recording it as unpacked.
+[plugins."io.containerd.service.v1.diff-service"]
+sync_fs = true

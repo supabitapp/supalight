@@ -1,0 +1,86 @@
+--- a/fs/fuse/acl.c
++++ b/fs/fuse/acl.c
+@@ -58,8 +58,12 @@
+ 	 * Refuse interacting with POSIX ACLs for daemons that
+ 	 * don't support FUSE_POSIX_ACL and are not mounted on
+ 	 * the host to retain backwards compatibility.
++	 *
++	 * A Mac stores a Linux ACL without applying it. Refuse, so that tools
++	 * that copy a mode through an ACL use chmod.
+ 	 */
+-	return !fc->posix_acl && (i_user_ns(inode) != &init_user_ns);
++	return !fc->posix_acl &&
++	       (fc->host_share || i_user_ns(inode) != &init_user_ns);
+ }
+ 
+ struct posix_acl *fuse_get_acl(struct mnt_idmap *idmap,
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -304,8 +304,15 @@
+  */
+ void fuse_change_entry_timeout(struct dentry *entry, struct fuse_entry_out *o)
+ {
+-	fuse_dentry_settime(entry,
+-		fuse_time_to_jiffies(o->entry_valid, o->entry_valid_nsec));
++	u64 until = fuse_time_to_jiffies(o->entry_valid, o->entry_valid_nsec);
++
++	/*
++	 * A folder renamed or replaced on the Mac makes every path through it
++	 * stale, and opening a file does not notice.
++	 */
++	if (S_ISDIR(o->attr.mode) && get_fuse_conn_super(entry->d_sb)->host_share)
++		until = min(until, get_jiffies_64() + HZ / 10);
++	fuse_dentry_settime(entry, until);
+ }
+ 
+ void fuse_invalidate_attr_mask(struct inode *inode, u32 mask)
+@@ -839,6 +846,7 @@
+ 	struct fuse_file *ff;
+ 	int epoch, err;
+ 	bool trunc = flags & O_TRUNC;
++	bool unreadable;
+ 
+ 	/* Userspace expects S_IFREG in create mode */
+ 	BUG_ON((mode & S_IFMT) != S_IFREG);
+@@ -863,6 +871,17 @@
+ 	inarg.mode = mode;
+ 	inarg.umask = current_umask();
+ 
++	/*
++	 * The Mac cannot create a file that its owner may not read. Create it
++	 * readable and set the mode below. O_EXCL keeps that off a file the
++	 * Mac made in the meantime.
++	 */
++	unreadable = fm->fc->host_share && !(mode & S_IRUSR);
++	if (unreadable) {
++		inarg.flags |= O_EXCL;
++		inarg.mode |= S_IRUSR;
++	}
++
+ 	if (fm->fc->handle_killpriv_v2 && trunc &&
+ 	    !(flags & O_EXCL) && !capable(CAP_FSETID)) {
+ 		inarg.open_flags |= FUSE_OPEN_KILL_SUIDGID;
+@@ -889,6 +908,9 @@
+ 
+ 	err = fuse_simple_idmap_request(idmap, fm, &args);
+ 	free_ext_value(&args);
++	/* Look the name up again and open what is there. */
++	if (err == -EEXIST && unreadable && !(flags & O_EXCL))
++		err = -ESTALE;
+ 	if (err)
+ 		goto out_free_ff;
+ 
+@@ -915,6 +937,13 @@
+ 	fuse_change_entry_timeout(entry, &outentry);
+ 	fuse_dir_changed(dir);
+ 	err = generic_file_open(inode, file);
++	if (!err && unreadable) {
++		struct iattr attr = { .ia_valid = ATTR_MODE, .ia_mode = S_IFREG | mode };
++
++		inode_lock_nested(inode, I_MUTEX_CHILD);
++		err = fuse_do_setattr(idmap, entry, &attr, NULL);
++		inode_unlock(inode);
++	}
+ 	if (!err) {
+ 		file->private_data = ff;
+ 		err = finish_open(file, entry, fuse_finish_open);

@@ -41,6 +41,7 @@ for arg in $(cat /proc/cmdline); do
 done
 mount --rbind /private/tmp /tmp
 mount --rbind /private/var/folders /var/folders
+mount --make-rshared /
 if grep -qw supalight.rosetta /proc/cmdline; then
     mount -t virtiofs -o ro rosetta /rosetta
     mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
@@ -70,8 +71,12 @@ echo 1 >/proc/sys/net/ipv4/ip_forward
 echo 1 >/proc/sys/net/ipv4/ip_nonlocal_bind
 echo "40000 60999" >/proc/sys/net/ipv4/ip_local_port_range
 echo 1 >/proc/sys/net/ipv6/ip_nonlocal_bind
-ip addr add 192.0.2.254/32 dev lo
-ip addr add 192.0.2.253/32 dev lo
+echo 1048576 >/proc/sys/vm/max_map_count
+# Docker ignores dummy interfaces when it picks the address of a swarm.
+ip link add services type dummy
+ip link set services up
+ip addr add 192.0.2.254/32 dev services
+ip addr add 192.0.2.253/32 dev services
 dnsmasq --conf-file=/dev/null --no-hosts --resolv-file=/run/resolv.conf \
     --listen-address=192.0.2.253 --bind-interfaces --user=nobody --group=nobody \
     --local=/host.docker.internal/ --host-record=host.docker.internal,192.0.2.254

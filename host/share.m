@@ -53,6 +53,7 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     NSMutableDictionary<NSString *, NSSet<NSString *> *> *_listed;
     NSMutableData *_batch;
     NSData *_inventory;
+    struct timespec _received, _looked;
     unsigned _behind;
     dispatch_source_t _mounts;
     BOOL _unmounted;
@@ -139,6 +140,7 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
             @synchronized (self) {
                 queued = self->_inventory != nil;
                 self->_inventory = names;
+                clock_gettime(CLOCK_REALTIME, &self->_received);
             }
             names = [NSMutableData data];
             if (!queued) dispatch_async(self->_queue, ^{ [self inventory:guest]; });
@@ -157,6 +159,7 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     [_guest close];
     _guest = nil;
     _behind = 2;
+    _looked = (struct timespec){0};
     _batch.length = sizeof(uint32_t);
     dispatch_async(dispatch_get_main_queue(), ^{ [self connect:50]; });
 }
@@ -192,7 +195,10 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     if (unchanged && !_behind && (before.told || !reported)) return folder;
     BOOL same = before.present && entry.present && before.inode == entry.inode;
     BOOL attributes = same && (before.mode != entry.mode || before.owner != entry.owner || before.group != entry.group);
-    BOOL first = !reported && !earlier && entry.present;
+    // A watch is listed up to a second after it starts, so a file may have changed in between.
+    BOOL missed = _looked.tv_sec && S_ISREG(entry.mode) && (entry.changed.tv_sec != _looked.tv_sec ?
+        entry.changed.tv_sec > _looked.tv_sec : entry.changed.tv_nsec > _looked.tv_nsec);
+    BOOL first = !reported && !earlier && entry.present && !missed;
     entry.told = !first || entry.changed.tv_sec + 2 < time(NULL);
     if (_known.count >= SL_SHARE_KNOWN) {
         [_known removeAllObjects];
@@ -203,6 +209,7 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     unsigned char intent = SL_SHARE_INTENT;
     if (!entry.present) intent |= SL_SHARE_DELETED | (S_ISDIR(before.mode) ? SL_SHARE_DIRECTORY : 0);
     if (attributes) intent |= SL_SHARE_ATTRIBUTES;
+    if (missed && !reported && !earlier) intent |= SL_SHARE_MISSED;
     if (created && entry.present && !before.present) intent |= SL_SHARE_CREATED;
     struct sl_share_state state = {entry.size, entry.modified.tv_sec * NSEC_PER_SEC + entry.modified.tv_nsec,
                                    entry.changed.tv_sec * NSEC_PER_SEC + entry.changed.tv_nsec};
@@ -273,8 +280,10 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
 
 - (void)inventory:(VZVirtioSocketConnection *)guest {
     NSData *names;
+    struct timespec received;
     @synchronized (self) {
         names = _inventory;
+        received = _received;
         _inventory = nil;
     }
     if (!names || _guest != guest) return;
@@ -287,6 +296,7 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
         if (![_asking containsObject:left]) [self check:left watching:NO];
     }
     _watched = _asking;
+    _looked = received;
     [self cover];
     _asking = [NSMutableSet set];
     _covering = [NSMutableSet set];

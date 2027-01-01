@@ -427,6 +427,7 @@ static int refresh(struct change *change, char *path)
     if (known) change->before = inode_of(known);
     else if (!(change->before = stranded_at(share - shares, key)) && !watched(change->directory)) return -ENOENT;
     dput(known);
+    if (change->intent & SL_SHARE_MISSED && change->before && in_state(change->before, &change->mac)) return -EALREADY;
     ret = look(change, change->parent.dentry, name, 2, 0);
     if (ret) return ret;
     if (name != path && contradicts_mac(change)) {
@@ -474,8 +475,8 @@ static bool survives(struct inode *inode)
 
 static void removed(struct inode *inode)
 {
-    if (survives(inode)) fsnotify_inode(inode, FS_ATTRIB);
-    else fsnotify_inoderemove(inode);
+    if (!S_ISDIR(inode->i_mode)) fsnotify_inode(inode, FS_ATTRIB);
+    if (!survives(inode)) fsnotify_inoderemove(inode);
 }
 
 static void announce(const struct change *change)
