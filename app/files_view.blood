@@ -6,8 +6,7 @@ priv const FILE_RULER: str = "00000000000000000000000000000000000000000000000000
 fn volume_browser(s: State, l: Look, mut v: ui.View<Msg>, key: VolumeKey) {
     v.row("top", ui.Box { h: .Fixed { pt: 56.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         icon_button(l, mut v, "back", "Back to volumes", "chevron.left", .Back)
-        words(mut v, "title", clipped(mut v, key.name, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), v.width() - SIDEBAR - 150.0), 15.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
-        v.describe_label(key.name)
+        line(mut v, "title", key.name, 15.0, ui.FACE_SEMIBOLD, l.t.text)
         words(mut v, "mode", "Read-only", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
     }
     ui.kit.divider_h(mut v, "rule", l.theme)
@@ -218,12 +217,11 @@ priv fn file_folder(s: State, l: Look, mut v: ui.View<Msg>) {
     if s.files.entries.is_empty() { return file_message(l, mut v, "This folder is empty", if s.files.volume.is_some() { "" } else { "Files you upload appear here." }, "", .Dismiss) }
     let panel = v.width() - SIDEBAR
     let dated = panel >= 560.0
-    let room = panel - if dated { 294.0 } else { 174.0 }
     let stamp = ((s.files.rev * 16384 + panel.to_u64()) * 2 + if s.dark { 1 } else { 0 }) * 1048576 + (s.now / 60).to_u64() % 1048576
     v.scroll("in-${s.files.path}", ui.Box { pad: ui.Insets.xy(8.0, 6.0), ..ui.Box.fill() }) { mut v =>
         v.col_rev("rows", stamp, ui.Box {}) { mut v =>
             let shown = std.num.min(s.files.rows, s.files.entries.len())
-            for i in 0..shown { file_row(s, l, mut v, s.files.entries[i], room, dated) }
+            for i in 0..shown { file_row(s, l, mut v, s.files.entries[i], dated) }
             if shown < s.files.entries.len() { file_more(s, l, mut v, shown) }
         }
     }
@@ -236,7 +234,7 @@ priv fn file_more(s: State, l: Look, mut v: ui.View<Msg>, shown: u64) {
     }
 }
 
-priv fn file_row(s: State, l: Look, mut v: ui.View<Msg>, e: FileEntry, room: f32, dated: bool) {
+priv fn file_row(s: State, l: Look, mut v: ui.View<Msg>, e: FileEntry, dated: bool) {
     let path = file_join(s.files.path, e.name)
     let folder = e.kind == .Folder || e.kind == .FolderLink
     let label = file_printable(e.name)
@@ -250,9 +248,7 @@ priv fn file_row(s: State, l: Look, mut v: ui.View<Msg>, e: FileEntry, room: f32
         if e.kind != .Other { v.describe_click_label("Open $label") }
         let symbol = match e.kind { .Folder => "folder.fill", .File => "doc", .FolderLink => "folder", .FileLink | .Link => "link", .Other => "gearshape" }
         v.system_symbol("icon", symbol, 18.0, 13.0, 1, ui.IconTint.Color { color: if e.kind == .Folder { l.t.muted } else { l.t.subtle } })
-        let shown = clipped(mut v, label, ui.Font.sized(13.0, ui.FACE_REGULAR), room)
-        words(mut v, "name", shown, 13.0, ui.FACE_REGULAR, if e.kind == .Other { l.t.muted } else { l.t.text }, .Fill)
-        if shown != e.name { v.describe_label(label) }
+        line(mut v, "name", label, 13.0, ui.FACE_REGULAR, if e.kind == .Other { l.t.muted } else { l.t.text })
         if dated { words(mut v, "age", if e.modified > 0 { age(e.modified, s.now) } else { "" }, 12.0, ui.FACE_REGULAR, l.t.muted, .Fixed { pt: 110.0 }) }
         let size_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(l.t.muted) })
         v.text_box("size", if e.size is .Some(n) { bytes(n.to_i64()) } else { "" }, .Fixed { pt: 60.0 }, .Hug, size_st)

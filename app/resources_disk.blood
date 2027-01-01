@@ -133,7 +133,7 @@ priv fn disk_bar(l: Look, mut v: ui.View<Msg>, d: DiskSummary, room: f32) {
     v.describe_image(if said.is_empty() { "No disk space used" } else { std.text.join(said, ", ") })
 }
 
-priv fn disk_row(l: Look, mut v: ui.View<Msg>, p: DiskPart, total: i64, room: f32) {
+priv fn disk_row(l: Look, mut v: ui.View<Msg>, p: DiskPart, total: i64) {
     let label = p.kind.label()
     let section = p.kind.section()
     let hover = if section.is_some() { l.t.text.with_alpha(0.05) } else { ui.Color.clear() }
@@ -145,13 +145,7 @@ priv fn disk_row(l: Look, mut v: ui.View<Msg>, p: DiskPart, total: i64, room: f3
         }
         let key = v.style(ui.Style { radius: 3.0, bg: .Some(p.kind.ink(l)) })
         v.rect("key", ui.Box { style: key, ..ui.Box.fixed(10.0, 10.0) })
-        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-            words(mut v, "label", label, 13.0, ui.FACE_MEDIUM, l.t.text, .Fill)
-            let note = p.note()
-            let fitted = clipped(mut v, note, ui.Font.sized(12.0, ui.FACE_REGULAR), room - 158.0)
-            words(mut v, "note", fitted, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-            if fitted != note { v.describe_label(note) }
-        }
+        name_and_note(l, mut v, label, p.note())
         figure_box(mut v, "size", bytes(p.tally.size), l.t.text, 76.0)
         figure_box(mut v, "share", p.share(total), l.t.muted, 40.0)
     }
@@ -192,7 +186,7 @@ fn storage_view(s: State, l: Look, mut v: ui.View<Msg>) {
             }
             disk_bar(l, mut v, d, room)
         }
-        v.col("parts", ui.Box { max_w: DISK_WIDEST + 24.0 }) { mut v => for p in d.parts() { disk_row(l, mut v, p, total, room) } }
+        v.col("parts", ui.Box { max_w: DISK_WIDEST + 24.0 }) { mut v => for p in d.parts() { disk_row(l, mut v, p, total) } }
         v.col("cleanup", ui.Box { max_w: DISK_WIDEST + 24.0, pad: ui.Insets { left: 12.0, top: 14.0, right: 12.0 } }) { mut v =>
             v.row("heading", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
                 words(mut v, "title", "Clean up", 13.0, ui.FACE_SEMIBOLD, l.t.text, .Hug)

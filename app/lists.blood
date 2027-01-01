@@ -49,13 +49,10 @@ priv fn list(search: ListSearch, l: Look, mut v: ui.View<Msg>, title: str, note:
     v.scroll("list", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 }, ..ui.Box.fill() }, rows)
 }
 
-priv fn name_and_note(l: Look, mut v: ui.View<Msg>, name: str, note: str, room: f32) {
-    let shown = clipped(mut v, name, ui.Font.sized(13.0, ui.FACE_MEDIUM), room)
-    let detail = clipped(mut v, note, ui.Font.sized(12.0, ui.FACE_REGULAR), room)
+fn name_and_note(l: Look, mut v: ui.View<Msg>, name: str, note: str) {
     v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-        words(mut v, "title", shown, 13.0, ui.FACE_MEDIUM, l.t.text, .Fill)
-        if shown != name { v.describe_label(name) }
-        if note != "" { words(mut v, "note", detail, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill) }
+        line(mut v, "title", name, 13.0, ui.FACE_MEDIUM, l.t.text)
+        if note != "" { line(mut v, "note", note, 12.0, ui.FACE_REGULAR, l.t.muted) }
     }
 }
 
@@ -101,7 +98,7 @@ fn container(s: State, l: Look, mut v: ui.View<Msg>, c: Container, alone: bool) 
         ports.push(address.clone())
     }
     dot(mut v, if c.running() { l.ok } else { l.off })
-    name_and_note(l, mut v, title, "${c.status}  ·  ${c.image}", room)
+    name_and_note(l, mut v, title, "${c.status}  ·  ${c.image}")
     v.row("actions", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
         links(l, mut v, ports)
         if alone && c.running() { icon_button(l, mut v, "restart", "Restart $title", "arrow.clockwise", .Do { act: .Restart, ids: [c.id.clone()] }) }
@@ -161,14 +158,12 @@ fn container_row(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
 }
 
 priv fn project_row(s: State, l: Look, mut v: ui.View<Msg>, project: str, members: [Container], matching: u64) {
-    let room = v.width() - SIDEBAR - 168.0
-    let name = clipped(mut v, project, ui.Font.sized(12.0, ui.FACE_MEDIUM), room)
     let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(l.t.text.with_alpha(0.05)) })
     v.row("group-$project", ui.Box { style: st, h: .Fixed { pt: 36.0 }, gap: 4.0, align: .Center, pad: ROW_PAD }) { mut v =>
         v.on_click(.Project { name: project.clone(), logs: false })
         v.describe_click_label("Open $project")
         v.system_symbol("project", "chevron.right", 12.0, 9.0, 2, ui.IconTint.Color { color: l.t.muted })
-        words(mut v, "name", name, 12.0, ui.FACE_MEDIUM, l.t.text, .Fill)
+        line(mut v, "name", project, 12.0, ui.FACE_MEDIUM, l.t.text)
         if matching < members.len() {
             words(mut v, "partial", "$matching of ${members.len()}", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
             return
@@ -182,11 +177,10 @@ priv fn project_row(s: State, l: Look, mut v: ui.View<Msg>, project: str, member
 }
 
 priv fn stored(s: State, l: Look, mut v: ui.View<Msg>, key: str, name: str, note: str, used: bool, on: Subject, move target: Target) {
-    let room = v.width() - SIDEBAR - 182.0
     v.row(key, ui.Box { style: row_style(s, l, mut v, on, true), h: .Fixed { pt: if note == "" { 42.0 } else { 50.0 } }, gap: 12.0, align: .Center }) { mut v =>
         if on is .Volume { name: volume, made } { v.on_click(.BrowseVolume { name: volume.clone(), made: made.clone() }) }
         if on is .Image { id } { v.on_click(.Image { id: id.clone(), page: .Details }) }
-        name_and_note(l, mut v, name, note, room)
+        name_and_note(l, mut v, name, note)
         if used { words(mut v, "use", "In use", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
         v.row("actions", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
             trash(l, mut v, move target)

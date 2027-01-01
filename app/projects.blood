@@ -159,10 +159,8 @@ priv fn project_top(s: State, l: Look, mut v: ui.View<Msg>, name: str, members: 
     let some = !running.is_empty() && !stopped.is_empty()
     v.row("project-top", ui.Box { h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         icon_button(l, mut v, "back", "Back to containers", "chevron.left", .Back)
-        let shown = clipped(mut v, name, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), v.width() - SIDEBAR - 310.0)
-        words(mut v, "project", shown, 15.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
+        line(mut v, "project", name, 15.0, ui.FACE_SEMIBOLD, l.t.text)
         v.describe_heading()
-        if shown != name { v.describe_label(name) }
         if summary != "" {
             words(mut v, "summary", summary, 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
             v.describe_live_polite()

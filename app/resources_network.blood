@@ -206,14 +206,7 @@ priv fn network_row(s: State, l: Look, mut v: ui.View<Msg>, n: Network, hold: Ne
         v.describe_click_label("${if open { "Hide" } else { "Show" }} details of ${n.name}")
         v.describe(if open { ui.EXPANDED } else { 0 }, "")
         v.system_symbol("open", if open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, 2, ui.IconTint.Color { color: l.t.muted })
-        let room = v.width() - SIDEBAR - 150.0
-        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-            let shown = clipped(mut v, n.name, ui.Font.sized(13.0, ui.FACE_MEDIUM), room)
-            words(mut v, "name", shown, 13.0, ui.FACE_MEDIUM, l.t.text, .Fill)
-            if shown != n.name { v.describe_label(n.name) }
-            let note = clipped(mut v, n.note(), ui.Font.sized(12.0, ui.FACE_REGULAR), room)
-            words(mut v, "note", note, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-        }
+        name_and_note(l, mut v, n.name, n.note())
         if hold is .Free {
             icon_button(l, mut v, "delete", "Delete ${n.name}", "trash", .Ask { target: .Network { id: n.id.clone(), name: n.name.clone() } })
         } else {
@@ -222,12 +215,10 @@ priv fn network_row(s: State, l: Look, mut v: ui.View<Msg>, n: Network, hold: Ne
     }
 }
 
-priv fn network_fact(l: Look, mut v: ui.View<Msg>, key: str, label: str, text: str, room: f32) {
+priv fn network_fact(l: Look, mut v: ui.View<Msg>, key: str, label: str, text: str) {
     v.row(key, ui.Box { min_h: ACTION, align: .Center }) { mut v =>
         words(mut v, "label", label, 12.0, ui.FACE_REGULAR, l.t.muted, .Fixed { pt: NETWORK_FACT })
-        let shown = clipped(mut v, text, ui.Font.sized(12.0, ui.FACE_MONO), room - NETWORK_FACT - ACTION - 8.0)
-        words(mut v, "value", shown, 12.0, ui.FACE_MONO, l.t.text, .Fill)
-        if shown != text { v.describe_label(text) }
+        line(mut v, "value", text, 12.0, ui.FACE_MONO, l.t.text)
         icon_button(l, mut v, "copy", "Copy ${std.text.ascii_lower_str(label)}", "doc.on.doc", .Copy { text: text.clone() })
     }
 }
@@ -271,10 +262,10 @@ priv fn network_details(s: State, l: Look, mut v: ui.View<Msg>, n: Network, hold
         v.spacer("gap", .Fill, .Fixed { pt: 6.0 })
         for i in 0..n.ranges.len() {
             let range: view NetworkRange = n.ranges[i]
-            if range.subnet != "" { network_fact(l, mut v, "subnet-$i", "Subnet", range.subnet, room) }
-            if range.gateway != "" { network_fact(l, mut v, "gateway-$i", "Gateway", range.gateway, room) }
+            if range.subnet != "" { network_fact(l, mut v, "subnet-$i", "Subnet", range.subnet) }
+            if range.gateway != "" { network_fact(l, mut v, "gateway-$i", "Gateway", range.gateway) }
         }
-        network_fact(l, mut v, "id", "Network ID", n.id, room)
+        network_fact(l, mut v, "id", "Network ID", n.id)
         v.spacer("before-reason", .Fill, .Fixed { pt: 6.0 })
         words(mut v, "reason", hold.reason(n), 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
     }

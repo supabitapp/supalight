@@ -140,15 +140,13 @@ priv fn menu_row(l: Look, mut v: ui.View<Msg>, item: MenuItem, chosen: bool) {
         hover_bg: .Some(fill)
         opacity: if item.msg.is_some() { 1.0 } else { 0.4 }
     })
-    let shown = clipped(mut v, item.label, ui.Font.sized(13.0, ui.FACE_REGULAR), MENU_WIDTH - 32.0)
     if item.msg.is_none() {
-        v.text_box(item.label, shown, .Fill, .Fixed { pt: MENU_ROW }, st)
+        v.text_box(item.label, item.label, .Fill, .Fixed { pt: MENU_ROW }, st)
         v.describe(ui.DISABLED, "")
         return
     }
-    v.button_box(item.label, shown, .Fill, .Fixed { pt: MENU_ROW }, st, .ListAction { action: .Pick { label: item.label.clone() } })
+    v.button_box(item.label, item.label, .Fill, .Fixed { pt: MENU_ROW }, st, .ListAction { action: .Pick { label: item.label.clone() } })
     v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-    if shown != item.label { v.describe_label(item.label) }
     v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e =>
         match e.kind {
             .Move if !chosen => .Send(.ListAction { action: .Highlight { label: .Some(item.label.clone()) } })

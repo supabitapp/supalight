@@ -25,6 +25,11 @@ fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: u
     v.text_box(key, text, w, .Hug, st)
 }
 
+fn line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+    v.text_box(key, text, .Fill, .Fixed { pt: size * 1.25 }, st)
+}
+
 fn clipped(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
     if v.measure_text(text, font) <= room { return text.clone() }
     let low: u64 = 0
