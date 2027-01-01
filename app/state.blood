@@ -80,7 +80,7 @@ pub fn Purpose.request(p: Purpose) -> str {
     match p {
         .Containers => request("GET", "/containers/json?all=1")
         .Networks => request("GET", "/networks")
-        .Disk => request("GET", "/system/df")
+        .Disk => request("GET", "/system/df?verbose=1")
         .NetworkInfo { id } => request("GET", "/networks/$id")
         .AddNetwork { name } => post_json("/networks/create", std.json.encode(NewNetwork { name: name.clone() }))
         .Prune { cache } => request("POST", if cache { "/build/prune" } else { "/images/prune" })

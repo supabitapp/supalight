@@ -172,7 +172,7 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         supalight.app.update(mut s, .Delete, mut child)
         until(mut s, mut child, "deleted bridge") { s => !std.slice.any(s.networks, { n => n.name == "app-check" }) }?
         supalight.app.update(mut s, .Show { section: .Storage }, mut child)
-        until(mut s, mut child, "measured image storage") { s => s.disk is .Some(d) && d.images > 0 }?
+        until(mut s, mut child, "measured image storage") { s => s.disk is .Some(d) && d.images.size > 0 }?
         for cache in [false, true] {
             supalight.app.update(mut s, .Ask { target: .Prune { cache } }, mut child)
             supalight.app.update(mut s, .Delete, mut child)

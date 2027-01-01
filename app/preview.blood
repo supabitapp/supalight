@@ -79,7 +79,7 @@ priv fn resources(mut s: supalight.app.State, name: str) {
     }
     if name == "storage" {
         s.section = .Storage
-        let _ = s.receive(.Disk, answer(r#"{"LayersSize":3251222000,"Images":[{"RepoTags":["node:22-slim"],"Size":229000000,"Containers":2},{"RepoTags":null,"Size":45400000,"SharedSize":3200000,"Containers":0}],"Containers":[{"SizeRw":21138142}],"Volumes":[{"UsageData":{"Size":1458500000}}],"BuildCache":[{"Size":421000000,"InUse":false}]}"#))
+        let _ = s.receive(.Disk, answer(r#"{"ImageUsage":{"TotalSize":3251222000,"TotalCount":2,"Items":[{"RepoTags":[],"Size":45400000,"SharedSize":3200000}]},"ContainerUsage":{"TotalSize":21138142,"TotalCount":1},"VolumeUsage":{"TotalSize":1458500000,"TotalCount":1},"BuildCacheUsage":{"TotalSize":421000000,"Reclaimable":421000000,"TotalCount":1}}"#))
     }
 }
 
