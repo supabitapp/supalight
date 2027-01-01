@@ -1,0 +1,50 @@
+Provenance of files that came from other projects.
+
+guest/virtiofs-sync.patch
+  Commit b950734b8c1c of https://github.com/libkrun/linux (tag v6.1.1-7.3.8),
+  "virtio-fs: add negotiated per-CPU synchronous queues" by Sergio Lopez,
+  GPL-2.0, unchanged. It is the guest side of VIRTIO_FS_F_SYNC.
+
+guest/virtiofs-sync-decline.patch
+  Ours, GPL-2.0. It adapts the commit above to the full-queue handling of
+  Linux 7.3.11, and sends a request again on a normal queue when the device
+  returns it from a synchronous one with a length of zero.
+
+guest/virtiofs-server.patch
+  Parts of 0002, 0003, 0013, 0043 and 0046 from guest/kernel/patches in
+  https://github.com/fieldwork-ai/lighter, ported from Linux 6.18 to 7.3.11,
+  GPL-2.0. Asking by name at open, and the two attribute flags that say who
+  changed a file, are ours. Spinning for a reply is left out.
+
+guest/intel-memory-order.patch
+  guest/kernel/patches/intel-memory-order.patch of
+  https://github.com/tomanagle/vial at e258b8d, GPL-2.0, unchanged.
+
+guest/fex
+  guest/fex of https://github.com/tomanagle/vial at e258b8d, MIT License,
+  Copyright (c) 2026 The Vial authors. Names in comments and flags are changed. It builds FEX 2612.1,
+  https://github.com/FEX-Emu/FEX, MIT License, Copyright (c) 2019 Ryan Houdek.
+
+The MIT License of Vial:
+
+MIT License
+
+Copyright (c) 2026 The Vial authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -57,20 +57,9 @@ test ! -S "$SUPALIGHT_HOME/docker.sock"
 test "$(docker run --rm --pull=never -v proof:/data alpine:3.23 cat /data/result)" = saved
 docker rm slow-stop >/dev/null
 ./test/pull linux/amd64 "$node"
-docker run --rm --platform linux/amd64 "$node" sh -ec '
-    test ! -e /run/rosettad/rosetta.sock
-    test "$(node -p process.arch)" = x64'
+test "$(docker run --rm --platform linux/amd64 "$node" node -p process.arch)" = x64
 python3 test/datagrams.py "$node" linux/amd64
-for _ in 1 2; do
-    docker run --rm --platform linux/amd64 --user node \
-        --device=supalight.dev/rosetta=cached "$node" sh -ec '
-            test -S /run/rosettad/rosetta.sock
-            test -w /run/rosettad/rosetta.sock
-            test ! -w /run/rosettad
-            test "$(node -p process.arch)" = x64'
-done
-docker run --rm --platform linux/amd64 --runtime=runc "$node" test ! -e /run/rosettad/rosetta.sock
-docker run --rm alpine:3.23 test ! -e /run/rosettad/rosetta.sock
+test "$(docker run --rm --platform linux/amd64 --user node --runtime=runc "$node" node -p process.arch)" = x64
 python3 test/settings.py "$cli"
 python3 test/share.py "$cli"
 "$cli" stop

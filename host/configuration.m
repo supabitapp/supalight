@@ -1,49 +1,17 @@
 #import "native.h"
 #import <Virtualization/Virtualization.h>
-#include "../guest/share.h"
 
-static NSURL *file(const uint8_t *path, size_t size) {
-    return [NSURL fileURLWithPath:sl_text(path, size)];
-}
+@interface VZLinuxRosettaDirectoryShare : NSObject
+@end
+@implementation VZLinuxRosettaDirectoryShare
++ (NSInteger)availability { return 0; }
+@end
 
-static bool rejected(NSError *error) {
-    fprintf(stderr, "VM configuration: %s\n", error.localizedDescription.UTF8String);
-    return false;
-}
-
-static void share(VZVirtualMachineConfiguration *config, NSString *tag, VZDirectoryShare *content) {
-    VZVirtioFileSystemDeviceConfiguration *device = [[VZVirtioFileSystemDeviceConfiguration alloc] initWithTag:tag];
-    device.share = content;
-    config.directorySharingDevices = [config.directorySharingDevices arrayByAddingObject:device];
-}
-
-bool sl_rosetta(VZVirtualMachineConfiguration *config) {
-    NSError *error;
-    VZLinuxRosettaDirectoryShare *rosetta = [[VZLinuxRosettaDirectoryShare alloc] initWithError:&error];
-    if (!rosetta) return rejected(error);
-    rosetta.options = [[VZLinuxRosettaUnixSocketCachingOptions alloc] init];
-    share(config, @"rosetta", rosetta);
-    return true;
-}
-
-void sl_shares(VZVirtualMachineConfiguration *config) {
-    static const char *const roots[] = {SL_SHARE_ROOTS};
-    for (size_t i = 0; i < sizeof(roots) / sizeof(*roots); i++) {
-        NSURL *root = [NSURL fileURLWithPath:@(roots[i]) isDirectory:YES];
-        VZSharedDirectory *shared = [[VZSharedDirectory alloc] initWithURL:root readOnly:NO];
-        share(config, @(roots[i] + 1), [[VZSingleDirectoryShare alloc] initWithDirectory:shared]);
-    }
-}
+bool sl_rosetta(VZVirtualMachineConfiguration *config) { return !config; }
+void sl_shares(VZVirtualMachineConfiguration *config) { (void)config; }
 
 bool sl_disk(VZVirtualMachineConfiguration *config, const uint8_t *path, size_t size, bool writable, bool fullSync) {
-    NSError *error;
-    VZDiskImageStorageDeviceAttachment *disk = [[VZDiskImageStorageDeviceAttachment alloc] initWithURL:file(path, size)
-        readOnly:!writable cachingMode:VZDiskImageCachingModeCached
-        synchronizationMode:fullSync ? VZDiskImageSynchronizationModeFull : VZDiskImageSynchronizationModeFsync
-        error:&error];
-    if (!disk) return rejected(error);
-    config.storageDevices = [config.storageDevices arrayByAddingObject:
-        [[VZVirtioBlockDeviceConfiguration alloc] initWithAttachment:disk]];
+    config.disks = [config.disks arrayByAddingObject:@{@"path": sl_text(path, size), @"writable": @(writable), @"full": @(fullSync)}];
     return true;
 }
 
@@ -58,31 +26,16 @@ bool sl_network(VZVirtualMachineConfiguration *config, const uint8_t *text, size
     NSString *string = sl_text(text, size);
     VZMACAddress *address = string ? [[VZMACAddress alloc] initWithString:string] : nil;
     if (!address.isLocallyAdministeredAddress || !address.isUnicastAddress) return false;
-    VZVirtioNetworkDeviceConfiguration *network = [[VZVirtioNetworkDeviceConfiguration alloc] init];
+    VZVirtioNetworkDeviceConfiguration *network = [VZVirtioNetworkDeviceConfiguration new];
     network.MACAddress = address;
-    network.attachment = [[VZNATNetworkDeviceAttachment alloc] init];
     config.networkDevices = @[network];
     return true;
 }
 
 void sl_linux(VZVirtualMachineConfiguration *config, const uint8_t *kernel, size_t kernelSize,
               const uint8_t *commandLine, size_t commandLineSize) {
-    VZLinuxBootLoader *loader = [[VZLinuxBootLoader alloc] initWithKernelURL:file(kernel, kernelSize)];
-    loader.commandLine = sl_text(commandLine, commandLineSize);
-    config.bootLoader = loader;
-    config.socketDevices = @[[[VZVirtioSocketDeviceConfiguration alloc] init]];
-    config.entropyDevices = @[[[VZVirtioEntropyDeviceConfiguration alloc] init]];
-    VZVirtioConsoleDeviceSerialPortConfiguration *serial = [[VZVirtioConsoleDeviceSerialPortConfiguration alloc] init];
-    serial.attachment = [[VZFileHandleSerialPortAttachment alloc] initWithFileHandleForReading:nil
-        fileHandleForWriting:NSFileHandle.fileHandleWithStandardOutput];
-    config.serialPorts = @[serial];
+    config.kernel = sl_text(kernel, kernelSize);
+    config.commandLine = sl_text(commandLine, commandLineSize);
 }
 
-bool sl_validate(VZVirtualMachineConfiguration *config) {
-    if (!VZVirtualMachine.supported) {
-        fputs("VM configuration: This Mac does not support virtual machines, so Supalight cannot run containers.\n", stderr);
-        return false;
-    }
-    NSError *error;
-    return [config validateWithError:&error] || rejected(error);
-}
+bool sl_validate(VZVirtualMachineConfiguration *config) { return config.kernel != nil; }

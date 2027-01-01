@@ -4,10 +4,12 @@ FROM base AS kernel
 RUN apk add --no-cache build-base bc bison flex perl coreutils findutils openssl openssl-dev elfutils-dev linux-headers kmod xz gmp-dev mpfr-dev mpc1-dev
 ADD --checksum=sha256:8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.xz /linux.tar.xz
 WORKDIR /linux
-COPY kernel.config virtiofs-open.patch virtiofs-cache.patch virtiofs-mac.patch /
+COPY kernel.config virtiofs-open.patch virtiofs-cache.patch virtiofs-mac.patch virtiofs-sync.patch virtiofs-sync-decline.patch virtiofs-server.patch intel-memory-order.patch /
 ENV KBUILD_BUILD_TIMESTAMP="2026-12-23 00:00:00 UTC" KBUILD_BUILD_USER=supalight KBUILD_BUILD_HOST=builder KBUILD_BUILD_VERSION=1 SOURCE_DATE_EPOCH=1797984000 KCFLAGS=-frandom-seed=1797984000
 RUN tar -xJf /linux.tar.xz --strip-components=1 && \
     patch -p1 < /virtiofs-open.patch && patch -p1 < /virtiofs-cache.patch && patch -p1 < /virtiofs-mac.patch && \
+    patch -p1 < /virtiofs-sync.patch && patch -p1 < /virtiofs-sync-decline.patch && patch -p1 < /virtiofs-server.patch && \
+    patch -p1 < /intel-memory-order.patch && \
     cp /kernel.config .config && make -s olddefconfig && \
     grep -Fxf /kernel.config .config | diff -u /kernel.config - && \
     make -s -j7 Image modules && \
@@ -25,7 +27,7 @@ COPY --from=musl /out/ /
 
 FROM base AS system
 RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs curl jq dnsmasq git procps-ng && \
-    ln -s network /sbin/share && mkdir /rosetta /Users /Volumes /private /var/folders && \
+    ln -s network /sbin/share && mkdir /Users /Volumes /private /var/folders && \
     ln -s /private/var/db /var/db && ln -s /private/etc/localtime /etc/localtime
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
 # The Docker CLI looks for these words, in lower case, to choose exit code 126 or 127. Each pair has one length.
@@ -38,7 +40,8 @@ RUN swap() { [ "${#1}" = "${#2}" ] && grep -qF "$1" /usr/bin/crun && sed -i "s/$
 COPY --from=kernel /lib/modules/ /lib/modules/
 COPY --from=kernel /src/flow.ko /src/refresh.ko /lib/
 COPY --from=programs --chmod=755 network /sbin/network
-COPY inittab rosetta.json /etc/
+COPY --from=fex --chmod=755 fex /usr/bin/fex
+COPY inittab /etc/
 COPY containerd.toml /etc/docker/containerd.d/
 COPY --chmod=755 boot shutdown lease idle /sbin/
 

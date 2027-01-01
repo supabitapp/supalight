@@ -1,0 +1,101 @@
+--- a/fs/fuse/virtio_fs.c
++++ b/fs/fuse/virtio_fs.c
+@@ -867,6 +867,35 @@
+ 
+ 	virtio_fs_request_complete(w->req, w->fsvq);
+ 	kfree(w);
++}
++
++static void virtio_fs_send_to_worker(struct virtio_fs_vq *declined_by,
++				     struct fuse_req *req)
++{
++	struct virtio_fs *fs = declined_by->vq->vdev->priv;
++	struct virtio_fs_vq *fsvq = &fs->vqs[fs->mq_map[raw_smp_processor_id()]];
++	bool connected;
++
++	kfree(req->argbuf);
++	req->argbuf = NULL;
++	clear_bit(FR_SENT, &req->flags);
++
++	spin_lock(&fsvq->lock);
++	connected = fsvq->connected;
++	if (connected) {
++		list_add_tail(&req->list, &fsvq->queued_reqs);
++		inc_in_flight_req(fsvq);
++		schedule_work(&fsvq->dispatch_work);
++	}
++	spin_unlock(&fsvq->lock);
++
++	if (!connected) {
++		req->out.h.error = -ENOTCONN;
++		fuse_request_end(req);
++	}
++	spin_lock(&declined_by->lock);
++	dec_in_flight_req(declined_by);
++	spin_unlock(&declined_by->lock);
+ }
+ 
+ static void virtio_fs_complete_requests(struct virtio_fs_vq *fsvq,
+@@ -878,6 +907,7 @@
+ 	struct fuse_req *next;
+ 	unsigned int len;
+ 	LIST_HEAD(reqs);
++	LIST_HEAD(declined);
+ 
+ 	/* Collect completed requests off the virtqueue */
+ 	spin_lock(&fsvq->lock);
+@@ -886,17 +916,25 @@
+ 			virtqueue_disable_cb(vq);
+ 
+ 		while ((req = virtqueue_get_buf(vq, &len)) != NULL) {
+-			if (!virtio_fs_verify_response(req, len)) {
++			bool unanswered = fsvq->sync && !len;
++
++			if (!unanswered && !virtio_fs_verify_response(req, len)) {
+ 				req->out.h.error = -EIO;
+ 				req->out.h.len = sizeof(struct fuse_out_header);
+ 			}
+ 			spin_lock(&fpq->lock);
+-			list_move_tail(&req->list, &reqs);
++			list_move_tail(&req->list, unanswered ? &declined : &reqs);
+ 			spin_unlock(&fpq->lock);
+ 		}
+ 	} while (!fsvq->sync && !virtqueue_enable_cb(vq));
+ 	spin_unlock(&fsvq->lock);
+ 
++	/* The device would have held up the vCPU, and has not done these. */
++	list_for_each_entry_safe(req, next, &declined, list) {
++		list_del_init(&req->list);
++		virtio_fs_send_to_worker(fsvq, req);
++	}
++
+ 	/* End requests */
+ 	list_for_each_entry_safe(req, next, &reqs, list) {
+ 		list_del_init(&req->list);
+@@ -1550,7 +1588,7 @@
+ 	vq = fsvq->vq;
+ 	ret = virtqueue_add_sgs(vq, sgs, out_sgs, in_sgs, req, GFP_ATOMIC);
+ 	if (ret < 0) {
+-		if (ret == -ENOSPC) {
++		if (ret == -ENOSPC && !fsvq->sync) {
+ 			/*
+ 			 * Queue the request before dropping fsvq->lock, so
+ 			 * virtio_fs_requests_done_work() cannot check
+@@ -1596,7 +1634,7 @@
+ 
+ out:
+ 	/* On -ENOSPC, dispatch may already have taken req. */
+-	if (ret < 0 && ret != -ENOSPC && req->argbuf) {
++	if (ret < 0 && (ret != -ENOSPC || fsvq->sync) && req->argbuf) {
+ 		kfree(req->argbuf);
+ 		req->argbuf = NULL;
+ 	}
+@@ -1654,6 +1692,8 @@
+ 			 * request to the dispatch worker, which retries with
+ 			 * GFP_KERNEL, rather than failing it outright.
+ 			 */
++			if (fsvq->sync)
++				fsvq = &fs->vqs[fs->mq_map[cpu]];
+ 			spin_lock(&fsvq->lock);
+ 			if (fsvq->connected) {
+ 				list_add_tail(&req->list, &fsvq->queued_reqs);

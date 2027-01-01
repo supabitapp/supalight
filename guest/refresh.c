@@ -403,6 +403,7 @@ static bool settled(const struct change *change)
     if (change->before != inode) return false;
     if (deleted) return true;
     if (!S_ISREG(inode->i_mode)) return false;
+    if (test_bit(FUSE_I_CHANGED_HERE, &get_fuse_inode(inode)->state)) return true;
     return inode_is_open_for_write(inode) || !in_state(inode, &change->mac) || made_here(inode, NULL, &change->mac);
 }
 

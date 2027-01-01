@@ -334,10 +334,10 @@ priv fn refusal(log: str) -> Option<str> {
     .None
 }
 
-pub fn main() -> u8 fails { NotFound } {
+pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, Machine } {
         std.sys.Process.ignore_sigpipe()
-        let home = std.sys.Env.var_non_empty("SUPALIGHT_HOME") ?? std.path.join(std.os.env("HOME")?, ".supalight")
+        let home = std.sys.Env.var_non_empty("SUPALIGHT_HOME") ?? "lab-builds-need-SUPALIGHT_HOME"
         cli(home, std.sys.Env.arg(0) ?? "help") catch {
             e => {
                 std.sys.Stdio.eprintln("${e.path}: ${e.kind.message()}")

@@ -35,7 +35,7 @@ lint-blood: deps
 		test $$result -eq 0 && printf '%s\n' "$$report" | grep -Fxq 'ok: 0 lint findings'
 
 lint-native:
-	$(CC) $(WARNINGS) -fsyntax-only -fobjc-arc host/*.m app/*.m
+	$(CC) $(WARNINGS) -Ihost -fsyntax-only -fobjc-arc host/*.m app/*.m
 	$(CC) $(WARNINGS) -fsyntax-only stream/*.c $(STREAM_TEST)
 
 lint-scripts:
@@ -112,9 +112,9 @@ stream: .build/stream/check
 	codesign --force --sign - --entitlements host/entitlements.plist $@.tmp
 	mv $@.tmp $@
 
-$(GUEST): $(wildcard guest/*) .build/linux/network
+$(GUEST): $(filter-out guest/fex,$(wildcard guest/*)) .build/linux/network .build/fex/fex
 	mkdir -p $(@D)
-	docker buildx build --platform linux/arm64 --build-context programs=.build/linux \
+	docker buildx build --platform linux/arm64 --build-context programs=.build/linux --build-context fex=.build/fex \
 		--output type=local,dest=$(@D)/../export guest
 	cd $(@D) && mv ../export/Image ../export/system.erofs ../export/installed ../export/GPL-2.0 .
 	touch $@
@@ -124,6 +124,10 @@ $(GUEST): $(wildcard guest/*) .build/linux/network
 	export BLOOD_MUSL_SYSROOT=$(abspath .build/sysroot) PATH="$(abspath .build/toolchain):$$PATH" && \
 		blood --frozen build supalight.guest.main --release --target aarch64-linux-musl -o $@.tmp
 	mv $@.tmp $@
+
+.build/fex/fex: $(wildcard guest/fex/* guest/fex/patches/*)
+	docker buildx build --platform linux/arm64 --output type=local,dest=$(@D) guest/fex
+	touch $@
 
 .build/sysroot/.ready: guest/Dockerfile
 	docker buildx build --platform linux/arm64 --target sysroot --output type=local,dest=$(@D) guest
