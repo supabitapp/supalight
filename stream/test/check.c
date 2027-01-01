@@ -246,7 +246,7 @@ static void fragmented(void) {
 static void malformed(void) {
     static const struct { unsigned frame; size_t outstanding; bool got_stop, got_fin; } cases[] = {
         {0x0000, 0, false, false}, {0x0001, WINDOW, false, false}, {0x7fff, WINDOW, false, false},
-        {0xfffc, WINDOW, false, false}, {ACK, 0, false, false}, {ACK, GRANT - 1, false, false},
+        {DATA + GRANT + 1, 0, false, false}, {0xfffc, WINDOW, false, false}, {ACK, 0, false, false}, {ACK, GRANT - 1, false, false},
         {DRAIN, 0, false, true}, {STOP, GRANT, true, false}, {DATA, 0, false, true}, {DATA + 1, 0, false, true},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {

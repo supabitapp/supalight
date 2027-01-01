@@ -2,10 +2,7 @@ import contextlib
 import http.client
 import json
 import os
-import shutil
 import subprocess
-import sys
-import tempfile
 import urllib.parse
 from pathlib import Path
 
@@ -96,29 +93,6 @@ def check_api_container(api, actions):
           f"wrong events for the API's container: {seen}")
 
 
-def check_compose(api, actions):
-    if subprocess.run(["docker", "compose", "version"], capture_output=True, timeout=10).returncode:
-        print("Skipping the Compose check because the plugin is missing", file=sys.stderr)
-        return
-    project = tempfile.mkdtemp(prefix="supalight-compose.")
-    env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSE_")}
-    compose = ["docker", "compose", "--project-directory", project, "-p", "contract", "-f", project + "/compose.yaml"]
-    try:
-        Path(project, "compose.yaml").write_text(json.dumps({"services": {"web": {
-            "image": IMAGE, "command": SERVICE, "pull_policy": "never", "stop_grace_period": "1s"}}}))
-        subprocess.run([*compose, "up", "-d"], check=True, capture_output=True, timeout=60, env=env)
-        identifier = subprocess.check_output([*compose, "ps", "-q", "--no-trunc", "web"], text=True, timeout=20, env=env).strip()
-        labels = api.call("GET", identifier + "/json")["Config"]["Labels"]
-        check(labels["com.docker.compose.service"] == "web", "API cannot see the Compose container")
-        check(docker("inspect", "-f", "{{.State.Running}}", identifier) == "true", "CLI cannot see the Compose container")
-        subprocess.run([*compose, "down", "-t", "1"], check=True, capture_output=True, timeout=60, env=env)
-        seen = actions(identifier, "destroy")
-        check(in_order(seen, "create", "start", "die", "destroy"), f"wrong events for the Compose container: {seen}")
-    finally:
-        subprocess.run([*compose, "down", "-t", "1"], capture_output=True, timeout=60, env=env)
-        shutil.rmtree(project)
-
-
 def check_limits(service):
     mib = 1024 * 1024
     fields = "{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.PidsLimit}}"
@@ -148,7 +122,6 @@ def main():
     with events() as actions, contextlib.closing(Api()) as api:
         check_cli_container(api, actions)
         check_api_container(api, actions)
-        check_compose(api, actions)
     check_service()
 
 

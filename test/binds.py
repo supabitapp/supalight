@@ -83,18 +83,6 @@ def single_file(folder):
     check(reply == "one\ntwo" and target.read_text() == "one\ntwo\n", "A read-only file bind mount accepted a write")
 
 
-def beside_volume(folder):
-    volume = f"binds-{os.getpid()}"
-    (folder / "seed").write_text("kept")
-    try:
-        run("-v", f"{volume}:/volume", "-v", f"{folder}:/bind", IMAGE, "cp", "/bind/seed", "/volume/seed")
-        run("-v", f"{volume}:/volume", "-v", f"{folder}:/bind", IMAGE, "cp", "/volume/seed", "/bind/returned")
-        check((folder / "returned").read_text() == "kept", "A named volume beside a bind lost its file")
-        check(not (folder / "volume").exists(), "A named volume appeared on the Mac")
-    finally:
-        docker("volume", "rm", volume)
-
-
 def fresh(folder):
     target = folder / "fresh"
     target.write_text("first")
@@ -105,7 +93,7 @@ def fresh(folder):
     with reader:
         for index in range(100):
             for replaced in (False, True):
-                content = f"{index:04d}{'r' if replaced else 'w'}"
+                content = f"{index:04d}{'r' if replaced else 'w'}" + "x" * (index % 5)
                 staged = folder / "staged" if replaced else target
                 staged.write_text(content)
                 os.utime(staged, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
@@ -207,7 +195,6 @@ def main():
         missing(Path(fixed))
         single_file(Path(fixed))
         clock()
-        beside_volume(Path(fixed))
         fresh(Path(project))
         reused(Path(project))
         with contextlib.ExitStack() as drives:

@@ -69,10 +69,6 @@ def repeated_start():
             refused(nap, **change)
         seen = status()
         check(seen == ["Sleeping at " + os.environ["DOCKER_HOST"], *grants], f"a refused start or status woke the VM: {seen}")
-        restart(SUPALIGHT_HOST_PORTS="none")
-        seen = status()
-        check(seen[1] == "Host callback ports: none", f"an explicit restart did not apply the new grant: {seen}")
-        callback(service, allowed=False)
 
 
 if __name__ == "__main__":

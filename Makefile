@@ -1,5 +1,5 @@
 .DELETE_ON_ERROR:
-.PHONY: all guest deps lint test sanitize smoke app bundle release-check release publish sources app-check app-preview stream
+.PHONY: all guest deps lint test sanitize smoke contract app disk release-check release publish sources app-check app-preview stream
 .PHONY: lint-blood lint-native lint-scripts lint-workflows
 
 export MACOSX_DEPLOYMENT_TARGET := 26.0
@@ -47,7 +47,6 @@ lint-workflows:
 	mise exec -- arbitre --shellcheck=shellcheck .github/workflows/*.yml
 
 test: lint $(ENGINE) .build/supalight-app stream sanitize
-	blood --frozen pkg fetch
 	blood --frozen check
 	blood --frozen test
 
@@ -58,20 +57,14 @@ sanitize: .build/stream/check-asan .build/stream/check-ubsan
 smoke: all
 	./test/smoke
 
-.PHONY: compat contract disk
-compat: all .build/docker-tools/.ready
-	python3 test/compat.py $(SUITE)
-
 contract: all .build/docker-tools/.ready
 	python3 test/contract.py $(SUITE)
 
 app: $(SIGNED)
 
-bundle: .build/$(ARCHIVE)
-
 disk: .build/$(ARCHIVE:.zip=.dmg)
 
-release-check: test app-check
+release-check: test app-check contract
 	SUPALIGHT_BIN="$(CURDIR)/$(APP)/Contents/Resources/engine/supalight" ./test/smoke
 
 release:
@@ -186,13 +179,3 @@ $(SIGNED): .build/docker-tools/.ready app/setup app/authorize.applescript app/sy
 
 .build/$(ARCHIVE:.zip=.dmg): $(SIGNED) scripts/disk-image $(wildcard app/disk/*)
 	./scripts/disk-image $(APP) $@
-
-.build/$(ARCHIVE): $(SIGNED)
-	rm -rf $@.tmp .build/unpacked
-	ditto -c -k --keepParent $(APP) $@.tmp
-	ditto -x -k $@.tmp .build/unpacked
-	codesign --verify --strict --deep .build/unpacked/Supalight.app
-	codesign --verify --strict .build/unpacked/Supalight.app/Contents/Resources/engine/supalight-vm
-	rm -rf .build/unpacked
-	mv $@.tmp $@
-	cd .build && shasum -a 256 $(ARCHIVE) > $(ARCHIVE).sha256

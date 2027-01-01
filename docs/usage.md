@@ -23,7 +23,7 @@ Open a container to switch between five tabs.
 - **Logs** shows the last 1,000 lines. Press **⌘F** to find text and **⌘G** to move between matches. Use the toolbar to show only matches, toggle timestamps and wrapping, pause or resume following, and copy logs.
 - **Terminal** opens Bash or falls back to sh. Your shell stays open when you switch tabs or containers. Type `exit` to end the session.
 - **Files** lets you browse folders, upload files and download files or folders. Folder downloads are tar archives. Open a text file up to 1 MB and press **⌘S** to save. If the file changed on disk, Supalight asks before overwriting it. Changes to a bind mount also change the file on your Mac.
-- **Stats** charts the last minute of CPU, memory, network and disk activity. Each fully used CPU counts as 100%. Rates appear after two readings. Some engines omit disk counters.
+- **Stats** charts the last minute of CPU, memory, network and disk activity. Each fully used CPU counts as 100%. Rates appear after two readings.
 
 The Files tab also works with stopped containers and images without a shell. In either case, start a container with a shell to save through a symbolic link. Save your changes before quitting. If you quit again after the warning, Supalight discards unsaved edits.
 

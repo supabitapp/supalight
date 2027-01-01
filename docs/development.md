@@ -14,7 +14,7 @@ Supalight is three programs on the Mac, one Linux system and one package that bo
 | `stream` | `stream/` | A Blood package that carries one Docker API connection over a virtio socket. The worker and the guest program both build it in. |
 | `Supalight.app` | `app/` | The window, on Blood's UI toolkit. It talks to `docker.sock` like any other Docker client and carries the engine in `Contents/Resources/engine`. |
 
-`test/` holds the smoke suite. The worker looks for the guest in a folder named `guest` next to itself, so `supalight`, `supalight-vm` and `guest` move together.
+`test/` holds the suites that run against a real VM. The worker looks for the guest in a folder named `guest` next to itself, so `supalight`, `supalight-vm` and `guest` move together.
 
 The instance folder, `~/.supalight` by default, holds `data.raw` (the ext4 disk mounted at `/var/lib` in the guest), `docker.sock`, `stop.sock`, lock files, `settings` (the values the running VM started with), `mac-address` and `machine.log` (the output of the supervisor, the worker and the guest console).
 
@@ -118,9 +118,8 @@ Before each commit, hk runs the lint checks that match the staged files. Before 
 | `make sanitize` | Runs the stream harness with AddressSanitizer and UndefinedBehaviorSanitizer in separate Blood builds. |
 | `make test` | Runs lint, type checks, Blood tests and the normal and sanitized stream harnesses. Builds the CLI, worker and app binary without starting a VM. |
 | `make guest` | Builds the Linux program, kernel, modules and system image. Module warnings fail the build. |
-| `make release-check` | Runs `make test`, `make app-check` and the smoke suite against the bundled engine without release credentials. |
-| `make compat` | Runs developer workflows in a fresh VM per test. Reports all failures and exits nonzero if any case fails. |
-| `make contract` | Checks that Supalight behaves like Docker on Linux for shared files, file watchers, the Docker API and crash recovery. Reports all failures and exits nonzero if any case fails. |
+| `make release-check` | Runs `make test`, `make app-check`, `make contract` and the smoke suite against the bundled engine without release credentials. |
+| `make contract` | Checks that Supalight behaves like Docker on Linux for shared files, file watchers, the Docker API, crash recovery and common developer workflows. Reports all failures and exits nonzero if any case fails. |
 | `make smoke` | Runs `test/smoke` against a temporary VM with its own folder under `/tmp`. Needs Python 3.9 or later. |
 | `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM. Exercises Compose logs, image inspection, container creation, a loopback HTTP request, network changes, cleanup, volume browsing and saved settings across engine restarts. |
 | `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
@@ -133,11 +132,11 @@ SUPALIGHT_BIN=$PWD/.build/Supalight.app/Contents/Resources/engine/supalight ./te
 
 The tests keep each image they pull as an archive in `.build/images` and load it from there on later runs. When Docker Hub refuses a pull, `test/pull` takes the same image from `mirror.gcr.io`.
 
-Run `make compat` separately from `make test` and `make release-check` to check supported Docker workflows. Choose a group with `make compat SUITE=Filesystem` or one test with `make compat SUITE=Testcontainers.test_guest_socket`. The groups in [test/compat.py](../test/compat.py) are `BuildKit`, `Compose`, `Filesystem`, `Ports` and `Testcontainers`.
+`make contract` runs [test/contract.py](../test/contract.py) in a fresh VM per test. Its tests state what Docker, Linux or the [user guide](usage.md) promises, so a failure is a difference that users can see. Choose a group with `make contract SUITE=Files` or one test with `make contract SUITE=Testcontainers.test_guest_socket`. `Crash` kills the VM process to imitate a power failure.
 
-The suite needs Python 3.9 or later. The Testcontainers test also needs Node.js 22.19.0 or later and npm. The first run downloads the Docker tools, images and Node client into `.build`. Each case uses its own Docker configuration and socket. The Testcontainers test checks automatic cleanup with the [guest socket override](usage.md#testcontainers).
+The suite needs Python 3.9 or later. The Testcontainers test also needs Node.js 22.19.0 or later and npm, and checks automatic cleanup with the [guest socket override](usage.md#testcontainers). The first run downloads the Docker tools, images and Node client into `.build`.
 
-`make contract` runs [test/contract.py](../test/contract.py) in a fresh VM per test. Its tests state what Docker, Linux or the [user guide](usage.md) promises, so a failure is a difference that users can see. Choose a group with `make contract SUITE=Files`. The groups are `Files`, `Watching`, `Engine` and `Crash`. `Crash` kills the VM process to imitate a power failure.
+Each VM publishes ports from 40000 upwards, so run `make smoke` while no other Supalight VM is running.
 
 To check that a test is fair, run it against another engine. Set `CONTRACT_HOST` to the socket and `CONTRACT_FOLDER` to a folder that engine shares. This skips `Crash`. Use an engine without containers you need, because the swarm test makes the engine leave its swarm.
 
@@ -175,22 +174,7 @@ For an engine you already run, use a socket path in a profile like this:
 
 An attached engine keeps its settings, data and image cache. The task runs the benchmark containers on it and leaves it running. Select `existing` alone if you want to measure that engine only.
 
-For a disposable engine, `tools` maps each pinned mise package to its executable directory inside the download. Use `daemon` for a foreground process or provide both `start` and `stop`. Each command is an array of arguments. An optional `configure` command runs first. Set `env` and `socket` to direct the engine to its private state.
-
-```json
-{
-  "dev": {
-    "env": {
-      "SUPALIGHT_HOME": "{vm}/data",
-      "SUPALIGHT_CPUS": "{cpus}",
-      "SUPALIGHT_MEMORY_MIB": "{mib}"
-    },
-    "start": ["{root}/.build/supalight", "start"],
-    "stop": ["{root}/.build/supalight", "stop"],
-    "socket": "{vm}/data/docker.sock"
-  }
-}
-```
+For a disposable engine, `tools` maps each pinned mise package to its executable directory inside the download. Use `daemon` for a foreground process or provide both `start` and `stop`. Each command is an array of arguments. An optional `configure` command runs first. Set `env` and `socket` to direct the engine to its private state. The `LOCAL` profile in [scripts/benchmark_engines.py](../scripts/benchmark_engines.py) is a complete example.
 
 The runner substitutes `{root}` (checkout), `{home}` (temporary home), `{vm}` (temporary VM directory), `{cpus}`, `{gib}` and `{mib}`. The default socket is `{vm}/docker.sock`. Choose commands that respect those directories and skip system setup. Profiles run as your Mac user.
 
@@ -229,7 +213,7 @@ The script checks response bodies, the hash and file contents. A failed target o
 
 ## Package
 
-`make app` builds `.build/Supalight.app` with the engine and command-line tools inside and signs it ad hoc. [scripts/docker-tools](../scripts/docker-tools) downloads the Apple silicon binaries and license files at build time and checks their SHA-256 hashes. `make bundle` zips the app into `.build/supalight-VERSION-arm64.zip`, unpacks the archive again, verifies the signatures of the app and the worker, and writes the checksum beside the archive. `make disk` builds `.build/supalight-VERSION-arm64.dmg` with [scripts/disk-image](../scripts/disk-image). The version comes from `package.blood`.
+`make app` builds `.build/Supalight.app` with the engine and command-line tools inside and signs it ad hoc. [scripts/docker-tools](../scripts/docker-tools) downloads the Apple silicon binaries and license files at build time and checks their SHA-256 hashes. `make disk` builds `.build/supalight-VERSION-arm64.dmg` with [scripts/disk-image](../scripts/disk-image). The version comes from `package.blood`.
 
 `app/disk/layout` is the `.DS_Store` file that places the icons and background in the disk image window. It refers to the background by volume name, so keep **Install Supalight** as the name.
 
