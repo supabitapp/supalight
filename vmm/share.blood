@@ -213,6 +213,7 @@ fn Folders.look_after(f: Folders) needs { Mac } fails { Problem } {
             f.nodes.keeper.wait(mut news, if f.nodes.has_open() { SECOND } else { FOREVER })
             changed = news.any { n => n.token == DISKS }
             if news.is_empty() { f.nodes.rest() }
+            f.nodes.close_done()
         }
     }
 }

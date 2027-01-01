@@ -26,7 +26,7 @@ priv const IMAGE_MAGIC: u32 = 0x644d5241
 priv const SEED: u64 = 72
 
 fn load(memory: Memory, kernel: str, command_line: str, cpus: u32, devices: u64) -> Start needs { Mac } fails { Problem } {
-    let fd = Mac.open(ended(kernel).view_of(), O_RDONLY | O_CLOEXEC, 0, 0, 0, 0, 0, 0, 0) catch { e => fail problem("open the kernel", e.code) }
+    let fd = Mac.open(HERE, ended(kernel).view_of(), O_RDONLY | O_CLOEXEC, 0, 0, 0, 0, 0, 0) catch { e => fail problem("open the kernel", e.code) }
     defer { let _ = Mac.close(fd) }
     let size = file_size(fd) ?? fail Problem { what: "read the size of the kernel" }
     let header: [u8; 64] = [0; 64]

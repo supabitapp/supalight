@@ -9,6 +9,8 @@ linear struct Nodes {
     parts: Vec<std.sync.Shared<std.sync.Mutex<Map<u64, Node>>>>
     others: std.sync.Shared<std.sync.Mutex<Others>>
     descriptors: std.sync.Shared<Descriptors>
+    /// Open files that nobody needs any more. To close one can take longer than all else that a request does.
+    done: std.sync.Shared<std.sync.Mutex<Vec<i32>>>
 }
 
 /// How many files are open.
@@ -39,6 +41,8 @@ struct Node {
     rested: bool = false
     /// It has no name any more, so the descriptor is the only way to it.
     nameless: bool = false
+    /// How often somebody used this folder since `rest` last came by.
+    visits: u32 = 0
 }
 
 /// Another disk can get the number of one that went away, so a file's birth is a part of what it is.
@@ -53,10 +57,13 @@ priv const PARTS: u64 = 64
 priv const OTHERS: u64 = 1 << 62
 /// With so many open files, one closes as soon as nobody uses it.
 priv const DESCRIPTORS_MAX: u64 = 16384
+/// A folder gets a descriptor after so many uses within a second or so.
+priv const BUSY: u32 = 32
 /// For the folders that are shared, which the guest never stops to know.
 const ALWAYS: u64 = 1 << 60
 
 fn Nodes.new(main: u32, keeper: Watch) -> Nodes {
+    let none_done: Vec<i32> = []
     let parts = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Map<u64, Node>>>>()
     for _ in 0..PARTS {
         let none: Map<u64, Node> = Map.new()
@@ -64,18 +71,19 @@ fn Nodes.new(main: u32, keeper: Watch) -> Nodes {
     }
     Nodes {
         main, keeper, parts: move parts, others: std.sync.Shared.new_mutex(Others { numbers: Map.new(), next: OTHERS, disks: [] })
-        descriptors: std.sync.Shared.new(Descriptors { count: std.sync.Atomic.new(0u64) })
+        descriptors: std.sync.Shared.new(Descriptors { count: std.sync.Atomic.new(0u64) }), done: std.sync.Shared.new_mutex(move none_done)
     }
 }
 
 fn Nodes.share(n: Nodes) -> Nodes {
     let parts = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Map<u64, Node>>>>()
     for i in 0..PARTS { parts.push_linear(n.parts[i].share()) }
-    Nodes { main: n.main, keeper: n.keeper, parts: move parts, others: n.others.share(), descriptors: n.descriptors.share() }
+    Nodes { main: n.main, keeper: n.keeper, parts: move parts, others: n.others.share(), descriptors: n.descriptors.share(), done: n.done.share() }
 }
 
 fn Nodes.release(move n: Nodes) {
-    let Nodes { parts, others, descriptors, .. } = move n
+    let Nodes { parts, others, descriptors, done, .. } = move n
+    done.release_mutex()
     parts.drain_with { move p => p.release_mutex() }
     others.release_mutex()
     descriptors.release()
@@ -89,9 +97,14 @@ fn Nodes.number_of(n: Nodes, f: Facts) -> Option<u64> {
     if f.device == n.main && f.file < OTHERS { .Some(f.file) } else { n.others.with_mutex { mut o => o.numbers.lookup((f.device, f.file, f.born)) } }
 }
 
-/// Counts that the guest hears of the file that was found at `path`. Returns its number.
-fn Nodes.enter(n: Nodes, f: Facts, path: std.bytes.Bytes, lookups: u64) -> u64 needs { Mac } {
-    let kind = if f.device == n.main { DiskKind { device: n.main, far: false, numbered: true } } else { n.kind_of(f.device, path) }
+/// Counts that the guest hears of the file that was found as `name` in a folder. Returns its number.
+fn Nodes.enter(n: Nodes, f: Facts, folder: u64, name: [u8], lookups: u64) -> u64 needs { Mac } {
+    let kind = DiskKind { device: n.main, far: false, numbered: true }
+    let path = std.bytes.Bytes.new()
+    if f.device != n.main {
+        path = n.path(folder, name) ?? std.bytes.Bytes.new()
+        kind = n.kind_of(f.device, path)
+    }
     let number = n.number_of(f) ?? n.others.with_mutex { mut o =>
         o.next += 1
         o.numbers.insert((f.device, f.file, f.born), o.next)
@@ -101,7 +114,7 @@ fn Nodes.enter(n: Nodes, f: Facts, path: std.bytes.Bytes, lookups: u64) -> u64 n
         let i = p.index_of_opt(number) ?? p.put(number, Node { device: f.device, file: f.file, born: f.born, far: kind.far, path: std.bytes.Bytes.new() })
         let nodes = p.values_view_mut()
         nodes[i].lookups += lookups
-        if !kind.numbered { nodes[i].path = path.clone() }
+        if !kind.numbered { nodes[i].path = path }
     }
     number
 }
@@ -151,6 +164,34 @@ fn Nodes.path(n: Nodes, number: u64, name: [u8]) -> std.bytes.Bytes fails { std.
     out
 }
 
+/// A file by its name in a folder. Call `part_with` afterwards.
+fn Nodes.place(n: Nodes, folder: u64, name: [u8]) -> Place needs { Mac } fails { std.os.Errno } {
+    if n.visit(folder) is .Some(fd) {
+        let out = std.bytes.Bytes.with_capacity(name.len() + 1)
+        out.push_bytes(name)
+        out.push_byte(0)
+        return Place { at: fd, name: out }
+    }
+    Place { name: n.path(folder, name)? }
+}
+
+fn Nodes.part_with(n: Nodes, folder: u64, p: Place) needs { Mac } { if p.at != HERE { n.leave(folder) } }
+
+/// The descriptor of a folder that is used a lot. macOS finds a name from there in half the time.
+priv fn Nodes.visit(n: Nodes, folder: u64) -> Option<i32> needs { Mac } {
+    if n.join(folder, false) is .Some(fd) { return .Some(fd) }
+    let busy = n.parts[part_of(folder)].with_mutex { mut p =>
+        let i = p.index_of_opt(folder) ?? return false
+        let nodes = p.values_view_mut()
+        nodes[i].visits += 1
+        nodes[i].visits > BUSY && !nodes[i].far
+    }
+    if !busy { return .None }
+    let path = n.path(folder, b"") ?? return .None
+    let fd = open_file(Place { name: path }, O_RDONLY, 0) ?? return .None
+    n.keep_open(folder, fd, false)
+}
+
 fn Nodes.is_far(n: Nodes, number: u64) -> bool {
     number >= OTHERS && n.parts[part_of(number)].with_mutex { mut p => if p.get_view(number) is .Some(node) { node.far } else { false } }
 }
@@ -159,6 +200,11 @@ fn Nodes.is_far(n: Nodes, number: u64) -> bool {
 fn Nodes.identity(n: Nodes, number: u64) -> (u32, u64) {
     if number < OTHERS { return (n.main, number) }
     n.parts[part_of(number)].with_mutex { mut p => if p.get_view(number) is .Some(node) { (node.device, node.file) } else { (0, 0) } }
+}
+
+/// Whether any file is known by its path.
+fn Nodes.has_paths(n: Nodes) -> bool {
+    n.others.with_mutex { mut o => o.disks.any { d => !d.numbered } }
 }
 
 /// Something moved. Paths that are kept have to follow.
@@ -246,7 +292,7 @@ fn Nodes.keep_open(n: Nodes, number: u64, fd: i32, writes: bool) -> Option<i32> 
     }
     let open = n.descriptors.with { d => d.count.fetch_add(1, .Relaxed) }
     if open == 0 { n.keeper.wake() }
-    n.close_all([spare])
+    n.let_go([spare])
     if used == NO_FILE { .None } else { .Some(used) }
 }
 
@@ -269,7 +315,7 @@ fn Nodes.leave(n: Nodes, number: u64) needs { Mac } {
         if nodes[i].nameless || !nodes[i].far && !crowded { return [NO_FILE, older] }
         [std.mem.replace(mut nodes[i].fd, NO_FILE), older]
     }
-    n.close_all(done)
+    if n.is_far(number) { n.close_all(done) } else { n.let_go(done) }
 }
 
 priv fn Nodes.close_all(n: Nodes, files: [i32]) needs { Mac } {
@@ -280,6 +326,22 @@ priv fn Nodes.close_all(n: Nodes, files: [i32]) needs { Mac } {
     }
 }
 
+/// Has the keeper close them, unless that would have to wait for another computer.
+priv fn Nodes.let_go(n: Nodes, files: [i32]) needs { Mac } {
+    let first = n.done.with_mutex { mut d =>
+        let before = d.len()
+        for fd in files { if fd != NO_FILE { d.push(fd) } }
+        before == 0 && d.len() > 0
+    }
+    if first { n.keeper.wake() }
+}
+
+fn Nodes.close_done(n: Nodes) needs { Mac } {
+    let none: Vec<i32> = []
+    let files = n.done.with_mutex { mut d => std.mem.replace(mut d, move none) }
+    n.close_all(files)
+}
+
 /// The last name of a file is about to go. Its descriptor stays for as long as the guest knows it.
 fn Nodes.lose_name(n: Nodes, number: u64) {
     n.parts[part_of(number)].with_mutex { mut p =>
@@ -287,10 +349,6 @@ fn Nodes.lose_name(n: Nodes, number: u64) {
         let nodes = p.values_view_mut()
         nodes[i].nameless = true
     }
-}
-
-fn Nodes.is_nameless(n: Nodes, number: u64) -> bool {
-    n.parts[part_of(number)].with_mutex { mut p => if p.get_view(number) is .Some(node) { node.nameless } else { false } }
 }
 
 fn Nodes.knows(n: Nodes, number: u64) -> bool { n.parts[part_of(number)].with_mutex { mut p => p.contains(number) } }
@@ -307,7 +365,7 @@ fn Nodes.forget(n: Nodes, number: u64, lookups: u64) needs { Mac } {
         (Option.Some(identity), fd)
     }
     if gone is .Some(identity) && number >= OTHERS { n.others.with_mutex { mut o => let _ = o.numbers.remove(identity) } }
-    n.close_all([fd])
+    n.let_go([fd])
 }
 
 /// Closes the files that nobody used since the last call.
@@ -317,6 +375,7 @@ fn Nodes.rest(n: Nodes) needs { Mac } {
         n.parts[i].with_mutex { mut p =>
             let nodes = p.values_view_mut()
             for node in mut nodes {
+                node.visits = 0
                 if node.fd == NO_FILE || node.users > 0 || node.nameless { continue }
                 if node.rested { done.push(std.mem.replace(mut node.fd, NO_FILE)) } else { node.rested = true }
             }

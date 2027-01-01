@@ -48,7 +48,7 @@ priv const F_FULLFSYNC: i32 = 51
 
 fn Disk.open(slot: u64, plan: DiskPlan) -> Disk needs { Mac } fails { Problem } {
     let how = if plan.writable { O_RDWR } else { O_RDONLY }
-    let fd = Mac.open(ended(plan.path).view_of(), how | O_CLOEXEC, 0, 0, 0, 0, 0, 0, 0) catch { e => fail problem("open disk $slot", e.code) }
+    let fd = Mac.open(HERE, ended(plan.path).view_of(), how | O_CLOEXEC, 0, 0, 0, 0, 0, 0) catch { e => fail problem("open disk $slot", e.code) }
     if plan.writable { let _ = Mac.lock(fd, LOCK_ALONE) catch { e => fail problem("another machine uses disk $slot", e.code) } }
     let size = file_size(fd) ?? fail Problem { what: "read the size of disk $slot" }
     let workers = Workers { bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(false), taken: std.sync.Atomic.new(0u64) }

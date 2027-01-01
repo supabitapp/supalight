@@ -52,7 +52,7 @@ fn find_mounts() -> Mounts needs { Mac } {
         // A folder inside another one of them is on a disk where everything takes long anyway.
         let inside = places.any { other => place.starts_with("$other/") }
         if inside { continue }
-        let folder = look_at(ended(if slash == 0 { "/" } else { place[..slash].clone() })) ?? continue
+        let folder = look_at(whole(if slash == 0 { "/" } else { place[..slash].clone() })) ?? continue
         let name = std.bytes.Bytes.new()
         name.push_str(place[slash + 1..])
         found.push(Mount { device: folder.device, folder: folder.file, name })

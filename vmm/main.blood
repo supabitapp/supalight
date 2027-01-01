@@ -83,8 +83,8 @@ priv fn build(config: Config, disks: [DiskPlan], shares: [SharePlan]) needs { Ma
     create_machine(RAM + config.memory)?
     create_gic()?
     let memory = Memory.new(config.memory)?
-    let home = look_at(ended("/Users")) catch { e => fail problem("look at /Users", e.code) }
-    let volumes = look_at(ended("/Volumes")) catch { e => fail problem("look at /Volumes", e.code) }
+    let home = look_at(whole("/Users")) catch { e => fail problem("look at /Users", e.code) }
+    let volumes = look_at(whole("/Volumes")) catch { e => fail problem("look at /Volumes", e.code) }
     let devices: Vec<Device> = [.Console, .Entropy, .Balloon, .Exchange, .Network]
     let network = Network.new(4, config.mac)?
     let models: Vec<Model> = [console_model(), entropy_model(), balloon_model(), Exchange.model(), network.model()]
@@ -105,9 +105,8 @@ priv fn build(config: Config, disks: [DiskPlan], shares: [SharePlan]) needs { Ma
         machine.disks.push_linear(move disk)
     }
     for share in shares {
-        let path = ended(share.path)
-        let facts = look_at(path) catch { e => fail problem("look at ${share.path}", e.code) }
-        machine.shares.push(Share { slot: devices.len(), root: machine.folders.nodes.enter(facts, path, ALWAYS) })
+        let facts = look_at(whole(share.path)) catch { e => fail problem("look at ${share.path}", e.code) }
+        machine.shares.push(Share { slot: devices.len(), root: machine.folders.nodes.enter(facts, 0, b"", ALWAYS) })
         models.push(share_model(share.tag, config.cpus))
         devices.push(.Share { n: machine.shares.len() - 1 })
     }

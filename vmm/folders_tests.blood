@@ -5,10 +5,10 @@ linear struct Shop { folders: Folders, path: str, root: u64, place: Span }
 
 priv fn Shop.open() -> Shop needs { Mac, std.sys.Env, std.sys.Fs } fails { Problem, std.os.Errno, std.sys.IoError } {
     let path = std.sys.Fs.resolve(std.r#test.TempDir.with_prefix("share")?.keep())?
-    let facts = look_at(ended(path))?
+    let facts = look_at(whole(path))?
     let place = Span { at: scratch(0x10000)?, len: 0x10000 }
     let folders = Folders.new(facts.device, 0, false)?
-    Shop { root: folders.nodes.enter(facts, ended(path), ALWAYS), folders: move folders, path, place }
+    Shop { root: folders.nodes.enter(facts, 0, b"", ALWAYS), folders: move folders, path, place }
 }
 
 priv fn Shop.close(move s: Shop) needs { std.sys.Fs } {

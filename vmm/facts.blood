@@ -44,9 +44,14 @@ priv const NO_TAGS: u64 = 2
 const HERE: i32 = -2
 const AT_NO_FOLLOW: i32 = 0x20
 
-fn look_at(path: std.bytes.Bytes) -> Facts needs { Mac } fails { std.os.Errno } {
+/// A file by its name in the open folder `at`, or by a whole path if that is `HERE`. Both end with a zero.
+struct Place { at: i32 = HERE, name: std.bytes.Bytes }
+
+fn whole(path: str) -> Place { Place { name: ended(path) } }
+
+fn look_at(p: Place) -> Facts needs { Mac } fails { std.os.Errno } {
     let b: [u8; 1100] = [0; 1100]
-    let _ = Mac.about(path.view_of(), WANTED, mut b, HOW)?
+    let _ = Mac.about(p.at, p.name.view_of(), WANTED, mut b, HOW)?
     read_facts(b, AT_FACTS)
 }
 
