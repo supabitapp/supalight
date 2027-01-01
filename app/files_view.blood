@@ -3,7 +3,20 @@ namespace supalight.app
 priv const FILE_CHROME: f32 = 139.0
 priv const FILE_RULER: str = "0000000000000000000000000000000000000000000000000000000000000000"
 
-fn files_panel(s: State, l: Look, mut v: ui.View<Msg>, _c: Container) {
+fn volume_browser(s: State, l: Look, mut v: ui.View<Msg>, key: VolumeKey) {
+    v.row("top", ui.Box { h: .Fixed { pt: 56.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        icon_button(l, mut v, "back", "Back to volumes", "chevron.left", .Back)
+        words(mut v, "title", clipped(mut v, key.name, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), v.width() - SIDEBAR - 150.0), 15.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
+        v.describe_label(key.name)
+        words(mut v, "mode", "Read-only", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
+    }
+    ui.kit.divider_h(mut v, "rule", l.theme)
+    if s.agreed { return files_panel(s, l, mut v) }
+    empty(l, mut v, "Browse the files in this volume?", "Supalight reads them through a temporary container that cannot change the volume or reach the network. No image is pulled, and the container is removed after each read.", "Browse files", file_act(.Allow))
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+}
+
+fn files_panel(s: State, l: Look, mut v: ui.View<Msg>) {
     v.col("files", ui.Box.fill()) { mut v =>
         file_toolbar(s, l, mut v)
         ui.kit.divider_h(mut v, "line", l.theme)
@@ -54,7 +67,7 @@ priv fn file_toolbar(s: State, l: Look, mut v: ui.View<Msg>) {
             v.spacer("push", .Fill, .Fixed { pt: 1.0 })
             if s.files.slow { words(mut v, "status", "Loading…", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
             icon_button(l, mut v, "reload", "Refresh this folder", "arrow.clockwise", file_act(.Reload))
-            icon_button(l, mut v, "upload", "Upload files to this folder", "square.and.arrow.up", file_act(.Upload))
+            if s.files.volume.is_none() { icon_button(l, mut v, "upload", "Upload files to this folder", "square.and.arrow.up", file_act(.Upload)) }
             return
         }
         let name = file_name(s.files.doc.path)
@@ -70,7 +83,7 @@ priv fn file_toolbar(s: State, l: Look, mut v: ui.View<Msg>) {
         v.describe_live_polite()
         icon_button(l, mut v, "reload", "Reload $name", "arrow.clockwise", file_act(.Reload))
         icon_button(l, mut v, "download", "Download $name", "square.and.arrow.down", file_act(.Download { path: s.files.doc.path.clone(), pack: false }))
-        if s.files.pane == .Text {
+        if s.files.pane == .Text && s.files.volume.is_none() {
             v.spacer("before", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
             if dirty && s.files.transfer == "" && !(s.files.notice is .Leave | .Reload | .Changed) { file_button(l, mut v, "save", "Save", true, file_act(.Save { leave: false, force: false })) } else { file_idle_save(l, mut v) }
         }
@@ -186,7 +199,7 @@ priv fn file_blocked(s: State, l: Look, mut v: ui.View<Msg>, why: FileBlock) {
     match why {
         .Large => file_message(l, mut v, "This file is too large to open here", "Text files up to 1 MB open in Supalight.", "Download", move download)
         .Binary => file_message(l, mut v, "This file is not text", "Download it to open it in another app.", "Download", move download)
-        .Special => file_message(l, mut v, "This item is not a regular file", "Devices, sockets and pipes cannot be opened.", "", .Dismiss)
+        .Special => file_message(l, mut v, "This item is not a regular file", if s.files.volume.is_some() { "It is not a regular file, or it points outside the volume." } else { "Devices, sockets and pipes cannot be opened." }, "", .Dismiss)
     }
 }
 
@@ -202,7 +215,7 @@ priv fn file_folder(s: State, l: Look, mut v: ui.View<Msg>) {
         if s.files.notice is .Failed { file_message(l, mut v, "These files could not be read", "", "Try again", .Go { path: s.files.path.clone() }) }
         return
     }
-    if s.files.entries.is_empty() { return file_message(l, mut v, "This folder is empty", "Files you upload appear here.", "", .Dismiss) }
+    if s.files.entries.is_empty() { return file_message(l, mut v, "This folder is empty", if s.files.volume.is_some() { "" } else { "Files you upload appear here." }, "", .Dismiss) }
     let panel = v.width() - SIDEBAR
     let dated = panel >= 560.0
     let room = panel - if dated { 294.0 } else { 174.0 }
@@ -243,7 +256,7 @@ priv fn file_row(s: State, l: Look, mut v: ui.View<Msg>, e: FileEntry, room: f32
         if dated { words(mut v, "age", if e.modified > 0 { age(e.modified, s.now) } else { "" }, 12.0, ui.FACE_REGULAR, l.t.muted, .Fixed { pt: 110.0 }) }
         let size_st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(l.t.muted) })
         v.text_box("size", if e.size is .Some(n) { bytes(n.to_i64()) } else { "" }, .Fixed { pt: 60.0 }, .Hug, size_st)
-        if e.kind == .Other {
+        if e.kind == .Other || folder && s.files.volume.is_some() {
             v.spacer("download", .Fixed { pt: ACTION }, .Fixed { pt: ACTION })
         } else {
             icon_button(l, mut v, "download", if folder { "Download $label as a tar archive" } else { "Download $label" }, "square.and.arrow.down", file_act(.Download { path: path.clone(), pack: folder }))
@@ -290,7 +303,7 @@ priv fn file_editor(s: State, l: Look, mut v: ui.View<Msg>) {
     let count = d.text.starts.len()
     let gutter = file_digits(count).to_f32() * cell + 28.0
     let wide = v.width() - SIDEBAR
-    let tall = std.num.max(v.height() - FILE_CHROME, FILE_LINE)
+    let tall = std.num.max(v.height() - if s.files.volume.is_some() { 99.0 } else { FILE_CHROME }, FILE_LINE)
     let st = v.style(ui.Style { bg: .Some(l.t.bg), clip_children: true })
     v.col("text", ui.Box { style: st, ..ui.Box.fill() }) { mut v =>
         let first = (std.num.max(d.down - FILE_PAD, 0.0) / FILE_LINE).to_u64()

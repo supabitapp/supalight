@@ -189,10 +189,9 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
         .SettingsAction { action } => update_settings(mut s, move action)
         .BrowseVolume { name, made } => {
             cancel_detail(mut s)
-            s.reset_detail(.None, .Logs)
-            s.browser = .Some(VolumeBrowser { name: move name, made: move made })
+            s.reset_detail(.None, .Files)
+            s.files = FileState { id: "$made $name", name: name.clone(), next: if s.agreed { .Some(.List { path: "/" }) } else { .None }, volume: .Some(VolumeKey { name: move name, made: move made }) }
         }
-        .VolumeAction { action } => update_volume(mut s, move action)
         .Image { id, page } => {
             let .Some(at) = std.slice.find_index(s.images, { i => i.id == id }) else { return }
             let panel = ImagePanel { id: id.clone(), title: s.images[at].name(), size: s.images[at].size, page }
@@ -356,8 +355,6 @@ pub fn main() -> u8 fails { std.NotFound } {
         defer close_terminals(move terminals)
         let runner = ui.app.Runner.open<ui.app.Main, Msg>()
         defer runner.close()
-        let volumes = VolumeJobs {}
-        defer close_volume(move volumes)
         let jobs = FileJobs {}
         defer close_files(move jobs)
         while runner.next(
@@ -365,7 +362,6 @@ pub fn main() -> u8 fails { std.NotFound } {
             { s, mut shell =>
                 declare(s, mut shell)
                 watch_terminals(terminals, mut shell)
-                watch_volume(s, volumes, mut shell)
                 watch_menubar(bar, mut shell)
             },
             { _, s, mut v => draw(s, mut v) },
@@ -373,7 +369,6 @@ pub fn main() -> u8 fails { std.NotFound } {
         ) {
             if drive_files(mut state, mut jobs) { runner.invalidate(ui.app.MAIN) }
             if drive_settings(mut state) { runner.invalidate(ui.app.MAIN) }
-            if drive_volume(mut state, mut volumes) { runner.invalidate(ui.app.MAIN) }
             copy_pending(mut runner, mut state)
             follow(mut runner, mut state)
             drive_terminals(mut runner, mut state, mut terminals)

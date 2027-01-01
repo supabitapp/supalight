@@ -27,7 +27,6 @@ pub enum Msg {
     Input { field: InputField, text: str }
     SettingsAction { action: SettingsMsg }
     BrowseVolume { name: str, made: str }
-    VolumeAction { action: VolumeMsg }
     RunImage
     ReloadResources
     AddNetwork
@@ -110,7 +109,7 @@ pub struct State {
     disk: Option<DiskSummary> = .None
     cleanup: str = ""
     preferences: Preferences = Preferences {}
-    browser: Option<VolumeBrowser> = .None
+    agreed: bool = false
     image: Option<ImagePanel> = .None
     project: Option<Project> = .None
     parent_project: str = ""
@@ -220,8 +219,8 @@ pub fn State.receive(mut s: State, purpose: Purpose, raw: [u8]) -> bool {
             let list: Option<Vec<Volume>> = try volumes(reply.body)
             if move list is .Some(found) {
                 s.volumes = move found
-                if s.browser is .Some(b) && !std.slice.any(s.volumes, { volume => volume.name == b.name && volume.created == b.made }) {
-                    s.browser = .None
+                if s.files.volume is .Some(b) && !std.slice.any(s.volumes, { volume => volume.name == b.name && volume.created == b.made }) {
+                    s.files = FileState {}
                     s.problem = "This volume was removed or replaced."
                 }
             }

@@ -22,7 +22,7 @@ priv fn editing(text: str) -> State {
 priv fn result(route: FileRoute, move work: FileWork, code: u8, out: str, reason: str) -> FileResult {
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(out)
-    FileResult { id: "web", name: "shop-web-1", route, work: move work, out: move bytes, heads: [], code: .Some(code), reason: reason.clone(), spilled: false }
+    FileResult { id: "web", name: "shop-web-1", route: route.clone(), work: move work, out: move bytes, heads: [], code: .Some(code), reason: reason.clone(), spilled: false }
 }
 
 priv fn write(mut s: State, text: str) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } { update_files(mut s, .Input { input: .Text { text: text.clone() }, view: FACE }) }
@@ -237,6 +237,7 @@ test "native dialogs start transfers and cancelling them does nothing" {
 test "errors read as sentences without shell noise" {
     assert file_reason("sh: line 1: can't create /x: Read-only file system\n") == "Read-only file system"
     assert file_reason("Error response from daemon: Could not find the file /x in container abc\n") == "Could not find the file /x"
+    assert file_reason("docker: Error response from daemon: create db: no such volume\n\nRun 'docker run --help' for more information\n") == "create db: no such volume"
     assert file_sentence("Could not save x", "read-only file system") == "Could not save x. Read-only file system."
 }
 

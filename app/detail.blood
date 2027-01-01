@@ -16,7 +16,6 @@ fn State.reset_detail(mut s: State, move open: Option<str>, tab: Tab) {
     s.parent_project = if open.is_some() && s.project is .Some(p) { p.name.clone() } else { "" }
     s.project = .None
     s.image = .None
-    s.browser = .None
     s.open = move open
     s.tab = tab
     s.listing.menu = .None
@@ -98,7 +97,7 @@ fn detail(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
         .Info => info_panel(s, l, mut v, c)
         .Logs => logs(s, l, mut v)
         .Terminal => terminal_panel(s, l, mut v, c)
-        .Files => files_panel(s, l, mut v, c)
+        .Files => files_panel(s, l, mut v)
         .Stats => stats_panel(s, l, mut v, c)
     }
 }

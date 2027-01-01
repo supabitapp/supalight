@@ -52,8 +52,9 @@ priv fn resources(mut s: supalight.app.State, name: str) {
     }
     if name == "volume" {
         s.section = .Volumes
-        s.browser = .Some(supalight.app.VolumeBrowser {
-            name: "shop_db", made: "2026-12-01T09:30:00Z", gate: .Open, listed: true
+        s.agreed = true
+        s.files = supalight.app.FileState {
+            id: "shop_db", name: "shop_db", volume: .Some(supalight.app.VolumeKey { name: "shop_db", made: "2026-12-01T09:30:00Z" }), listed: true
             entries: [
                 supalight.app.FileEntry { name: "base", kind: .Folder }
                 supalight.app.FileEntry { name: "global", kind: .Folder }
@@ -61,7 +62,7 @@ priv fn resources(mut s: supalight.app.State, name: str) {
                 supalight.app.FileEntry { name: "PG_VERSION", kind: .File, size: .Some(3) }
                 supalight.app.FileEntry { name: "postgresql.conf", kind: .File, size: .Some(31520) }
             ]
-        })
+        }
     }
     if name == "settings" {
         s.section = .Settings

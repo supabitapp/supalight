@@ -10,8 +10,6 @@ case $1 in
 esac
 "#
 
-priv const VOLUME_FACE: FileView = FileView { w: 420.0, h: 200.0, cell: 7.0, gutter: 42.0 }
-
 priv fn volume_stub(folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let docker = std.path.join(folder, "docker")
     std.sys.write_text(docker, VOLUME_STUB)?
@@ -33,41 +31,33 @@ priv fn await_stub(docker: str, call: str) -> bool needs { std.sys.Process } {
     output is .Some(o) && o.status == .Code(0)
 }
 
-priv fn start_volume(docker: str, move work: VolumeWork) -> VolumeJob needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    volume_start(docker, "/nowhere", VolumeKey { name: "db", made: "then" }, move work)?
+priv fn start_volume(docker: str, move work: FileWork) -> FileJob needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { FileRefused } {
+    file_start(docker, "/nowhere", "db", "db", .Volume { key: VolumeKey { name: "db", made: "then" } }, move work)?
 }
 
-priv fn run_volume(docker: str, move work: VolumeWork) -> VolumeResult needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn run_volume(docker: str, move work: FileWork) -> FileResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { FileRefused } {
+    let ending = Vec.new_linear<std.sys.IoChild>()
+    defer file_leave(move ending)
     let job = start_volume(docker, move work)?
-    while !job.pump(std.sys.Clock.now() + FILE_BUDGET) { std.time.sleep(std.time.millis(1)) }
-    job.finish()
+    while !job.pump(std.sys.Clock.now() + 8000000) { std.time.sleep(std.time.millis(1)) }
+    job.finish(mut ending)
 }
 
 priv fn browsing_volume() -> State {
-    let s = preview.sample(true)
+    let s = browsing()
     s.section = .Volumes
-    s.browser = .Some(VolumeBrowser { name: "shop_db", made: "2026-12-01T09:30:00Z", gate: .Open, path: "/data", listed: true, entries: [
-        FileEntry { name: "base", kind: .Folder }, FileEntry { name: "notes", kind: .File, size: .Some(5) }, FileEntry { name: "socket", kind: .Other }
-    ] })
+    s.open = .None
+    s.agreed = true
+    s.files.volume = .Some(VolumeKey { name: "shop_db", made: "2026-12-01T09:30:00Z" })
     s
 }
-
-priv fn volume_result(move work: VolumeWork, code: u8, out: str, reason: str) -> VolumeResult {
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_str(out)
-    VolumeResult { key: VolumeKey { name: "shop_db", made: "2026-12-01T09:30:00Z" }, work: move work, out: move bytes, code: .Some(code), reason: reason.clone() }
-}
-
-priv fn folder(path: str) -> VolumeWork { .Read { read: .Folder { path: path.clone() } } }
-
-priv fn file(path: str) -> VolumeWork { .Read { read: .File { path: path.clone() } } }
 
 test "a read mounts only an existing volume, read-only, and removes what it made" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("supalight-volume-test")?
         defer dir.close_quiet()
         let docker = volume_stub(dir.path())?
-        let r = run_volume(docker, file("/a b"))?
+        let r = run_volume(docker, .Read { path: "/a b", link: false })?
         assert r.code == .Some(0) && std.bytes.eq(r.out, std.bytes.of_str("data"))
         let log = stub_log(docker)
         assert log.contains("--mount type=volume,src=db,dst=/volume,readonly,volume-nocopy,volume-opt=supalight-existing-only=1 sha256:empty")
@@ -76,22 +66,17 @@ test "a read mounts only an existing volume, read-only, and removes what it made
     }
 }
 
-test "a replaced volume or a short download leaves the chosen file alone" {
+test "a replaced volume or a short download leaves no file to place" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("supalight-volume-test")?
         defer dir.close_quiet()
         let docker = volume_stub(dir.path())?
-        let to = std.path.join(dir.path(), "kept")
-        std.sys.write_text(to, "before")?
-        std.sys.write_text("$docker.made", "later\n")?
-        assert run_volume(docker, .Save { save: VolumeSave { path: "/a", to: to.clone() } })?.code == .Some(5)
-        std.sys.write_text("$docker.made", "then\n")?
-        std.sys.write_text("$docker.size", "9\n")?
-        assert run_volume(docker, .Save { save: VolumeSave { path: "/a", to: to.clone() } })?.code == .Some(6)
-        assert std.sys.Fs.read_text(to)? == "before"
-        std.sys.write_text("$docker.size", "4\n")?
-        assert run_volume(docker, .Save { save: VolumeSave { path: "/a", to: to.clone() } })?.code == .Some(0)
-        assert std.sys.Fs.read_text(to)? == "data"
+        for (made, size, code) in [("later", "4", 5u8), ("then", "9", 4), ("then", "4", 0)] {
+            std.sys.write_text("$docker.made", "$made\n")?
+            std.sys.write_text("$docker.size", "$size\n")?
+            assert run_volume(docker, .Fetch { path: "/a", pack: false, stage: dir.path().clone(), to: "/nowhere" })?.code == .Some(code)
+            assert std.sys.Fs.exists(std.path.join(dir.path(), "data"))? == (code == 0)
+        }
     }
 }
 
@@ -101,146 +86,51 @@ test "closing the app stops a running read and removes its container and image" 
         defer dir.close_quiet()
         let docker = volume_stub(dir.path())?
         std.sys.write_text("$docker.hang", "")?
-        let job = start_volume(docker, folder("/"))?
+        let job = start_volume(docker, .List { path: "/" })?
         let started = await_stub(docker, "run --rm")
-        close_volume(VolumeJobs { read: .Some(move job) })
+        close_files(FileJobs { browse: .Some(move job) })
         assert started && await_stub(docker, "rmi sha256:empty")
         assert stub_log(docker).contains("rm -f supalight-volume.")
     }
 }
 
-test "Docker's errors lose their prefix and usage hint" {
-    assert volume_reason("docker: Error response from daemon: create db: no such volume\n\nRun 'docker run --help' for more information\n") == "create db: no such volume"
-    assert volume_reason("failed to connect\n") == "failed to connect"
-}
-
-test "the first volume asks before it is read and later ones do not" {
-    provide { std.sys.Host, ui.desktop.Host.Memory } {
-        let s = browsing_volume()
-        s.browser = .Some(VolumeBrowser { name: "shop_db", made: "then" })
-        let jobs = VolumeJobs {}
-        defer close_volume(move jobs)
-        let _ = drive_volume(mut s, mut jobs)
-        assert s.browser is .Some(b) && b.gate == .Asking && b.next.is_none() && jobs.read.is_none()
-        jobs.agreed = true
-        s.browser = .Some(VolumeBrowser { name: "wiki_pages", made: "then" })
-        let _ = drive_volume(mut s, mut jobs)
-        assert s.browser is .Some(b) && b.gate == .Open
-    }
-}
-
 test "a volume Docker's mount syntax could misread is never mounted" {
-    provide { std.sys.Host, ui.desktop.Host.Memory } {
-        let s = browsing_volume()
-        s.browser = .Some(VolumeBrowser { name: "db,src=/etc", made: "then", gate: .Asking })
-        let jobs = VolumeJobs {}
-        defer close_volume(move jobs)
-        update_volume(mut s, .Allow)
-        let _ = drive_volume(mut s, mut jobs)
-        assert jobs.read.is_none() && s.browser is .Some(b) && b.notice is .Failed
+    provide { std.sys.Host } {
+        let refused = try file_start("docker", "/nowhere", "v", "db,src=/etc", .Volume { key: VolumeKey { name: "db,src=/etc", made: "then" } }, .List { path: "/" })
+        match move refused { .Ok(job) => { close_files(FileJobs { browse: .Some(move job) }); assert false }, .Err(_) => {} }
     }
-}
-
-test "a folder opens when its listing arrives and stays put when it fails" {
-    let s = browsing_volume()
-    volume_answered(mut s, volume_result(folder("/data/base"), 2, "", ""))
-    assert s.browser is .Some(b) && b.path == "/data" && b.entries.len() == 3 && b.notice is .Failed { text } && text == "Could not open /data/base. It no longer exists."
-    volume_answered(mut s, volume_result(folder("/data/base"), 0, "fb\u{0}da\u{0}\u{0}7 20 b\n4096 10 a\n", ""))
-    assert s.browser is .Some(b) && b.path == "/data/base" && [e.name.clone() for e in b.entries] == ["a", "b"] && b.entries[1].size == .Some(7)
-}
-
-test "an answer about another volume changes nothing" {
-    let s = browsing_volume()
-    let late = volume_result(folder("/other"), 0, "fx\u{0}\u{0}", "")
-    late.key = VolumeKey { name: "shop_db", made: "earlier" }
-    volume_answered(mut s, late)
-    assert s.browser is .Some(b) && b.path == "/data" && s.problem == ""
-    let lost = volume_result(.Save { save: VolumeSave { path: "/a", to: "/tmp/a" } }, 6, "", "")
-    s.browser = .None
-    volume_answered(mut s, lost)
-    assert s.problem.contains("a from shop_db") && s.browser.is_none()
 }
 
 test "a replaced volume closes the browser" {
-    let s = browsing_volume()
-    volume_answered(mut s, volume_result(folder("/"), 5, "", ""))
-    assert s.browser.is_none() && s.problem == "This volume was removed or replaced."
-}
-
-test "files open as text or say why they cannot" {
-    let s = browsing_volume()
-    volume_answered(mut s, volume_result(file("/data/notes"), 0, "hello", ""))
-    assert s.browser is .Some(b) && b.pane == .Text && b.doc.text.text == "hello"
-    volume_answered(mut s, volume_result(file("/data/notes"), 0, "a\u{0}b", ""))
-    assert s.browser is .Some(b) && b.pane is .Blocked { why } && why == .Binary
-    volume_answered(mut s, volume_result(file("/data/pipe"), 3, "", ""))
-    assert s.browser is .Some(b) && b.pane is .Blocked { why } && why == .Special && b.doc.path == "/data/pipe"
-}
-
-priv fn type_volume(mut s: State, key: ui.KeyIn, mods: ui.Mods) needs { ui.desktop.Host } { update_volume(mut s, .Input { input: .Key { key, mods }, view: VOLUME_FACE }) }
-
-test "an open file can be read and copied but not changed" {
-    provide { ui.desktop.Host.Memory } {
+    provide { std.sys.Host } {
         let s = browsing_volume()
-        volume_answered(mut s, volume_result(file("/data/notes"), 0, "one two", ""))
-        type_volume(mut s, .Char { ch: 'a' }, ui.Mods { cmd: true })
-        type_volume(mut s, .Char { ch: 'c' }, ui.Mods { cmd: true })
-        assert s.clipboard == .Some("one two")
-        type_volume(mut s, .Char { ch: 'x' }, ui.Mods { cmd: true })
-        type_volume(mut s, .Backspace, ui.Mods {})
-        type_volume(mut s, .Enter, ui.Mods {})
-        update_volume(mut s, .Input { input: .Text { text: "x" }, view: VOLUME_FACE })
-        assert s.browser is .Some(b) && b.doc.text.text == "one two"
+        let jobs = FileJobs {}
+        defer close_files(move jobs)
+        file_browsed(mut s, mut jobs, result(.Volume { key: VolumeKey { name: "shop_db", made: "x" } }, .List { path: "/" }, 5, "", ""))
+        assert s.files.volume.is_none() && s.problem == "This volume was removed or replaced."
     }
 }
 
-test "a download starts once a place is chosen and never twice at a time" {
-    provide { ui.desktop.Host.Memory } {
+test "an open file in a volume can be read and copied but not changed" {
+    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
         let s = browsing_volume()
-        update_volume(mut s, .Save { path: "/data/notes" })
-        assert s.browser is .Some(b) && b.save.is_none()
-        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/Users/me/notes"))
-        update_volume(mut s, .Save { path: "/data/notes" })
-        assert s.browser is .Some(b) && b.save is .Some(save) && save.path == "/data/notes" && save.to == "/Users/me/notes"
-        update_volume(mut s, .Save { path: "/data/other" })
-        assert ui.desktop.MemoryDesktopCtrl.save_calls().len() == 2
+        s.files.pane = .Text
+        s.files.doc = editing("one two").files.doc
+        let keys: [u32; 3] = ['a', 'c', 'x']
+        for ch in keys { update_files(mut s, .Input { input: .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }, view: FACE }) }
+        update_files(mut s, .Input { input: .Key { key: .Backspace, mods: ui.Mods {} }, view: FACE })
+        write(mut s, "x")
+        assert s.clipboard == .Some("one two") && s.files.doc.text.text == "one two"
     }
 }
 
-priv struct VolumeProbe { s: State, sent: Vec<Msg> }
-
-priv fn press_volume(s: State, path: [str]) -> Vec<Msg> {
-    let probe = VolumeProbe { s: s.clone(), sent: [] }
-    let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
-    let shell = ui.FakeShell {}
-    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}) { p, mut v => draw(p.s, mut v) }
-    let id = ui.key("window").child("root").child("content").child("volume")
-    for part in path { id = id.child(part) }
-    scene.input_with(mut probe, .Activate { id }, { p, mut v => draw(p.s, mut v) }) { mut p, move msg, move cmds =>
-        p.sent.push(move msg)
-        move cmds
-    }
-    let VolumeProbe { sent, .. } = move probe
-    sent
-}
-
-test "rows open folders and files, and only files download" {
+test "the question must be answered before a volume is read, and only files download" {
     let s = browsing_volume()
-    let opened = press_volume(s, ["in-/data", "rows", "item-base"])
-    assert opened.len() == 1 && opened[0] is .VolumeAction { action: .Go { path } } && path == "/data/base"
-    let read = press_volume(s, ["in-/data", "rows", "item-notes"])
-    assert read.len() == 1 && read[0] is .VolumeAction { action: .Open { path } } && path == "/data/notes"
-    let saved = press_volume(s, ["in-/data", "rows", "item-notes", "download"])
-    assert saved.len() == 1 && saved[0] is .VolumeAction { action: .Save { path } } && path == "/data/notes"
-    assert press_volume(s, ["in-/data", "rows", "item-socket"]).is_empty() && press_volume(s, ["in-/data", "rows", "item-base", "download"]).is_empty()
-    let up = press_volume(s, ["bar", "up"])
-    assert up.len() == 1 && up[0] is .VolumeAction { action: .Go { path } } && path == "/"
-    assert press_volume(s, ["top", "back"])[0] is .Back
-}
-
-test "the question must be answered before anything is read" {
-    let s = browsing_volume()
-    s.browser = .Some(VolumeBrowser { name: "shop_db", made: "then", gate: .Asking })
-    let sent = press_volume(s, ["empty", "action"])
-    assert sent.len() == 1 && sent[0] is .VolumeAction { action: .Allow }
+    s.agreed = false
+    let asked = press(s, ["root", "content", "empty", "action"])
+    assert asked.len() == 1 && asked[0] is .FileAction { action: .Allow }
+    s.agreed = true
+    assert activate(s, ["in-/etc", "rows", "item-nginx", "download"]).is_empty() && activate(s, ["bar", "upload"]).is_empty()
+    let saved = activate(s, ["in-/etc", "rows", "item-hosts", "download"])
+    assert saved.len() == 1 && saved[0] is .FileAction { action: .Download { path, .. } } && path == "/etc/hosts"
 }

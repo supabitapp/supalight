@@ -133,7 +133,7 @@ fn content(s: State, l: Look, mut v: ui.View<Msg>) {
         .Stopping => empty(l, mut v, "Stopping the engine…", "", "")
         _ if !s.loaded => empty(l, mut v, "Starting the engine…", "", "")
         _ => {
-            if s.browser.is_some() { return volume_browser(s, l, mut v) }
+            if s.files.volume is .Some(key) { return volume_browser(s, l, mut v, key) }
             if s.image is .Some(i) { return image_panel(s, l, mut v, i) }
             if s.project is .Some(p) { return project_view(s, l, mut v, p) }
             if s.opened() is .Some(c) { return detail(s, l, mut v, c) }

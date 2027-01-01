@@ -48,8 +48,11 @@ pub enum FileOrder {
     Download { path: str, pack: bool, to: str }
 }
 
+@derive(Eq) pub struct VolumeKey { name: str, made: str }
+
 pub struct FileState {
     id: str = ""
+    volume: Option<VolumeKey> = .None
     name: str = ""
     path: str = "/"
     listed: bool = false
@@ -83,6 +86,7 @@ pub enum FileInput {
 
 pub enum FileMsg {
     Tick
+    Allow
     Go { path: str }
     More
     Open { path: str, link: bool }
@@ -243,8 +247,20 @@ priv fn file_clipboard() -> Option<str> needs { std.sys.Process } {
     match output { .Some(o) if o.status == .Code(0) => .Some(o.stdout.replace("\r\n", "\n").replace("\r", "\n").replace("\u{0}", "")), _ => .None }
 }
 
+priv fn file_reads(input: FileInput) -> bool {
+    match input {
+        .Text { .. } | .Compose { .. } => false
+        .Key { key, mods } => match ui.edit_key(key, mods) {
+            .Move { .. } | .SelectAll | .Copy => true
+            .Pass => key is .Up | .Down | .PageUp | .PageDown
+            _ => false
+        }
+        _ => true
+    }
+}
+
 priv fn file_input(mut s: State, input: FileInput, view: FileView) needs { std.sys.Process } {
-    if s.files.pane != .Text { return }
+    if s.files.pane != .Text || s.files.volume.is_some() && !file_reads(input) { return }
     let edit: ui.EditKey = if input is .Key { key, mods } { ui.edit_key(key, mods) } else { .Pass }
     let was = s.files.doc.text.text.len()
     if edit is .Copy | .Cut {
@@ -315,6 +331,10 @@ priv fn file_save(mut s: State, leave: bool, force: bool) {
 fn update_files(mut s: State, move action: FileMsg) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
     match move action {
         .Tick => {}
+        .Allow => {
+            s.agreed = true
+            s.files.next = .Some(.List { path: s.files.path.clone() })
+        }
         .Go { path } => {
             s.files.notice = .None
             s.files.next = .Some(.List { path: move path })

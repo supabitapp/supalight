@@ -47,9 +47,9 @@ test "replacing a tag or volume name closes the old selection" {
     assert s.image.is_none() && s.problem.contains("image")
     s.problem = ""
     s.section = .Volumes
-    s.browser = .Some(VolumeBrowser { name: "scratch", made: "one" })
+    s.files = FileState { id: "scratch", volume: .Some(VolumeKey { name: "scratch", made: "one" }) }
     assert s.receive(.Volumes, preview.answer(r#"{"Volumes":[{"Name":"scratch","CreatedAt":"two"}]}"#))
-    assert s.browser.is_none() && s.problem.contains("replaced")
+    assert s.files.volume.is_none() && s.problem.contains("replaced")
 }
 
 test "a late resource failure cannot replace the current screen or its error" {
