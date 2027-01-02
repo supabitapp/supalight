@@ -84,6 +84,8 @@ macOS gives a new drive the device number of one that left, and its file server 
 
 The worker boots it with `rcu_nocbs=all` (`host/worker.blood`). Removing a container's network link waits for the kernel's deferred cleanup. With this option a thread runs that cleanup at once instead of at the next timer tick, which cuts the wait from about 2.4 ms to 0.5 ms.
 
+`arm64.nosme` hides the CPU's matrix instructions (SME) from Linux. With them, Linux does more work at every entry to the kernel: a system call took 148 ns and takes 115 ns without them, and writing small files to a volume became 22% faster. Programs in containers fall back to NEON.
+
 To change the configuration, edit `guest/kernel.config` and run `make`. The build stops if the configuration that Kconfig resolves drops a line of the file. To move to another kernel version, change the archive address and checksum in `guest/Dockerfile`. Alpine updates do not change the kernel. Run `make smoke` after either change.
 
 The Dockerfile rewrites three error messages in the crun binary. The Docker CLI searches the message for exact words to choose exit code 126 or 127, and crun's wording does not match.

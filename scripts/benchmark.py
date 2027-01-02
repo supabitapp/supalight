@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-IMAGE = "python@sha256:5c14b291bd9593973ed0710ca3b1f596fdcf3f9a1aacaf3a0a242009ef03fc83"
+IMAGE = "mirror.gcr.io/library/python@sha256:5c14b291bd9593973ed0710ca3b1f596fdcf3f9a1aacaf3a0a242009ef03fc83"
 WORKLOAD = Path(__file__).with_name("benchmark_workload.py").read_text()
 SCHEMA = 1
 WORKLOAD_ID = hashlib.sha256(WORKLOAD.encode()).hexdigest()
