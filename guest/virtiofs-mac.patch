@@ -1,241 +1,800 @@
+diff --git a/fs/fuse/acl.c b/fs/fuse/acl.c
+index 31fb50e..2eb9485 100644
 --- a/fs/fuse/acl.c
 +++ b/fs/fuse/acl.c
-@@ -58,8 +58,12 @@
+@@ -57,9 +57,11 @@ static inline bool fuse_no_acl(const struct fuse_conn *fc,
+ 	/*
  	 * Refuse interacting with POSIX ACLs for daemons that
  	 * don't support FUSE_POSIX_ACL and are not mounted on
- 	 * the host to retain backwards compatibility.
-+	 *
-+	 * A Mac stores a Linux ACL without applying it. Refuse, so that tools
-+	 * that copy a mode through an ACL use chmod.
+-	 * the host to retain backwards compatibility.
++	 * the host to retain backwards compatibility. A Mac has no such ACLs,
++	 * and ls asks for one per file.
  	 */
 -	return !fc->posix_acl && (i_user_ns(inode) != &init_user_ns);
 +	return !fc->posix_acl &&
-+	       (fc->host_share || i_user_ns(inode) != &init_user_ns);
++	       (fc->mac_share || i_user_ns(inode) != &init_user_ns);
  }
  
  struct posix_acl *fuse_get_acl(struct mnt_idmap *idmap,
+diff --git a/fs/fuse/dir.c b/fs/fuse/dir.c
+index e3ad2ca..17ba02b 100644
 --- a/fs/fuse/dir.c
 +++ b/fs/fuse/dir.c
-@@ -304,8 +304,15 @@
-  */
- void fuse_change_entry_timeout(struct dentry *entry, struct fuse_entry_out *o)
+@@ -324,6 +324,14 @@ void fuse_invalidate_attr(struct inode *inode)
+ 
+ static void fuse_dir_changed(struct inode *dir)
  {
--	fuse_dentry_settime(entry,
--		fuse_time_to_jiffies(o->entry_valid, o->entry_valid_nsec));
-+	u64 until = fuse_time_to_jiffies(o->entry_valid, o->entry_valid_nsec);
++	if (get_fuse_conn(dir)->mac_share) {
++		struct timespec64 now = current_time(dir);
 +
-+	/*
-+	 * A folder renamed or replaced on the Mac makes every path through it
-+	 * stale, and opening a file does not notice.
-+	 */
-+	if (S_ISDIR(o->attr.mode) && get_fuse_conn_super(entry->d_sb)->host_share)
-+		until = min(until, get_jiffies_64() + HZ / 10);
-+	fuse_dentry_settime(entry, until);
++		inode_set_mtime_to_ts(dir, now);
++		inode_set_ctime_to_ts(dir, now);
++		inode_maybe_inc_iversion(dir, false);
++		return;
++	}
+ 	fuse_invalidate_attr_mask(dir, FUSE_STATX_MODDIR);
+ 	inode_maybe_inc_iversion(dir, false);
+ }
+@@ -334,7 +342,7 @@ static void fuse_dir_changed(struct inode *dir)
+  */
+ void fuse_invalidate_atime(struct inode *inode)
+ {
+-	if (!IS_RDONLY(inode))
++	if (!IS_RDONLY(inode) && !get_fuse_conn(inode)->mac_share)
+ 		fuse_invalidate_attr_mask(inode, STATX_ATIME);
  }
  
- void fuse_invalidate_attr_mask(struct inode *inode, u32 mask)
-@@ -839,6 +846,7 @@
- 	struct fuse_file *ff;
- 	int epoch, err;
- 	bool trunc = flags & O_TRUNC;
-+	bool unreadable;
- 
- 	/* Userspace expects S_IFREG in create mode */
- 	BUG_ON((mode & S_IFMT) != S_IFREG);
-@@ -863,6 +871,17 @@
- 	inarg.mode = mode;
- 	inarg.umask = current_umask();
- 
-+	/*
-+	 * The Mac cannot create a file that its owner may not read. Create it
-+	 * readable and set the mode below. O_EXCL keeps that off a file the
-+	 * Mac made in the meantime.
-+	 */
-+	unreadable = fm->fc->host_share && !(mode & S_IRUSR);
-+	if (unreadable) {
-+		inarg.flags |= O_EXCL;
-+		inarg.mode |= S_IRUSR;
-+	}
-+
- 	if (fm->fc->handle_killpriv_v2 && trunc &&
- 	    !(flags & O_EXCL) && !capable(CAP_FSETID)) {
- 		inarg.open_flags |= FUSE_OPEN_KILL_SUIDGID;
-@@ -889,6 +908,9 @@
- 
- 	err = fuse_simple_idmap_request(idmap, fm, &args);
- 	free_ext_value(&args);
-+	/* Look the name up again and open what is there. */
-+	if (err == -EEXIST && unreadable && !(flags & O_EXCL))
-+		err = -ESTALE;
- 	if (err)
- 		goto out_free_ff;
- 
-@@ -915,6 +937,13 @@
- 	fuse_change_entry_timeout(entry, &outentry);
- 	fuse_dir_changed(dir);
- 	err = generic_file_open(inode, file);
-+	if (!err && unreadable) {
-+		struct iattr attr = { .ia_valid = ATTR_MODE, .ia_mode = S_IFREG | mode };
-+
-+		inode_lock_nested(inode, I_MUTEX_CHILD);
-+		err = fuse_do_setattr(idmap, entry, &attr, NULL);
-+		inode_unlock(inode);
-+	}
- 	if (!err) {
- 		file->private_data = ff;
- 		err = finish_open(file, entry, fuse_finish_open);
-@@ -1933,6 +1962,10 @@
- 
- static int fuse_dir_release(struct inode *inode, struct file *file)
+@@ -388,8 +396,9 @@ static void fuse_lookup_init(struct fuse_args *args, u64 nodeid,
+  * the lookup once more.  If the lookup results in the same inode,
+  * then refresh the attributes, timeouts and mark the dentry valid.
+  */
+-static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+-				  struct dentry *entry, unsigned int flags)
++static int fuse_ask_name(struct inode *dir, const struct qstr *name,
++			 struct dentry *entry, unsigned int flags,
++			 struct fuse_opening *opening)
  {
-+	struct fuse_file *ff = file->private_data;
-+
-+	kvfree(ff->readdir.held);
-+	ff->readdir.held = NULL;
- 	fuse_release_common(file, true);
+ 	struct inode *inode;
+ 	struct fuse_mount *fm;
+@@ -430,6 +439,11 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 		attr_version = fuse_get_attr_version(fm->fc);
  
- 	return 0;
---- a/fs/fuse/fuse_i.h
-+++ b/fs/fuse/fuse_i.h
-@@ -306,7 +306,19 @@
+ 		fuse_lookup_init(&args, get_node_id(dir), name, &outarg);
++		if (opening) {
++			opening->nodeid = get_node_id(inode);
++			args.in_args[args.in_numargs].size = sizeof(*opening);
++			args.in_args[args.in_numargs++].value = opening;
++		}
+ 		ret = fuse_simple_request(fm, &args);
+ 		/* Zero nodeid is same as -ENOENT */
+ 		if (!ret && !outarg.nodeid)
+@@ -445,6 +459,11 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 			spin_lock(&fi->lock);
+ 			fi->nlookup++;
+ 			spin_unlock(&fi->lock);
++			if (opening && (fuse_invalid_attr(&outarg.attr) ||
++					fuse_stale_inode(inode, outarg.generation, &outarg.attr))) {
++				fuse_chan_queue_forget(fm->fc->chan, forget, outarg.nodeid, 0);
++				goto invalid;
++			}
+ 		}
+ 		kfree(forget);
+ 		if (ret == -ENOMEM || ret == -EINTR)
+@@ -508,7 +527,33 @@ static void fuse_dentry_release(struct dentry *dentry)
  
- 		/** @version: Version of cache we are reading */
- 		u64 version;
+ static int fuse_dentry_delete(const struct dentry *dentry)
+ {
+-	return time_before64(fuse_dentry_time(dentry), get_jiffies_64());
++	return !get_fuse_conn_super(dentry->d_sb)->mac_share &&
++	       time_before64(fuse_dentry_time(dentry), get_jiffies_64());
++}
 +
-+		/** @held: Entries the last reader had no room for */
-+		void *held;
-+
-+		/** @held_at: Offset of the next entry in @held */
-+		size_t held_at;
-+
-+		/** @held_size: Bytes used in @held */
-+		size_t held_size;
- 
-+		/** @held_pos: Dir stream position of the next entry in @held */
-+		loff_t held_pos;
-+
- 	} readdir;
- 
- 	/** @polled_node: RB node to be linked on fuse_conn->polled_files */
---- a/fs/fuse/readdir.c
-+++ b/fs/fuse/readdir.c
-@@ -126,11 +126,65 @@
- 
- 	return dir_emit(ctx, dirent->name, dirent->namelen, dirent->ino,
- 			dirent->type | FILLDIR_FLAG_NOINTR);
++static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
++				  struct dentry *entry, unsigned int flags)
++{
++	return fuse_ask_name(dir, name, entry, flags, NULL);
 +}
 +
 +/*
-+ * The Mac's file server skips or repeats entries of a changing folder if a
-+ * read starts in the middle of an earlier reply. Keep what the reader has no
-+ * room for, so that the next request starts where the reply ended.
++ * Ask the server whether the name still leads to this file. The reply also
++ * brings the file's attributes.
 + */
-+static bool fuse_hold_dirents(struct file *file, size_t room, loff_t pos)
++bool fuse_name_holds(struct dentry *entry, unsigned int open_flags)
 +{
-+	struct fuse_file *ff = file->private_data;
++	struct fuse_opening opening = { .flags = open_flags };
++	struct dentry *parent = dget_parent(entry);
++	struct name_snapshot name;
++	int ret;
 +
-+	if (!ff->fm->fc->host_share)
-+		return false;
-+	ff->readdir.held = kvmalloc(room, GFP_KERNEL_ACCOUNT);
-+	ff->readdir.held_at = 0;
-+	ff->readdir.held_size = 0;
-+	ff->readdir.held_pos = pos;
-+	return ff->readdir.held;
-+}
-+
-+static void fuse_hold_dirent(struct file *file, struct fuse_dirent *dirent)
-+{
-+	struct fuse_file *ff = file->private_data;
-+	size_t reclen = FUSE_DIRENT_SIZE(dirent);
-+
-+	if (!ff->readdir.held)
-+		return;
-+	memcpy(ff->readdir.held + ff->readdir.held_size, dirent, reclen);
-+	ff->readdir.held_size += reclen;
-+}
-+
-+static bool fuse_emit_held(struct file *file, struct dir_context *ctx)
-+{
-+	struct fuse_file *ff = file->private_data;
-+	bool emitted = false;
-+
-+	if (!ff->readdir.held)
-+		return false;
-+	while (ctx->pos && ctx->pos == ff->readdir.held_pos &&
-+	       ff->readdir.held_at < ff->readdir.held_size) {
-+		struct fuse_dirent *dirent = ff->readdir.held + ff->readdir.held_at;
-+
-+		if (!fuse_emit(file, ctx, dirent))
-+			return true;
-+		ff->readdir.held_at += FUSE_DIRENT_SIZE(dirent);
-+		ff->readdir.held_pos = dirent->off;
-+		ctx->pos = dirent->off;
-+		emitted = true;
-+	}
-+	kvfree(ff->readdir.held);
-+	ff->readdir.held = NULL;
-+	return emitted;
++	take_dentry_name_snapshot(&name, entry);
++	ret = fuse_ask_name(d_inode(parent), &name.name, entry, LOOKUP_REVAL,
++			    &opening);
++	release_dentry_name_snapshot(&name);
++	dput(parent);
++	return ret != 0;
  }
  
- static int parse_dirfile(char *buf, size_t nbytes, struct file *file,
- 			 struct dir_context *ctx)
- {
-+	bool over = false;
+ /*
+@@ -839,6 +884,7 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
+ 	struct fuse_file *ff;
+ 	int epoch, err;
+ 	bool trunc = flags & O_TRUNC;
++	bool created;
+ 
+ 	/* Userspace expects S_IFREG in create mode */
+ 	BUG_ON((mode & S_IFMT) != S_IFREG);
+@@ -897,9 +943,15 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
+ 	    fuse_invalid_attr(&outentry.attr))
+ 		goto out_free_ff;
+ 
++	created = opcode != FUSE_CREATE || !fm->fc->mac_share ||
++		  (outopenp->open_flags & FOPEN_CREATED);
++	if (!created)
++		file->f_mode &= ~FMODE_CREATED;
 +
- 	while (nbytes >= FUSE_NAME_OFFSET) {
- 		struct fuse_dirent *dirent = (struct fuse_dirent *) buf;
- 		size_t reclen = FUSE_DIRENT_SIZE(dirent);
-@@ -141,12 +195,18 @@
- 		if (memchr(dirent->name, '/', dirent->namelen) != NULL)
- 			return -EIO;
- 
--		if (!fuse_emit(file, ctx, dirent))
--			break;
-+		if (!over && !fuse_emit(file, ctx, dirent)) {
-+			if (!fuse_hold_dirents(file, nbytes, ctx->pos))
-+				break;
-+			over = true;
-+		}
-+		if (over)
-+			fuse_hold_dirent(file, dirent);
-+		else
-+			ctx->pos = dirent->off;
- 
- 		buf += reclen;
- 		nbytes -= reclen;
--		ctx->pos = dirent->off;
+ 	ff->fh = outopenp->fh;
+ 	ff->nodeid = outentry.nodeid;
+ 	ff->open_flags = outopenp->open_flags;
++	ff->held = fm->fc->mac_share && opcode == FUSE_CREATE;
+ 	inode = fuse_iget(dir->i_sb, outentry.nodeid, outentry.generation,
+ 			  &outentry.attr, ATTR_TIMEOUT(&outentry), 0, 0);
+ 	if (!inode) {
+@@ -910,8 +962,17 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
+ 		goto out_err;
  	}
- 
- 	return 0;
-@@ -331,7 +391,11 @@
- 			over = !fuse_emit(file, ctx, dirent);
- 			if (!over)
- 				ctx->pos = dirent->off;
-+			else
-+				fuse_hold_dirents(file, nbytes, ctx->pos);
- 		}
-+		if (over)
-+			fuse_hold_dirent(file, dirent);
- 
- 		buf += reclen;
- 		nbytes -= reclen;
-@@ -399,7 +463,8 @@
- 	/* Room for the largest entry the server may send, a direntplus. */
- 	size_t minsize = max(PAGE_SIZE,
- 			     FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET_DIRENTPLUS + fc->name_max));
--	size_t bufsize = clamp((unsigned int) ctx->count, minsize, fc->max_pages << PAGE_SHIFT);
-+	size_t wanted = fc->host_share ? max_t(unsigned int, ctx->count, SZ_32K) : (unsigned int) ctx->count;
-+	size_t bufsize = clamp(wanted, minsize, (size_t) fc->max_pages << PAGE_SHIFT);
- 	u64 attr_version = 0, evict_ctr = 0;
- 	bool locked;
- 	struct page **pages = fuse_readdir_alloc_buf(ap, &bufsize, minsize);
-@@ -665,6 +730,9 @@
- 	if (fuse_is_bad(inode))
+ 	kfree(forget);
++	if (created && fm->fc->mac_share) {
++		fi = get_fuse_inode(inode);
++		spin_lock(&fi->lock);
++		fi->cached_ctime = fi->host_ctime;
++		spin_unlock(&fi->lock);
++	}
+ 	fuse_dentry_set_epoch(entry, epoch);
+-	d_instantiate(entry, inode);
++	if (d_in_lookup(entry))
++		d_add(entry, inode);
++	else
++		d_instantiate(entry, inode);
+ 	fuse_change_entry_timeout(entry, &outentry);
+ 	fuse_dir_changed(dir);
+ 	err = generic_file_open(inode, file);
+@@ -952,7 +1013,16 @@ static int fuse_atomic_open(struct inode *dir, struct dentry *entry,
  		return -EIO;
  
-+	if (fuse_emit_held(file, ctx))
-+		return 0;
+ 	if (d_in_lookup(entry)) {
+-		struct dentry *res = fuse_lookup(dir, entry, 0);
++		struct dentry *res;
 +
- 	err = UNCACHED;
- 	if (ff->open_flags & FOPEN_CACHE_DIR)
- 		err = fuse_readdir_cached(file, ctx);
++		/*
++		 * The reply to CREATE says everything that one to LOOKUP would.
++		 * A symlink, which the VFS must follow itself, comes back as
++		 * ELOOP and takes the ordinary path below.
++		 */
++		if (fc->mac_share && (flags & O_CREAT) && !fc->no_create)
++			goto create;
++		res = fuse_lookup(dir, entry, 0);
+ 		if (res || d_really_is_positive(entry))
+ 			return finish_no_open(file, res);
+ 	}
+@@ -960,6 +1030,7 @@ static int fuse_atomic_open(struct inode *dir, struct dentry *entry,
+ 	if (!(flags & O_CREAT))
+ 		return finish_no_open(file, NULL);
+ 
++create:
+ 	/* Only creates */
+ 	file->f_mode |= FMODE_CREATED;
+ 
+@@ -970,8 +1041,17 @@ static int fuse_atomic_open(struct inode *dir, struct dentry *entry,
+ 	if (err == -ENOSYS) {
+ 		fc->no_create = 1;
+ 		goto mknod;
+-	} else if (err == -EEXIST)
++	} else if (err == -EEXIST) {
+ 		fuse_invalidate_entry(entry);
++	} else if (err == -ELOOP && d_in_lookup(entry)) {
++		struct dentry *res;
++
++		file->f_mode &= ~FMODE_CREATED;
++		res = fuse_lookup(dir, entry, 0);
++		if (IS_ERR(res))
++			return PTR_ERR(res);
++		return finish_no_open(file, res);
++	}
+ 	return err;
+ 
+ mknod:
+@@ -1185,7 +1265,12 @@ static void fuse_update_ctime_in_cache(struct inode *inode)
+ 
+ void fuse_update_ctime(struct inode *inode)
+ {
+-	fuse_invalidate_attr_mask(inode, STATX_CTIME);
++	/*
++	 * The ctime set below is the answer, so the next stat of a renamed
++	 * file need not ask for it.
++	 */
++	if (!get_fuse_conn(inode)->mac_share)
++		fuse_invalidate_attr_mask(inode, STATX_CTIME);
+ 	fuse_update_ctime_in_cache(inode);
+ }
+ 
+@@ -1540,6 +1625,34 @@ static int fuse_do_getattr(struct mnt_idmap *idmap, struct inode *inode,
+ 	return err;
+ }
+ 
++/*
++ * A file of the Mac's user has no owner that a container would recognize.
++ * Until a container records one with a chown, it belongs to whoever asks.
++ * i_uid and i_gid stay what the server sent (root), which is what everything
++ * else in the VFS sees.
++ *
++ * Per caller rather than in the attributes, because the attributes are
++ * cached for everyone: two containers with different users on one share
++ * must each see their own.
++ */
++static bool fuse_caller_uid(struct inode *inode)
++{
++	return test_bit(FUSE_I_CALLER_UID, &get_fuse_inode(inode)->state);
++}
++
++static bool fuse_caller_gid(struct inode *inode)
++{
++	return test_bit(FUSE_I_CALLER_GID, &get_fuse_inode(inode)->state);
++}
++
++static void fuse_caller_owner(struct inode *inode, struct kstat *stat)
++{
++	if (fuse_caller_uid(inode))
++		stat->uid = current_fsuid();
++	if (fuse_caller_gid(inode))
++		stat->gid = current_fsgid();
++}
++
+ static int fuse_update_get_attr(struct mnt_idmap *idmap, struct inode *inode,
+ 				struct file *file, struct kstat *stat,
+ 				u32 request_mask, unsigned int flags)
+@@ -1592,6 +1705,8 @@ retry:
+ 			stat->result_mask |= STATX_BTIME;
+ 		}
+ 	}
++	if (!err && stat)
++		fuse_caller_owner(inode, stat);
+ 
+ 	return err;
+ }
+@@ -1766,6 +1881,31 @@ static int fuse_perm_getattr(struct inode *inode, int mask)
+  * access request is sent.  Execute permission is still checked
+  * locally based on file mode.
+  */
++/*
++ * generic_permission() for a file that belongs to its caller. The
++ * caller is in the owner's class (or the group's), judged here; only a
++ * refusal goes on to the generic check, for the capabilities that can still
++ * grant it. There are no POSIX ACLs on this server to consult.
++ */
++static int fuse_judge_mode(struct mnt_idmap *idmap, struct inode *inode,
++			   int mask)
++{
++	bool uid = fuse_caller_uid(inode);
++	bool gid = fuse_caller_gid(inode);
++	unsigned int mode = inode->i_mode;
++
++	if (!uid && !gid)
++		return generic_permission(idmap, inode, mask);
++	if (uid || vfsuid_eq_kuid(i_uid_into_vfsuid(idmap, inode),
++				  current_fsuid()))
++		mode >>= 6;
++	else if (gid || vfsgid_in_group_p(i_gid_into_vfsgid(idmap, inode)))
++		mode >>= 3;
++	if (!(mask & 7 & ~mode))
++		return 0;
++	return generic_permission(idmap, inode, mask);
++}
++
+ static int fuse_permission(struct mnt_idmap *idmap,
+ 			   struct inode *inode, int mask)
+ {
+@@ -1798,7 +1938,7 @@ static int fuse_permission(struct mnt_idmap *idmap,
+ 	}
+ 
+ 	if (fc->default_permissions) {
+-		err = generic_permission(idmap, inode, mask);
++		err = fuse_judge_mode(idmap, inode, mask);
+ 
+ 		/* If permission is denied, try to refresh file
+ 		   attributes.  This is also needed, because the root
+@@ -1806,8 +1946,7 @@ static int fuse_permission(struct mnt_idmap *idmap,
+ 		if (err == -EACCES && !refreshed) {
+ 			err = fuse_perm_getattr(inode, mask);
+ 			if (!err)
+-				err = generic_permission(idmap,
+-							 inode, mask);
++				err = fuse_judge_mode(idmap, inode, mask);
+ 		}
+ 
+ 		/* Note: the opposite of the above test does not
+@@ -2146,6 +2285,46 @@ int fuse_flush_times(struct inode *inode, struct fuse_file *ff)
+  * vmtruncate() doesn't allow for this case, so do the rlimit checking
+  * and the actual truncation by hand.
+  */
++/*
++ * setattr_prepare() lets the owner chmod, set times and chown to
++ * itself, judging the owner by i_uid, which for a file that belongs to its
++ * caller is root. Judge those as the owner's here, strip set-group-ID as it
++ * would, and let it do the rest with ATTR_FORCE.
++ */
++static int fuse_setattr_prepare(struct mnt_idmap *idmap,
++					struct dentry *dentry,
++					struct iattr *attr)
++{
++	struct inode *inode = d_inode(dentry);
++	unsigned int ia_valid = attr->ia_valid;
++	int err;
++
++	if ((ia_valid & ATTR_FORCE) || !fuse_caller_uid(inode))
++		return setattr_prepare(idmap, dentry, attr);
++
++	if ((ia_valid & ATTR_UID) &&
++	    !vfsuid_eq_kuid(attr->ia_vfsuid, current_fsuid()) &&
++	    !capable_wrt_inode_uidgid(idmap, inode, CAP_CHOWN))
++		return -EPERM;
++	if ((ia_valid & ATTR_GID) &&
++	    !vfsgid_in_group_p(attr->ia_vfsgid) &&
++	    !(!fuse_caller_gid(inode) &&
++	      vfsgid_eq(attr->ia_vfsgid, i_gid_into_vfsgid(idmap, inode))) &&
++	    !capable_wrt_inode_uidgid(idmap, inode, CAP_CHOWN))
++		return -EPERM;
++	if ((ia_valid & ATTR_MODE) &&
++	    ((ia_valid & ATTR_GID) || !fuse_caller_gid(inode)) &&
++	    !in_group_or_capable(idmap, inode, (ia_valid & ATTR_GID) ?
++				 attr->ia_vfsgid :
++				 i_gid_into_vfsgid(idmap, inode)))
++		attr->ia_mode &= ~S_ISGID;
++
++	attr->ia_valid |= ATTR_FORCE;
++	err = setattr_prepare(idmap, dentry, attr);
++	attr->ia_valid &= ~ATTR_FORCE;
++	return err;
++}
++
+ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 		    struct iattr *attr, struct file *file)
+ {
+@@ -2168,7 +2347,7 @@ int fuse_do_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+ 	if (!fc->default_permissions)
+ 		attr->ia_valid |= ATTR_FORCE;
+ 
+-	err = setattr_prepare(idmap, dentry, attr);
++	err = fuse_setattr_prepare(idmap, dentry, attr);
+ 	if (err)
+ 		return err;
+ 
+diff --git a/fs/fuse/file.c b/fs/fuse/file.c
+index 77abe2c..8c85794 100644
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -8,6 +8,7 @@
+ #include "dev.h"
+ 
+ #include <linux/pagemap.h>
++#include <linux/posix_acl.h>
+ #include <linux/slab.h>
+ #include <linux/kernel.h>
+ #include <linux/sched.h>
+@@ -67,6 +68,13 @@ struct fuse_file *fuse_file_alloc(struct fuse_mount *fm, bool release)
+ 			return NULL;
+ 		}
+ 	}
++	if (release && fm->fc->mac_share) {
++		ff->unhold = fuse_alloc_forget();
++		if (!ff->unhold) {
++			fuse_file_free(ff);
++			return NULL;
++		}
++	}
+ 
+ 	INIT_LIST_HEAD(&ff->write_entry);
+ 	refcount_set(&ff->count, 1);
+@@ -80,6 +88,7 @@ struct fuse_file *fuse_file_alloc(struct fuse_mount *fm, bool release)
+ 
+ void fuse_file_free(struct fuse_file *ff)
+ {
++	kfree(ff->unhold);
+ 	kfree(ff->args);
+ 	kfree(ff);
+ }
+@@ -109,7 +118,8 @@ static void fuse_file_put(struct fuse_file *ff, bool sync)
+ 
+ 		if (!args) {
+ 			/* Do nothing when server does not implement 'opendir' */
+-		} else if (args->opcode == FUSE_RELEASE && ff->fm->fc->no_open) {
++		} else if (args->opcode == FUSE_RELEASE &&
++			   (ff->fm->fc->no_open || ff->fm->fc->mac_share)) {
+ 			fuse_release_end(args, 0);
+ 		} else if (sync) {
+ 			fuse_simple_request(ff->fm, args);
+@@ -126,6 +136,10 @@ static void fuse_file_put(struct fuse_file *ff, bool sync)
+ 						   GFP_KERNEL | __GFP_NOFAIL))
+ 				fuse_release_end(args, -ENOTCONN);
+ 		}
++		if (ff->held)
++			fuse_chan_queue_forget(ff->fm->fc->chan, ff->unhold, ff->nodeid, 0);
++		else
++			kfree(ff->unhold);
+ 		kfree(ff);
+ 	}
+ }
+@@ -136,7 +150,7 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
+ 	struct fuse_conn *fc = fm->fc;
+ 	struct fuse_file *ff;
+ 	int opcode = isdir ? FUSE_OPENDIR : FUSE_OPEN;
+-	bool open = isdir ? !fc->no_opendir : !fc->no_open;
++	bool open = isdir ? !fc->no_opendir : !fc->no_open && !fc->mac_share;
+ 	bool release = !isdir || open;
+ 
+ 	/*
+@@ -247,6 +261,65 @@ static void fuse_truncate_update_attr(struct inode *inode, struct file *file)
+ 	fuse_invalidate_attr_mask(inode, FUSE_STATX_MODSIZE);
+ }
+ 
++/*
++ * HFS+ and exFAT round ctime to 10 ms or more, so two changes can share one.
++ */
++static bool fuse_ctime_is_exact(const struct timespec64 *ctime)
++{
++	return ctime->tv_nsec % (10 * NSEC_PER_MSEC);
++}
++
++static void fuse_set_cached_ctime(struct inode *inode, struct timespec64 ctime)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	spin_lock(&fi->lock);
++	fi->cached_ctime = ctime;
++	spin_unlock(&fi->lock);
++}
++
++/*
++ * A bind mount of one file, or an open through /proc, has no name to ask by.
++ * On exFAT and FAT a file's number changes, so a name proves nothing.
++ */
++static int fuse_ask_mac(struct inode *inode, struct file *file, bool *held)
++{
++	struct fuse_mount *fm = get_fuse_mount(inode);
++	struct dentry *entry = file->f_path.dentry;
++	struct fuse_open_out out;
++	struct kstat stat;
++	int err;
++
++	if (entry != file->f_path.mnt->mnt_root && !d_unhashed(entry) &&
++	    fuse_ctime_is_exact(&get_fuse_inode(inode)->host_ctime)) {
++		if (!fuse_name_holds(entry, file->f_flags))
++			return -EOPENSTALE;
++		*held = true;
++		return 0;
++	}
++	err = vfs_getattr_nosec(&file->f_path, &stat, STATX_BASIC_STATS, AT_STATX_FORCE_SYNC);
++	if (!err)
++		*held = !fuse_send_open(fm, get_node_id(inode), file->f_flags, FUSE_OPEN, &out);
++	return err;
++}
++
++static void fuse_revalidate_cache(struct inode *inode)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct timespec64 ctime;
++	bool holds;
++
++	spin_lock(&fi->lock);
++	ctime = fi->host_ctime;
++	holds = timespec64_equal(&ctime, &fi->cached_ctime);
++	spin_unlock(&fi->lock);
++	if (holds && fuse_ctime_is_exact(&ctime))
++		return;
++
++	invalidate_inode_pages2(inode->i_mapping);
++	fuse_set_cached_ctime(inode, ctime);
++}
++
+ static int fuse_open(struct inode *inode, struct file *file)
+ {
+ 	struct fuse_mount *fm = get_fuse_mount(inode);
+@@ -257,6 +330,7 @@ static int fuse_open(struct inode *inode, struct file *file)
+ 	bool is_truncate = (file->f_flags & O_TRUNC) && fc->atomic_o_trunc;
+ 	bool is_wb_truncate = is_truncate && fc->writeback_cache;
+ 	bool dax_truncate = is_truncate && FUSE_IS_VDAX(inode);
++	bool held = false;
+ 
+ 	if (fuse_is_bad(inode))
+ 		return -EIO;
+@@ -278,7 +352,18 @@ static int fuse_open(struct inode *inode, struct file *file)
+ 	if (is_wb_truncate || dax_truncate)
+ 		fuse_set_nowrite(inode);
+ 
+-	err = fuse_do_open(fm, get_node_id(inode), file, false);
++	err = fc->mac_share ? fuse_ask_mac(inode, file, &held) : 0;
++	if (!err)
++		err = fuse_do_open(fm, get_node_id(inode), file, false);
++	if (held && !err) {
++		ff = file->private_data;
++		ff->held = true;
++	} else if (held) {
++		struct fuse_forget_link *unhold = fuse_alloc_forget();
++
++		if (unhold)
++			fuse_chan_queue_forget(fc->chan, unhold, get_node_id(inode), 0);
++	}
+ 	if (!err) {
+ 		ff = file->private_data;
+ 		err = fuse_finish_open(inode, file);
+@@ -293,6 +378,8 @@ static int fuse_open(struct inode *inode, struct file *file)
+ 	if (!err) {
+ 		if (is_truncate)
+ 			truncate_pagecache(inode, 0);
++		else if (fc->mac_share)
++			fuse_revalidate_cache(inode);
+ 		else if (!(ff->open_flags & FOPEN_KEEP_CACHE))
+ 			invalidate_inode_pages2(inode->i_mapping);
+ 	}
+@@ -385,7 +472,8 @@ void fuse_file_release(struct inode *inode, struct fuse_file *ff,
+ 	 * before commencing with fs shutdown doesn't work if submounts are
+ 	 * used.
+ 	 */
+-	fuse_file_put(ff, ff->fm->fc->auto_submounts);
++	fuse_file_put(ff, ff->fm->fc->auto_submounts &&
++			  (!ff->fm->fc->mac_share || ff->flock));
+ }
+ 
+ void fuse_release_common(struct file *file, bool isdir)
+@@ -1221,6 +1309,8 @@ bool fuse_write_update_attr(struct inode *inode, loff_t pos, ssize_t written)
+ 	struct fuse_conn *fc = get_fuse_conn(inode);
+ 	struct fuse_inode *fi = get_fuse_inode(inode);
+ 	bool ret = false;
++	/* Nobody else knows the size and times of a write of ours better */
++	bool in_place = fc->mac_share && !fc->writeback_cache && written > 0;
+ 
+ 	spin_lock(&fi->lock);
+ 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
+@@ -1228,9 +1318,17 @@ bool fuse_write_update_attr(struct inode *inode, loff_t pos, ssize_t written)
+ 		i_size_write(inode, pos);
+ 		ret = true;
+ 	}
++	if (in_place) {
++		struct timespec64 now = current_time(inode);
++
++		inode_set_mtime_to_ts(inode, now);
++		inode_set_ctime_to_ts(inode, now);
++		inode->i_blocks = DIV_ROUND_UP(i_size_read(inode), 512);
++	}
+ 	spin_unlock(&fi->lock);
+ 
+-	fuse_invalidate_attr_mask(inode, FUSE_STATX_MODSIZE);
++	if (!in_place)
++		fuse_invalidate_attr_mask(inode, FUSE_STATX_MODSIZE);
+ 
+ 	return ret;
+ }
+@@ -1257,6 +1355,8 @@ static ssize_t fuse_send_write_pages(struct fuse_io_args *ia,
+ 	err = fuse_simple_request(fm, &ap->args);
+ 	if (!err && ia->write.out.size > count)
+ 		err = -EIO;
++	if (err || ia->write.out.size < count)
++		fuse_set_cached_ctime(inode, (struct timespec64){});
+ 
+ 	for (i = 0; i < ap->num_folios; i++) {
+ 		struct folio *folio = ap->folios[i];
+@@ -1336,6 +1436,13 @@ static ssize_t fuse_fill_write_pages(struct fuse_io_args *ia,
+ 		/* If we copied full folio, mark it uptodate */
+ 		if (tmp == folio_size(folio))
+ 			iomap_folio_mark_uptodate(folio);
++		/* Past the end of a file is zeroes */
++		else if (fc->mac_share &&
++			 !folio_test_uptodate(folio) && folio_offset == 0 &&
++			 pos >= i_size_read(mapping->host)) {
++			folio_zero_segment(folio, tmp, folio_size(folio));
++			iomap_folio_mark_uptodate(folio);
++		}
+ 
+ 		if (folio_test_uptodate(folio)) {
+ 			folio_unlock(folio);
+@@ -2037,6 +2144,8 @@ static void fuse_writepage_end(struct fuse_args *args, int error)
+ 	struct fuse_conn *fc = get_fuse_conn(inode);
+ 
+ 	mapping_set_error(inode->i_mapping, error);
++	if (error)
++		fuse_set_cached_ctime(inode, (struct timespec64){});
+ 	/*
+ 	 * A writeback finished and this might have updated mtime/ctime on
+ 	 * server making local mtime/ctime stale.  Hence invalidate attrs.
+diff --git a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
+index e3519e5..e48e4b5 100644
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -123,6 +123,12 @@ struct fuse_inode {
+ 	/** @inval_mask: Which attributes are invalid */
+ 	u32 inval_mask;
+ 
++	/** @host_ctime: Host ctime in the last reply */
++	struct timespec64 host_ctime;
++
++	/** @cached_ctime: Host ctime no newer than the cached pages, or zero */
++	struct timespec64 cached_ctime;
++
+ 	/**
+ 	 * @orig_i_mode: The sticky bit in inode->i_mode may have been removed,
+ 	 * so preserve the original mode
+@@ -259,6 +265,12 @@ enum {
+ 	 * or the fuse server has an exclusive "lease" on distributed fs
+ 	 */
+ 	FUSE_I_EXCLUSIVE,
++	/* The guest made the file's last change */
++	FUSE_I_CHANGED_HERE,
++	/* The owner is whoever asks (FUSE_ATTR_CALLER_UID) */
++	FUSE_I_CALLER_UID,
++	/* The group is that of whoever asks (FUSE_ATTR_CALLER_GID) */
++	FUSE_I_CALLER_GID,
+ };
+ 
+ struct fuse_conn;
+@@ -324,6 +336,12 @@ struct fuse_file {
+ 
+ 	/** @flock: Has flock been performed on this file? */
+ 	bool flock:1;
++
++	/** @held: The server keeps the file open until it gets @unhold */
++	bool held:1;
++
++	/** @unhold: Allocated with the file, since closing it cannot fail */
++	struct fuse_forget_link *unhold;
+ };
+ 
+ struct fuse_release_args {
+@@ -662,6 +680,9 @@ struct fuse_conn {
+ 	/** @destroy: Send DESTROY request */
+ 	unsigned int destroy:1;
+ 
++	/** @mac_share: The server speaks FUSE_MAC_SHARE */
++	unsigned int mac_share:1;
++
+ 	/** @delete_stale: Delete dentries that have gone stale */
+ 	unsigned int delete_stale:1;
+ 
+@@ -1111,6 +1132,8 @@ void fuse_ctl_remove_conn(struct fuse_conn *fc);
+  */
+ int fuse_valid_type(int m);
+ 
++bool fuse_name_holds(struct dentry *entry, unsigned int open_flags);
++
+ bool fuse_invalid_attr(struct fuse_attr *attr);
+ 
+ /*
+diff --git a/fs/fuse/inode.c b/fs/fuse/inode.c
+index 59d06d7..4bd3a77 100644
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -245,7 +245,8 @@ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
+ 	 * fi->attr_version != 0 -> this is not a new inode
+ 	 * evict_ctr == fuse_get_evict_ctr() -> no evicts while during request
+ 	 */
+-	if (!evict_ctr || fi->attr_version || evict_ctr == fuse_get_evict_ctr(fc))
++	if (!evict_ctr || fi->attr_version || evict_ctr == fuse_get_evict_ctr(fc) ||
++	    fc->mac_share)
+ 		set_mask_bits(&fi->inval_mask, STATX_BASIC_STATS, 0);
+ 
+ 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
+@@ -256,6 +257,12 @@ void fuse_change_attributes_common(struct inode *inode, struct fuse_attr *attr,
+ 	set_nlink(inode, attr->nlink);
+ 	inode->i_uid     = make_kuid(fc->user_ns, attr->uid);
+ 	inode->i_gid     = make_kgid(fc->user_ns, attr->gid);
++	if (fc->mac_share) {
++		assign_bit(FUSE_I_CALLER_UID, &fi->state,
++			   attr->flags & FUSE_ATTR_CALLER_UID);
++		assign_bit(FUSE_I_CALLER_GID, &fi->state,
++			   attr->flags & FUSE_ATTR_CALLER_GID);
++	}
+ 	inode->i_blocks  = attr->blocks;
+ 
+ 	/* Sanitize nsecs */
+@@ -337,8 +344,17 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
+ 	u32 cache_mask;
+ 	loff_t oldsize;
+ 	struct timespec64 old_mtime;
++	bool untouched = attr->flags & FUSE_ATTR_UNTOUCHED_BY_MAC;
+ 
+ 	spin_lock(&fi->lock);
++	if (fc->mac_share) {
++		assign_bit(FUSE_I_CHANGED_HERE, &fi->state,
++			   attr->flags & FUSE_ATTR_LAST_CHANGED_BY_GUEST);
++		fi->host_ctime.tv_sec = attr->ctime;
++		fi->host_ctime.tv_nsec = attr->ctimensec;
++		if (!timespec64_equal(&fi->host_ctime, &fi->cached_ctime) && fi->cached_ctime.tv_sec)
++			fi->cached_ctime = untouched ? fi->host_ctime : (struct timespec64){};
++	}
+ 	/*
+ 	 * In case of writeback_cache enabled, writes update mtime, ctime and
+ 	 * may update i_size.  In these cases trust the cached value in the
+@@ -394,7 +410,7 @@ static void fuse_change_attributes_i(struct inode *inode, struct fuse_attr *attr
+ 			 * Auto inval mode also checks and invalidates if mtime
+ 			 * has changed.
+ 			 */
+-			if (!timespec64_equal(&old_mtime, &new_mtime))
++			if (!untouched && !timespec64_equal(&old_mtime, &new_mtime))
+ 				inval = true;
+ 		}
+ 
+@@ -1394,6 +1410,10 @@ static void process_init_reply(struct fuse_args *args, int error)
+ 				fc->handle_killpriv_v2 = 1;
+ 				fm->sb->s_flags |= SB_NOSEC;
+ 			}
++			if (flags & FUSE_MAC_SHARE) {
++				fc->mac_share = 1;
++				fm->sb->s_bdi->ra_pages = SZ_512K >> PAGE_SHIFT;
++			}
+ 			if (flags & FUSE_SETXATTR_EXT)
+ 				fc->setxattr_ext = 1;
+ 			if (flags & FUSE_SECURITY_CTX)
+@@ -1496,7 +1516,7 @@ static struct fuse_init_args *fuse_new_init(struct fuse_mount *fm)
+ 		FUSE_SECURITY_CTX | FUSE_CREATE_SUPP_GROUP |
+ 		FUSE_HAS_EXPIRE_ONLY | FUSE_DIRECT_IO_ALLOW_MMAP |
+ 		FUSE_NO_EXPORT_SUPPORT | FUSE_HAS_RESEND | FUSE_ALLOW_IDMAP |
+-		FUSE_REQUEST_TIMEOUT;
++		FUSE_REQUEST_TIMEOUT | FUSE_MAC_SHARE;
+ #ifdef CONFIG_FUSE_DAX
+ 	if (fm->fc->dax)
+ 		flags |= FUSE_MAP_ALIGNMENT;
+diff --git a/include/uapi/linux/fuse.h b/include/uapi/linux/fuse.h
+index 7435e09..15a4e7a 100644
+--- a/include/uapi/linux/fuse.h
++++ b/include/uapi/linux/fuse.h
+@@ -406,6 +406,8 @@ struct fuse_file_lock {
+ #define FOPEN_NOFLUSH		(1 << 5)
+ #define FOPEN_PARALLEL_DIRECT_WRITES	(1 << 6)
+ #define FOPEN_PASSTHROUGH	(1 << 7)
++/* This CREATE really created the file */
++#define FOPEN_CREATED	(1 << 15)
+ #define FOPEN_IO_URING_ZERO_COPY (1 << 8)
+ 
+ /**
+@@ -512,6 +514,16 @@ struct fuse_file_lock {
+ #define FUSE_OVER_IO_URING	(1ULL << 41)
+ #define FUSE_REQUEST_TIMEOUT	(1ULL << 42)
+ #define FUSE_HAS_IO_URING_BUFPOOL (1ULL << 43)
++/*
++ * A folder of a Mac. The Mac can change it at any time, and its ctime says so.
++ * - CREATE needs no LOOKUP first, and FOPEN_CREATED says whether it made the
++ *   file.
++ * - A file with FUSE_ATTR_CALLER_UID or _GID has no owner or group of its own,
++ *   and belongs to whoever asks.
++ * - The server keeps a file open from a struct fuse_opening after the name in
++ *   a LOOKUP, an OPEN or a CREATE until a FORGET of zero lookups.
++ */
++#define FUSE_MAC_SHARE		(1ULL << 57)
+ 
+ /**
+  * CUSE INIT request/reply flags
+@@ -598,6 +610,13 @@ struct fuse_file_lock {
+  */
+ #define FUSE_ATTR_SUBMOUNT      (1 << 0)
+ #define FUSE_ATTR_DAX		(1 << 1)
++/* With FUSE_MAC_SHARE: the owner or group is the caller's */
++#define FUSE_ATTR_CALLER_UID	(1U << 30)
++#define FUSE_ATTR_CALLER_GID	(1U << 31)
++/* Only the guest has changed the file since the last reply about it */
++#define FUSE_ATTR_UNTOUCHED_BY_MAC	(1 << 29)
++/* The guest made the file's last change */
++#define FUSE_ATTR_LAST_CHANGED_BY_GUEST	(1 << 28)
+ 
+ /**
+  * Open flags
+@@ -809,6 +828,12 @@ struct fuse_setattr_in {
+ 	uint32_t	unused5;
+ };
+ 
++struct fuse_opening {
++	uint64_t	nodeid;
++	uint32_t	flags;
++	uint32_t	padding;
++};
++
+ struct fuse_open_in {
+ 	uint32_t	flags;
+ 	uint32_t	open_flags;	/* FUSE_OPEN_... */

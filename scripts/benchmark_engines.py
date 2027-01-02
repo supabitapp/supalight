@@ -30,7 +30,7 @@ BOOTS = 5
 def environment(home, tmp):
     return {
         "HOME": str(home), "USER": os.environ["USER"], "LOGNAME": os.environ["USER"],
-        **{k: v for k, v in os.environ.items() if k == "SUPALIGHT_VMM" and v}, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": f"{tmp}/",
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": f"{tmp}/",
         "DOCKER_CONFIG": str(home / ".docker"), "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_CACHE_HOME": str(BASE / "cache"), "XDG_DATA_HOME": str(home / ".local/share"),
         "XDG_STATE_HOME": str(home / ".local/state"),

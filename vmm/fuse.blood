@@ -1,6 +1,6 @@
 namespace supalight.vmm
 
-// The protocol of Linux's include/uapi/linux/fuse.h, with what guest/virtiofs-server.patch and guest/virtiofs-held.patch add.
+// The protocol of Linux's include/uapi/linux/fuse.h, with what guest/virtiofs-mac.patch adds.
 
 const FUSE_LOOKUP: u32 = 1
 const FUSE_FORGET: u32 = 2
@@ -68,9 +68,7 @@ priv const CACHE_LINKS: u32 = 1 << 23
 priv const MORE_FLAGS: u32 = 1 << 30
 priv const FUSE_FEATURES: u32 = BIG_WRITES | AUTO_INVALIDATE | LIST_WITH_ATTRIBUTES | LIST_WITH_ATTRIBUTES_IF_USED | PARALLEL_DIRECT_IO | PARALLEL_LISTS
     | DROPS_RIGHTS_ON_WRITE | MANY_PAGES | CACHE_LINKS | MORE_FLAGS
-priv const CREATE_WITHOUT_LOOKUP: u32 = 1 << 28
-priv const CALLER_OWNS: u32 = 1 << 24
-priv const HOLD_OPEN_FILES: u32 = 1 << 25
+priv const MAC_SHARE: u32 = 1 << 25
 
 const OWNED_BY_CALLER: u32 = 1 << 30
 const GROUP_OF_CALLER: u32 = 1 << 31
@@ -163,8 +161,8 @@ fn line_size(name: [u8]) -> u64 { 24 + name.len() + 7 & ~7 }
 
 fn put_greeting(mut out: std.bytes.Bytes, r: Request) fails { std.os.Errno } {
     if r.u32_at(0) != VERSION { fail errno(EINVAL) }
-    let more = if r.u32_at(12) & MORE_FLAGS != 0 { r.u32_at(16) & (CREATE_WITHOUT_LOOKUP | CALLER_OWNS | HOLD_OPEN_FILES) } else { 0 }
-    for n in [VERSION, MINOR_VERSION, r.u32_at(8), r.u32_at(12) & FUSE_FEATURES, 0, TRANSFER_MAX.to_u32(), 1, (TRANSFER_MAX / LINUX_PAGE).to_u32(), more] {
+    let more = if r.u32_at(12) & MORE_FLAGS != 0 { r.u32_at(16) & MAC_SHARE } else { 0 }
+    for n in [VERSION, MINOR_VERSION, TRANSFER_MAX.to_u32(), r.u32_at(12) & FUSE_FEATURES, 0, TRANSFER_MAX.to_u32(), 1, (TRANSFER_MAX / LINUX_PAGE).to_u32(), more] {
         out.push_u32_le(n)
     }
     out.resize(out.len() + 28, 0)

@@ -644,17 +644,6 @@ static struct miscdevice refresher = {
     .mode = 0600,
 };
 
-static void quicken(struct super_block *sb)
-{
-    struct fuse_conn *connection = get_fuse_conn_super(sb);
-
-    sb->s_bdi->ra_pages = SZ_512K >> PAGE_SHIFT;
-    sb->s_flags |= SB_NOSEC;
-    if (connection->no_lock) connection->no_flush = 1;
-    connection->host_share = 1;
-    connection->atomic_o_trunc = 0;
-}
-
 static int __init start(void)
 {
     struct fsnotify_group *group = fsnotify_alloc_group(&local_changes, 0);
@@ -669,7 +658,6 @@ static int __init start(void)
     for (index = 0; index < ARRAY_SIZE(roots) && !ret; index++) {
         struct super_block *sb = shares[index].dentry->d_sb;
 
-        quicken(sb);
         fsnotify_init_mark(&marks[index], group);
         marks[index].mask = FS_MODIFY | FS_ATTRIB | FS_CLOSE_WRITE | FS_CREATE | FS_DELETE | FS_MOVED_FROM | FS_MOVED_TO;
         ret = fsnotify_add_mark(&marks[index], sb, FSNOTIFY_OBJ_TYPE_SB, 0);

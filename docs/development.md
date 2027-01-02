@@ -46,20 +46,18 @@ Measure with `mise run benchmark supalight --suites memory` before you change an
 
 ## File changes in shared folders
 
-The worker shares `/Users`, `/Volumes` and `/private` with the guest over virtiofs (`guest/share.h`, `host/configuration.m`). `guest/boot` mounts them at the same paths and binds `/tmp` and `/var/folders` from `/private`.
+The worker shares `/Users`, `/Volumes` and `/private` with the guest over virtiofs (`guest/share.h`, `host/worker.blood`). `guest/boot` mounts them at the same paths and binds `/tmp` and `/var/folders` from `/private`.
 
-When an editor replaces a file on the Mac, Linux can still have the old file cached under that name. On FAT32 and exFAT, a file also gets a new identity when it becomes empty or gets its first byte. In both cases the open returns `ENOENT` although the file exists. [The guest kernel patch](../guest/virtiofs-open.patch) then expires the cached entry and asks Linux to look up the path and open it once more. This works even when no process watches the directory. macOS also rejects an open that empties a file on those drives, after it has emptied the file. `refresh.c` makes Linux open the file first and empty it second. A failed open then changes nothing and is safe to repeat.
+Linux keeps the contents of a shared file in memory after it is closed, while the Mac can change or replace the file at any time. [virtiofs-mac.patch](../guest/virtiofs-mac.patch) is the kernel's half of the answer, and the file server in `vmm/` turns it on with one flag when the folder is mounted:
 
-Linux keeps the contents of a shared file in memory after it is closed. [A second patch](../guest/virtiofs-cache.patch) asks the Mac for the file's attributes at each open, so that a read does not stop at an old size, and keeps the contents only if the change time (`ctime`) is the same. The request for the attributes travels at the same time as the open, which makes opening a file about 30% faster than sending one after the other. Tools can set the modification time, so the patch does not rely on it. HFS+ and exFAT round the change time, so the patch reads files on those volumes again at each open. The patch also stops a read from expiring the file's attributes and lets a program close a file without waiting for the Mac, unless the file holds a lock. `refresh.c` turns this on for the shared folders only.
+- At each open, Linux asks the server by name. The reply says whether the name still leads to the same file and brings its attributes. If an editor has replaced the file, Linux looks the path up again. This works even when no process watches the directory.
+- Linux keeps the cached contents only if the change time (`ctime`) is the same. Tools can set the modification time, so the patch does not rely on it. HFS+ and exFAT round the change time, so Linux reads files on those volumes again at each open.
+- The question at an open also says that Linux is opening the file, and closing it sends a message that needs no reply. In between, the server keeps the file open, so a program can go on with a file that someone deletes or replaces on the Mac.
+- Creating a file takes one request instead of two, and Linux knows the size and times of its own writes without asking.
+- A file of the Mac's user belongs to whoever asks, until a container changes its owner.
+- Linux refuses its own access control lists, which macOS would store without applying them, so that tools such as GNU `sed -i` use `chmod`.
 
-[A third patch](../guest/virtiofs-mac.patch) covers more differences between macOS and Linux:
-
-- Linux trusts the name of a shared folder for 0.1 seconds instead of one second, because a renamed or replaced folder makes every path through it stale.
-- Setting a Linux access control list fails with `EOPNOTSUPP`. macOS would store the list without applying it, and tools such as GNU `sed -i` would leave the file with the wrong mode. After the error they use `chmod`.
-- If a program reads a changing folder in small pieces, as musl does, resuming in the middle of a reply makes the Mac's file server skip or repeat files. Linux asks for at least 32 KiB and keeps the entries that the program has no room for until its next read.
-- macOS cannot create a file that its owner may not read. Linux creates the file readable and then sets the mode.
-
-[One more patch](../guest/virtiofs-held.patch) tells the file server which files are open. Linux already asks about a name when it opens a file, and the question now says that it is opening it. Closing it sends a message that needs no reply. In between, the server keeps the file open, so a program can go on with a file that someone deletes or replaces on the Mac.
+The server covers what else differs between macOS and Linux. It lets Linux trust a name for 0.1 seconds, because a renamed folder makes every path through it stale. It reads a folder once when a program opens it, so a program that lists it in small pieces sees each file once. macOS cannot create a file that its owner may not read, so the server creates it readable and then sets the mode.
 
 macOS does not move the change time while a program writes through a memory map. The contents become current when that program calls `msync` or unmaps the file.
 

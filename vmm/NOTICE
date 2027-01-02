@@ -10,15 +10,18 @@ guest/virtiofs-sync-decline.patch
   Linux 7.3.11, and sends a request again on a normal queue when the device
   returns it from a synchronous one with a length of zero.
 
-guest/virtiofs-server.patch
-  Parts of 0002, 0003, 0013, 0043 and 0046 from guest/kernel/patches in
-  https://github.com/fieldwork-ai/lighter, ported from Linux 6.18 to 7.3.11,
-  GPL-2.0. Asking by name at open, and the two attribute flags that say who
-  changed a file, are ours. Spinning for a reply is left out.
+guest/virtiofs-mac.patch
+  GPL-2.0. Creating a file without asking for its name first, keeping the size
+  and times of our own writes, and files that belong to whoever asks are parts
+  of 0002, 0003, 0013, 0043 and 0046 from guest/kernel/patches in
+  https://github.com/fieldwork-ai/lighter, ported from Linux 6.18 to 7.3.11.
+  One flag turns everything on, and functions have other names. Asking by name at open, keeping
+  cached contents by change time, telling the server which files are open and
+  the flags that say who changed a file are ours.
 
-guest/virtiofs-held.patch
-  Ours, GPL-2.0. Linux tells the server which files are open, so that one which
-  the Mac deletes or replaces stays usable until it is closed.
+guest/sme-stop.patch
+  guest/kernel/patches/0003 of https://github.com/giejqf/vmuc at b1504ae,
+  GPL-2.0-only. A comment in the code is left out.
 
 guest/intel-memory-order.patch
   guest/kernel/patches/intel-memory-order.patch of
