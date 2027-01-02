@@ -1,0 +1,500 @@
+namespace supalight.app
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase") enum Load { Waiting, Ready, Failed }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase") enum EnginePhase { Running, Starting, Stopping, Stopped, Failed }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase") enum RowKind { Text, Code, Quiet, Bad, Note, Link, Secret }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase") enum PaneKind { Folder, Text, Large, Binary, Special }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase") enum NoticeKind { Failed, Done, Leave, Reload, Changed, Replace }
+
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase") enum EntryKind { Folder, File, FolderLink, FileLink, Other }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct EngineView { phase: EnginePhase, label: str, title: str, detail: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct ContainerView { id: str, title: str, name: str, project: str, image: str, state: str, status: str, running: bool, busy: bool, shown: bool, ports: Vec<str> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct ImageView { id: str, name: str, tagged: bool, size: i64, created: i64, used: bool, shown: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct VolumeView { name: str, made: str, used: bool, shown: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct FactView { label: str, text: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct MemberView { id: str, name: str, address: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct NetworkView { id: str, name: str, note: str, hold: str, reason: str, free: bool, shown: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct NetworkDetailView { id: str, load: Load, checked: str, members: Vec<MemberView>, facts: Vec<FactView> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct NetworksView { load: Load, name: str, hint: str, wrong: bool, ready: bool, rows: Vec<NetworkView>, detail: Option<NetworkDetailView> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct RowView { label: str, kind: RowKind, text: str, copy: Option<str>, apart: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct SectionView { title: str, none: str, rows: Vec<RowView> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct InfoPanelView { load: Load, reason: str, sections: Vec<SectionView> }
+
+@derive(std.Json, Copy) @std.Json(rename_all: "camelCase")
+struct PointView { at: f64, value: f64, run: u64 }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct SeriesView { label: str, value: str, measured: bool, points: Vec<PointView> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct GraphView { title: str, note: str, top: f64, scale: str, summary: str, series: Vec<SeriesView> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct StatsPanelView { problem: str, graphs: Vec<GraphView> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct LogPanelView { load: Load, reason: str, query: str, only: bool, stamps: bool, wrap: bool, paused: bool, held: bool, matches: u64, current: u64 }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct LogLineView { at: str, source: str, text: str, hit: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct LogLinesView { lines: Vec<LogLineView>, target: Option<u64> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct NoticeView { kind: NoticeKind, text: str, reveal: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct FilesPanelView {
+    volume: bool, agreed: bool, name: str, path: str, parent: str, listed: bool, slow: bool, pane: PaneKind
+    file: str, filePath: str, link: bool, dirty: bool, status: str, transfer: str, notice: Option<NoticeView>, document: u64
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct EntryView { id: str, name: str, path: str, kind: EntryKind, size: Option<u64>, modified: i64 }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct TerminalView { key: u64, id: str, open: bool, missing: bool, note: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct StepView { verb: str, body: str, age: str, size: str, command: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct FieldView { value: str, hint: str, note: str, wrong: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct RunView { name: FieldView, host: FieldView, guest: FieldView, command: Option<str>, tagged: bool, creating: bool, ready: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct ImagePanelView { id: str, title: str, note: str, page: ImagePage, details: InfoPanelView, history: Load, steps: Vec<StepView>, run: RunView }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct ProjectView { name: str, logs: bool, summary: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct DiskPartView { label: str, section: Option<Section>, size: i64, text: str, share: str, note: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct CleanupView { note: str, ready: bool, running: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct DiskView { measuring: bool, measured: bool, note: str, total: str, parts: Vec<DiskPartView>, images: CleanupView, cache: CleanupView, result: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct LimitView { value: u64, most: u64, text: str, fixed: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct LimitsView { cpus: LimitView, memory: LimitView, full: bool, syncFixed: bool, disk: str, diskNote: str, changed: bool, state: str, action: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct SettingsView { limits: Option<LimitsView>, problem: str, resettable: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct QuestionView { title: str, text: str, action: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct LeavingView { unsaved: str, transfer: str, reachable: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct ScreenView {
+    engine: EngineView, loaded: bool, problem: str, section: Section, tab: Tab, query: str, summary: str
+    open: Option<str>, parent: str, project: Option<ProjectView>, question: Option<QuestionView>, leaving: LeavingView
+    containers: Vec<ContainerView>, images: Vec<ImageView>, volumes: Vec<VolumeView>, networks: NetworksView, disk: DiskView
+    info: InfoPanelView, log: LogPanelView, stats: StatsPanelView, files: Option<FilesPanelView>, terminals: Vec<TerminalView>
+    image: Option<ImagePanelView>, settings: SettingsView
+}
+
+priv fn State.engine_view(s: State) -> EngineView {
+    match s.engine {
+        .Running => EngineView { phase: .Running, label: "Running", title: "", detail: "" }
+        .Starting => EngineView { phase: .Starting, label: "Starting…", title: "Starting the engine…", detail: "" }
+        .Stopping => EngineView { phase: .Stopping, label: "Stopping…", title: "Stopping the engine…", detail: "" }
+        .Stopped => EngineView { phase: .Stopped, label: "Stopped", title: "The engine is stopped", detail: "Containers, images and volumes stay on this Mac." }
+        .Failed { reason } => EngineView { phase: .Failed, label: "Not running", title: "The engine is not running", detail: reason.clone() }
+    }
+}
+
+priv fn how_many<T>(items: [T], wanted: |T| -> bool) -> u64 {
+    let count: u64 = 0
+    for item in items { if wanted(item) { count += 1 } }
+    count
+}
+
+priv fn State.summary(s: State, terms: Vec<str>) -> str {
+    let (shown, total) = match s.section {
+        .Containers => (how_many(s.containers, { c => c.matches(terms) }), s.containers.len())
+        .Images => (how_many(s.images, { i => i.matches(terms) }), s.images.len())
+        .Volumes => (how_many(s.volumes, { v => v.matches(terms) }), s.volumes.len())
+        .Networks => (how_many(s.networks, { n => n.matches(terms) }), s.networks.len())
+        .Storage => return ""
+    }
+    if !terms.is_empty() { return "$shown of $total" }
+    match s.section {
+        .Containers => "${s.running()} running"
+        .Images => {
+            let size: i64 = 0
+            for i in s.images { size += i.size }
+            bytes(size)
+        }
+        .Volumes => counted(total, "volume")
+        .Networks => counted(total, "network")
+        .Storage => ""
+    }
+}
+
+priv fn State.project_view(s: State) -> Option<ProjectView> {
+    let .Some(p) = s.project else { return .None }
+    let members = s.members(p.name)
+    let running = how_many(members, { c => c.running() })
+    let busy = std.slice.any(members, { c => s.busy(c.id) })
+    .Some(ProjectView { name: p.name.clone(), logs: p.logs, summary: if members.is_empty() { "" } else if busy { "Updating…" } else { "$running of ${members.len()} running" } })
+}
+
+priv fn State.question(s: State) -> Option<QuestionView> {
+    let .Some(target) = s.asking else { return .None }
+    let what = match target { .Containers { ids, name } if ids.len() > 1 => "${ids.len()} containers in $name", _ => target.name() }
+    .Some(match target {
+        .Containers { .. } => QuestionView { title: "Delete $what?", text: "Data outside volumes is lost.", action: "Delete" }
+        .Image { .. } => QuestionView { title: "Delete $what?", text: "You can pull or build it again.", action: "Delete" }
+        .Volume { .. } => QuestionView { title: "Delete $what?", text: "Everything stored in it is lost.", action: "Delete" }
+        .Network { .. } => QuestionView { title: "Delete $what?", text: "Stopped containers that use this network may fail to start.", action: "Delete" }
+        .Prune { cache: true } => QuestionView { title: "Delete $what?", text: "Future builds may take longer.", action: "Delete" }
+        .Prune { cache: false } => QuestionView { title: "Delete $what?", text: "Only untagged images that no container uses are removed. Volumes stay intact.", action: "Delete" }
+    })
+}
+
+priv fn State.networks_view(s: State, terms: Vec<str>) -> NetworksView {
+    let issue = s.network_issue()
+    let creating = s.network_name != "" && s.asks(.AddNetwork { name: s.network_name.clone() })
+    let rows: Vec<NetworkView> = []
+    let detail: Option<NetworkDetailView> = .None
+    for n in s.networks {
+        let hold = s.network_hold(n)
+        rows.push(NetworkView { id: n.id.clone(), name: n.name.clone(), note: n.note(), hold: hold.label(), reason: hold.reason(n), free: hold is .Free, shown: n.matches(terms) })
+        if n.id != s.network_id { continue }
+        let facts: Vec<FactView> = []
+        for range in n.ranges {
+            if range.subnet != "" { facts.push(FactView { label: "Subnet", text: range.subnet.clone() }) }
+            if range.gateway != "" { facts.push(FactView { label: "Gateway", text: range.gateway.clone() }) }
+        }
+        facts.push(FactView { label: "Network ID", text: n.id.clone() })
+        let loading = s.problem == "" && s.asks(.NetworkInfo { id: n.id.clone() })
+        detail = .Some(NetworkDetailView {
+            id: n.id.clone(), facts: move facts
+            load: if n.links.is_some() { .Ready } else if loading { .Waiting } else { .Failed }
+            checked: match n.links { .Some(links) => "Checked ${since(links.at, s.now)}", .None => "" }
+            members: [MemberView { id: m.id.clone(), name: m.name.clone(), address: m.address.clone() } for m in s.connected(n)]
+        })
+    }
+    NetworksView {
+        load: if !s.networks.is_empty() { .Ready } else if s.problem == "" && s.asks(.Networks) { .Waiting } else { .Failed }
+        name: s.network_name.clone()
+        hint: if creating { "Creating ${s.network_name}…" } else if issue != "" { issue.clone() } else { "Containers on the same network reach each other by name." }
+        wrong: issue != "", ready: s.network_name != "" && issue == "" && !creating, rows: move rows, detail: move detail
+    }
+}
+
+priv fn sections_view(sections: Vec<InfoSection>) -> Vec<SectionView> {
+    [SectionView { title: x.title.clone(), none: x.none.clone(), rows: [row_view(r) for r in x.rows] } for x in sections]
+}
+
+priv fn row_view(r: InfoRow) -> RowView {
+    let (kind, text): (RowKind, str) = match r.value {
+        .Text { text } => (.Text, text.clone())
+        .Code { text } => (.Code, text.clone())
+        .Quiet { text } => (.Quiet, text.clone())
+        .Bad { text } => (.Bad, text.clone())
+        .Note { text } => (.Note, text.clone())
+        .Link { address } => (.Link, address.clone())
+        .Secret { text } => (.Secret, text.clone())
+    }
+    RowView { label: r.label.clone(), kind, text, copy: r.copy.clone(), apart: r.apart }
+}
+
+priv fn State.info_view(s: State) -> InfoPanelView {
+    match s.info {
+        .Waiting => InfoPanelView { load: .Waiting, reason: "", sections: [] }
+        .Failed { reason } => InfoPanelView { load: .Failed, reason: reason.clone(), sections: [] }
+        .Ready { sections } => InfoPanelView { load: .Ready, reason: "", sections: sections_view(sections) }
+    }
+}
+
+priv fn Metric.label(m: Metric) -> str {
+    match m { .Cpu => "CPU", .Memory => "Memory", .Received => "Received", .Sent => "Sent", .Read => "Read", .Written => "Written" }
+}
+
+priv fn StatsState.note(st: StatsState, m: Metric) -> str {
+    let .Some(r) = st.last else { return "" }
+    if m == .Cpu && r.cpus == 1.0 { return "1 CPU" }
+    if m == .Cpu && r.cpus > 1.0 { return "${r.cpus.to_u64()} CPUs, 100% each" }
+    if m == .Memory { return "of ${bytes(r.limit.to_i64())}" }
+    ""
+}
+
+priv fn StatsState.series(st: StatsState, m: Metric) -> SeriesView {
+    let (value, measured) = st.latest(m)
+    let end = st.samples[st.samples.len() - 1].at
+    let points: Vec<PointView> = []
+    let run: u64 = 0
+    let before: Option<i64> = .None
+    for x in st.samples {
+        let .Some(n) = x.value(m) else {
+            before = .None
+            continue
+        }
+        if !(before is .Some(at) && x.at - at <= STATS_BREAK_NS) { run += 1 }
+        before = .Some(x.at)
+        points.push(PointView { at: (x.at - end).to_f64() / 1000000000.0, value: n, run })
+    }
+    SeriesView { label: m.label(), value, measured, points: move points }
+}
+
+priv fn StatsState.graph(st: StatsState, title: str, metrics: [Metric]) -> GraphView {
+    let peak = st.peak(metrics)
+    let top = metrics[0].ceiling(peak ?? 0.0)
+    GraphView {
+        title: title.clone(), note: st.note(metrics[0]), top
+        scale: if peak.is_some() { metrics[0].show(top).replace(".0", "") } else { "" }
+        summary: match peak { .Some(most) => "$title over the last minute, peak ${metrics[0].show(most)}", .None => "$title, no measurements yet" }
+        series: [st.series(m) for m in metrics]
+    }
+}
+
+priv fn State.stats_view(s: State) -> StatsPanelView {
+    let st = s.stats
+    if st.samples.is_empty() { return StatsPanelView { problem: st.problem.clone(), graphs: [] } }
+    StatsPanelView { problem: st.problem.clone(), graphs: [st.graph("CPU", [.Cpu]), st.graph("Memory", [.Memory]), st.graph("Network", [.Received, .Sent]), st.graph("Disk", [.Read, .Written])] }
+}
+
+priv fn State.log_view_of(s: State) -> LogPanelView {
+    let v = s.log_view
+    let (load, reason): (Load, str) = match v.feed { .Waiting => (.Waiting, ""), .Ready => (.Ready, ""), .Refused { reason } => (.Failed, reason.clone()) }
+    LogPanelView { load, reason, query: v.query.clone(), only: v.only, stamps: v.stamps, wrap: !v.clip, paused: v.paused, held: v.held.is_some(), matches: v.matches.len(), current: v.current }
+}
+
+priv const LOG_LONGEST: u64 = 4000
+
+priv fn log_excerpt(text: str) -> str { if text.len() <= LOG_LONGEST { text.clone() } else { "${text[0..text.floor_char_boundary(LOG_LONGEST)]}…" } }
+
+fn State.log_copy(s: State) -> str {
+    let v = s.log_view
+    let whole: Vec<str> = []
+    for i in 0..s.logs.len() {
+        if v.filters() && !v.matches.contains(i) { continue }
+        let at = if v.stamps { log_stamp(s.logs[i]) } else { "" }
+        whole.push(if at == "" { log_message(s.logs[i]) } else { "$at ${log_message(s.logs[i])}" })
+    }
+    std.text.join(whole, "\n")
+}
+
+fn State.lines_view(s: State) -> LogLinesView {
+    let v = s.log_view
+    let lines: Vec<LogLineView> = []
+    let target: Option<u64> = .None
+    let next: u64 = 0
+    for i in 0..s.logs.len() {
+        let hit = next < v.matches.len() && v.matches[next] == i
+        if hit {
+            if next == v.current { target = .Some(lines.len()) }
+            next += 1
+        } else if v.filters() { continue }
+        let (source, message) = split_source(s, log_message(s.logs[i]))
+        lines.push(LogLineView { at: if v.stamps { log_stamp(s.logs[i]) } else { "" }, source, text: log_excerpt(message), hit })
+    }
+    LogLinesView { lines: move lines, target }
+}
+
+fn State.log_lines(s: State) -> str { std.json.encode(s.lines_view()) }
+
+priv fn FileNotice.view_of(n: FileNotice, file: str) -> Option<NoticeView> {
+    .Some(match n {
+        .None => return .None
+        .Failed { text } => NoticeView { kind: .Failed, text: text.clone(), reveal: "" }
+        .Done { text, reveal } => NoticeView { kind: .Done, text: text.clone(), reveal: reveal.clone() }
+        .Leave => NoticeView { kind: .Leave, text: "Save changes to $file?", reveal: "" }
+        .Reload => NoticeView { kind: .Reload, text: "Reload $file and lose your edits?", reveal: "" }
+        .Changed => NoticeView { kind: .Changed, text: "$file changed in the container after you opened it.", reveal: "" }
+        .Replace { files } => NoticeView { kind: .Replace, text: if files.len() == 1 { "Replace ${file_name(files[0])}?" } else { "Replace the files that already exist here?" }, reveal: "" }
+    })
+}
+
+priv fn State.files_view(s: State) -> Option<FilesPanelView> {
+    let f = s.files
+    if f.id == "" { return .None }
+    let name = file_name(f.doc.path)
+    let dirty = f.dirty()
+    .Some(FilesPanelView {
+        volume: f.volume.is_some(), agreed: f.volume.is_none() || s.agreed, name: f.name.clone(), path: f.path.clone(), parent: file_parent(f.path)
+        listed: f.listed, slow: f.slow
+        pane: match f.pane { .Folder => .Folder, .Text => .Text, .Blocked { why: .Large } => .Large, .Blocked { why: .Binary } => .Binary, .Blocked { why: .Special } => .Special }
+        file: name.clone(), filePath: f.doc.path.clone(), link: f.doc.link, dirty
+        status: if f.slow { "Loading…" } else if f.transfer.starts_with("Saving") { "Saving…" } else if dirty { "Edited" } else if f.doc.stored { "Saved" } else { "" }
+        transfer: if f.transfer.starts_with("Saving") { "" } else { f.transfer.clone() }
+        notice: f.notice.view_of(name), document: s.documents
+    })
+}
+
+priv fn FileKind.entry(kind: FileKind) -> EntryKind {
+    match kind { .Folder => .Folder, .File => .File, .FolderLink => .FolderLink, .FileLink | .Link => .FileLink, .Other => .Other }
+}
+
+fn State.file_rows(s: State) -> str {
+    let rows: Vec<EntryView> = []
+    for i in 0..s.files.entries.len() {
+        let e: view FileEntry = s.files.entries[i]
+        let path = file_join(s.files.path, e.name)
+        rows.push(EntryView { id: if e.kind == .Other { "$i $path" } else { path.clone() }, name: e.name.clone(), path, kind: e.kind.entry(), size: e.size, modified: e.modified })
+    }
+    std.json.encode(rows)
+}
+
+priv fn State.image_view(s: State) -> Option<ImagePanelView> {
+    let .Some(i) = s.image else { return .None }
+    let note = bytes(i.size)
+    for image in s.images { if image.id == i.id && image.created > 0 { note = "$note  ·  ${age(image.created, s.now)}" } }
+    let steps = [step_view(step, s.now) for step in i.history ?? []]
+    .Some(ImagePanelView {
+        id: i.id.clone(), title: i.title.clone(), note, page: i.page
+        details: match i.info {
+            .Some(info) => InfoPanelView { load: .Ready, reason: "", sections: sections_view(i.sections(info)) }
+            .None => InfoPanelView { load: if s.asks(.ImageInfo { id: i.id.clone() }) { .Waiting } else { .Failed }, reason: "", sections: [] }
+        }
+        history: if i.history.is_some() { .Ready } else if s.asks(.ImageHistory { id: i.id.clone() }) { .Waiting } else { .Failed }
+        steps: move steps
+        run: s.run_view(i)
+    })
+}
+
+priv fn step_view(step: BuildStep, now: i64) -> StepView {
+    let text = step.text()
+    StepView { verb: text.verb, body: text.body, age: if step.created > 0 { age(step.created, now) } else { "" }, size: bytes(step.size), command: step.command.clone() }
+}
+
+priv fn field_view(notes: Vec<FormNote>, field: InputField, value: str, hint: str, help: str) -> FieldView {
+    let found = std.slice.find_index(notes, { n => n.field == field })
+    FieldView {
+        value: value.clone(), hint: hint.clone()
+        note: match found { .Some(at) => notes[at].text.clone(), .None => help.clone() }
+        wrong: found is .Some(at) && notes[at].wrong
+    }
+}
+
+priv fn State.run_view(s: State, i: ImagePanel) -> RunView {
+    let notes = s.run_notes(i)
+    let exposed = i.exposed()
+    let listed = std.text.join(["$port" for port in exposed], ", ")
+    let creating = s.creating()
+    let command = i.command()
+    let tagged = s.still_tagged(i)
+    RunView {
+        name: field_view(notes, .Name, i.name, "Automatic", "")
+        host: field_view(notes, .Host, i.host, "Optional", if i.host == "" { "Only this Mac can connect to it." } else { "Forwards 127.0.0.1:${i.host} to port ${i.inner()} in the container." })
+        guest: field_view(notes, .Guest, i.guest, if exposed.len() == 1 { listed.clone() } else { "Optional" }, if exposed.is_empty() { "" } else if exposed.len() == 1 { "The image exposes port $listed." } else { "The image exposes ports $listed." })
+        ready: tagged && !creating && notes.is_empty() && command != .Some(""), command, tagged, creating
+    }
+}
+
+priv fn State.disk_view(s: State) -> DiskView {
+    let measuring = s.asks(.Disk)
+    let busy = s.asks(.Prune { cache: true }) || s.asks(.Prune { cache: false })
+    let idle = CleanupView { note: "", ready: false, running: false }
+    let .Some(d) = s.disk else { return DiskView { measuring, measured: false, note: "", total: "", parts: [], images: idle.clone(), cache: idle, result: "" } }
+    let total = d.total()
+    let unused = d.cache.idle
+    DiskView {
+        measuring, measured: true, note: if measuring { "Measuring again…" } else { "Measured ${since(d.at, s.now)}" }, total: bytes(total), result: s.cleanup.clone()
+        parts: [DiskPartView { label: p.kind.label(), section: p.kind.section(), size: p.tally.size, text: bytes(p.tally.size), share: p.share(total), note: p.note() } for p in d.parts()]
+        images: CleanupView {
+            note: if d.dangling.count == 0 { "Nothing to remove." } else { "${counted(d.dangling.count, "untagged image")} that no container uses, about ${bytes(d.dangling.size)}." }
+            ready: !busy && d.dangling.count > 0, running: s.asks(.Prune { cache: false })
+        }
+        cache: CleanupView {
+            note: if unused > 0 { "${bytes(unused)} unused. Later builds may take longer." } else { "Nothing to clean." }
+            ready: !busy && unused > 0, running: s.asks(.Prune { cache: true })
+        }
+    }
+}
+
+fn memory_text(mib: u64) -> str {
+    let tenths = (mib * 10 + 512) / 1024
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+priv fn State.settings_view(s: State) -> SettingsView {
+    let p = s.preferences
+    let .Some(r) = p.report else { return SettingsView { limits: .None, problem: p.problem.clone(), resettable: p.resettable() } }
+    let c = r.chosen
+    let cpus = p.cpus ?? c.cpus
+    let memory = p.memory ?? c.memory
+    let (state, action) = match s.engine {
+        .Running if r.pending => ("The engine is still using its earlier settings. Stop it, then start it again to apply the saved ones. Stopping the engine stops running containers.", "Stop Engine")
+        .Stopped => ("The engine is stopped. It uses the saved settings when it starts.", "Start Engine")
+        .Failed { reason } => (reason.clone(), "Start Engine")
+        _ => ("Saved changes apply the next time the engine starts.", "")
+    }
+    let (disk, disk_note) = match r.disk {
+        .Some(d) => ("${bytes(d.used)} used", "Holds images, containers and volumes. Grows as needed up to ${bytes(d.limit)}.")
+        .None => ("Not created yet", "The engine creates it on the first start.")
+    }
+    SettingsView {
+        problem: p.problem.clone(), resettable: p.resettable()
+        limits: .Some(LimitsView {
+            cpus: LimitView { value: cpus, most: r.cores, text: "$cpus of ${r.cores}", fixed: c.cpus_from == .Environment }
+            memory: LimitView { value: memory, most: r.physical, text: "${memory_text(memory)} of ${memory_text(r.physical)} GB", fixed: c.memory_from == .Environment }
+            full: (p.sync ?? c.sync) == "full", syncFixed: c.sync_from == .Environment
+            disk, diskNote: disk_note, changed: !p.changes().is_empty(), state, action
+        })
+    }
+}
+
+priv fn TerminalState.views(t: TerminalState) -> Vec<TerminalView> {
+    [TerminalView { key: x.key, id: x.id.clone(), open: x.phase is .Open, missing: x.phase is .Shellless, note: match x.phase { .Ended { note } => note.clone(), _ => "" } } for x in t.sessions]
+}
+
+fn State.screen(s: State) -> str { std.json.encode(s.screen_view()) }
+
+fn State.screen_view(s: State) -> ScreenView {
+    let query = s.list_search().query
+    let terms = list_terms(query)
+    ScreenView {
+        engine: s.engine_view(), loaded: s.loaded, problem: s.problem.clone(), section: s.section, tab: s.tab, summary: s.summary(terms), query
+        open: if s.opened().is_some() { s.open.clone() } else { .None }, parent: s.parent_project.clone(), project: s.project_view(), question: s.question()
+        leaving: LeavingView { unsaved: s.files.unsaved.clone(), transfer: s.files.transfer.clone(), reachable: s.files.keeper != "" }
+        containers: [ContainerView {
+            id: c.id.clone(), title: c.title(), name: c.name(), project: c.project(), image: c.image.clone(), state: c.state.clone(), status: c.status.clone()
+            running: c.running(), busy: s.busy(c.id), shown: c.matches(terms), ports: c.published()
+        } for c in s.containers]
+        images: [ImageView { id: i.id.clone(), name: i.name(), tagged: i.name() != short(i.id), size: i.size, created: i.created, used: s.uses_image(i.id), shown: i.matches(terms) } for i in s.images]
+        volumes: [VolumeView { name: v.name.clone(), made: v.created.clone(), used: s.uses_volume(v.name), shown: v.matches(terms) } for v in s.volumes]
+        networks: s.networks_view(terms), disk: s.disk_view(), info: s.info_view(), log: s.log_view_of(), stats: s.stats_view(), files: s.files_view()
+        terminals: s.terminal.views(), image: s.image_view(), settings: s.settings_view()
+    }
+}

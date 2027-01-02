@@ -229,6 +229,11 @@ fn file_child(name: str) -> str {
     if base == "." || base.contains("/") { "" } else { base }
 }
 
+priv fn file_stat(text: [u8]) -> Option<u64> {
+    let found: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(text))
+    if found is .Some(n) && n > std.i64.MAX.to_u64() { .None } else { found }
+}
+
 fn file_entries(out: [u8]) -> Vec<FileEntry> {
     let entries: Vec<FileEntry> = []
     let at: u64 = 0
@@ -247,10 +252,8 @@ fn file_entries(out: [u8]) -> Vec<FileEntry> {
         let second = std.bytes.find(out, first + 1, out.len(), " ")
         let end = second + 1 + e.name.len()
         if end >= out.len() || out[end] != '\n' || std.text.from_utf8_lossy(out[second + 1..end]) != e.name { continue }
-        let size: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(out[at..first]))
-        let modified: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(out[first + 1..second]))
-        if e.kind == .File { e.size = size }
-        e.modified = (modified ?? 0).to_i64()
+        if e.kind == .File { e.size = file_stat(out[at..first]) }
+        e.modified = (file_stat(out[first + 1..second]) ?? 0).to_i64()
         at = end + 1
     }
     entries
@@ -467,11 +470,10 @@ fn file_browsed(mut s: State, mut jobs: FileJobs, move r: FileResult) {
                 return
             }
             let entries = if r.route != .Archive { file_entries(r.out) } else { [FileEntry { name: file_child(h.name), kind: if h.name.contains("\u{fffd}") { .Other } else { h.kind }, size: if h.kind == .File { .Some(h.size) } else { .None }, modified: h.modified } for h in r.heads] }
-            if s.files.path != path { s.files.rows = FILE_ROWS }
             s.files.entries = file_sorted(move entries)
             s.files.path = path.clone()
             s.files.listed = true
-            s.files.rev += 1
+            s.listings += 1
         }
         .Read { path, link } => {
             if r.route == .Archive && !r.heads.is_empty() && r.heads[0].kind == .Folder {
@@ -488,6 +490,7 @@ fn file_browsed(mut s: State, mut jobs: FileJobs, move r: FileResult) {
             if move doc is .Some(d) {
                 s.files.doc = move d
                 s.files.pane = .Text
+                s.documents += 1
             } else {
                 s.files.doc = FileDoc { path: path.clone(), link }
                 s.files.pane = .Blocked { why: blocked ?? .Binary }
@@ -575,11 +578,12 @@ fn file_adopt(mut s: State, jobs: FileJobs) -> bool {
         name = c.name()
     }
     if id == "" { return false }
-    let fresh = FileState { id: move id, name: name.clone(), leaving: s.files.leaving }
+    let fresh = FileState { id: move id, name: name.clone() }
     if std.slice.find_index(jobs.drafts, { d => d.id == fresh.id }) is .Some(at) {
         fresh.path = jobs.drafts[at].folder.clone()
         fresh.pane = .Text
-        fresh.doc = FileDoc { focused: false, dragging: false, composing: "", ..jobs.drafts[at].doc.clone() }
+        fresh.doc = jobs.drafts[at].doc.clone()
+        s.documents += 1
     }
     fresh.next = .Some(.List { path: fresh.path.clone() })
     s.files = move fresh
@@ -592,14 +596,13 @@ fn file_keep(mut s: State, mut jobs: FileJobs) {
         if !s.files.dirty() {
             jobs.drafts.retain({ d => d.id != s.files.id })
         } else {
-            let known = if kept is .Some(at) { jobs.drafts[at].doc.text.text == s.files.doc.text.text && jobs.drafts[at].doc.saved == s.files.doc.saved } else { false }
+            let known = if kept is .Some(at) { jobs.drafts[at].doc.text == s.files.doc.text && jobs.drafts[at].doc.saved == s.files.doc.saved } else { false }
             if !known {
                 jobs.drafts.retain({ d => d.id != s.files.id })
                 jobs.drafts.push(FileDraft { id: s.files.id.clone(), folder: s.files.path.clone(), doc: s.files.doc.clone() })
             }
         }
     }
-    if s.problem == "" { s.files.leaving = false }
     s.files.unsaved = ""
     s.files.keeper = ""
     for d in jobs.drafts {
@@ -639,7 +642,6 @@ priv fn file_launch(mut s: State, mut jobs: FileJobs, id: str, name: str, move w
 
 priv fn file_order(mut s: State, mut jobs: FileJobs, move order: FileOrder) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
     if jobs.transfer.is_some() { return }
-    s.files.leaving = false
     let id = s.files.id.clone()
     let name = s.files.name.clone()
     let work: FileWork = match move order {

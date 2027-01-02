@@ -1,0 +1,86 @@
+namespace supalight.app
+
+test "nothing polls a sleeping engine from the background" {
+    let s = preview.sample()
+    assert s.polls()
+    s.focused = false
+    assert s.polls()
+    s.containers.clear()
+    assert !s.polls()
+    s.focused = true
+    assert s.polls()
+    s.engine = .Stopped
+    assert !s.polls()
+}
+
+test "a failed change is shown and old logs never replace a newer container's" {
+    let s = preview.sample()
+    assert !s.receive(.Change { id: "scratch", method: "DELETE", path: "/volumes/scratch" }, std.bytes.of_str("HTTP/1.0 409 Conflict\r\n\r\n{\"message\":\"volume is in use\"}"))
+    assert s.problem == "volume is in use"
+    s.open = .Some("web")
+    s.receive(.Logs { id: "one-off" }, preview.answer("old\n"))
+    assert s.logs.is_empty()
+    s.receive(.Logs { id: "web" }, preview.answer("new\n"))
+    assert s.logs == ["new"] && s.logs_rev > 0
+    let read = s.logs_rev
+    s.receive(.Logs { id: "web" }, preview.answer("new\n"))
+    assert s.logs_rev == read
+}
+
+test "a confirmation closes when its target is gone or replaced" {
+    let s = preview.sample()
+    s.asking = .Some(.Volume { name: "scratch", made: "one" })
+    s.receive(.Volumes, preview.answer(r#"{"Volumes":[{"Name":"scratch","CreatedAt":"one"}]}"#))
+    assert s.asking.is_some()
+    s.receive(.Volumes, preview.answer(r#"{"Volumes":[{"Name":"scratch","CreatedAt":"two"}]}"#))
+    assert s.asking.is_none()
+    s.asking = .Some(.Containers { ids: ["web", "one-off"], name: "shop" })
+    s.receive(.Containers, preview.answer(r#"[{"Id":"web"}]"#))
+    assert s.asking.is_none()
+}
+
+test "a volume replaced since the question is not deleted" {
+    let s = preview.sample()
+    let check: Purpose = .Check { name: "scratch", made: "one" }
+    assert s.receive(check, preview.answer(r#"{"Name":"scratch","CreatedAt":"one"}"#)) && s.problem == ""
+    assert !s.receive(check, preview.answer(r#"{"Name":"scratch","CreatedAt":"two"}"#)) && s.problem.contains("was replaced")
+}
+
+test "a late answer cannot undo a stop in progress" {
+    let s = preview.sample()
+    s.engine = .Stopping
+    s.receive(.Containers, preview.answer("[]"))
+    assert s.engine is .Stopping && !s.containers.is_empty()
+}
+
+test "a slow change keeps only its own container busy" {
+    let s = preview.sample()
+    let stop: Purpose = .Change { id: "web", method: "POST", path: "/containers/web/stop" }
+    s.calls.push(Call { fd: -1, purpose: stop.clone(), reply: std.bytes.Bytes.new() })
+    assert s.busy("web") && !s.busy("one-off")
+    assert s.asks(stop) && !s.asks(.Change { id: "web", method: "DELETE", path: "/containers/web?force=1" })
+}
+
+test "log display choices follow navigation but searches and pause stay local" {
+    let s = preview.sample()
+    s.log_view = LogState { stamps: true, clip: true, only: true, paused: true, matches: [1] }
+    s.reset_detail(.Some("web"), .Logs)
+    assert s.log_view.stamps && s.log_view.clip && s.log_view.only
+    assert !s.log_view.paused && s.log_view.matches.is_empty() && !s.log_view.filters()
+}
+
+test "a question names what it deletes and what that costs" {
+    let s = preview.sample()
+    s.asking = .Some(.Containers { ids: ["api", "db"], name: "shop" })
+    assert s.screen_view().question is .Some(q) && q.title == "Delete 2 containers in shop?" && q.text.contains("outside volumes")
+    s.asking = .Some(.Volume { name: "shop_db", made: "one" })
+    assert s.screen_view().question is .Some(q) && q.title == "Delete shop_db?" && q.text.contains("lost")
+}
+
+test "every engine phase explains itself" {
+    let s = preview.sample()
+    s.engine = .Failed { reason: "Port 3000 is not valid." }
+    assert s.screen_view().engine.phase == .Failed && s.screen_view().engine.detail == "Port 3000 is not valid."
+    s.engine = .Stopped
+    assert s.screen_view().engine.title == "The engine is stopped"
+}

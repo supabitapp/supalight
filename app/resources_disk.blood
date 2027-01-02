@@ -1,10 +1,5 @@
 namespace supalight.app
 
-priv const DISK_WIDEST: f32 = 640.0
-priv const DISK_BAR: f32 = 12.0
-priv const DISK_GAP: f32 = 2.0
-priv const DISK_SLIVER: f32 = 4.0
-
 @derive(std.Json)
 priv struct DiskItem {
     @std.Json(rename: "RepoTags") tags: Option<Vec<str>> = .None
@@ -78,22 +73,12 @@ pub fn DiskSummary.parts(d: DiskSummary) -> [DiskPart; 4] {
 
 pub fn DiskSummary.total(d: DiskSummary) -> i64 { d.images.size + d.containers.size + d.volumes.size + d.cache.size }
 
-priv fn DiskKind.label(kind: DiskKind) -> str {
+fn DiskKind.label(kind: DiskKind) -> str {
     match kind { .Images => "Images", .Containers => "Containers", .Volumes => "Volumes", .Cache => "Build cache" }
 }
 
-priv fn DiskKind.section(kind: DiskKind) -> Option<Section> {
+fn DiskKind.section(kind: DiskKind) -> Option<Section> {
     match kind { .Images => .Some(.Images), .Containers => .Some(.Containers), .Volumes => .Some(.Volumes), .Cache => .None }
-}
-
-priv fn DiskKind.ink(kind: DiskKind, l: Look) -> ui.Color {
-    let dark = l.theme is .Dark
-    ui.Color.from_rgb(match kind {
-        .Images => if dark { 0x338ced } else { 0x257de0 }
-        .Containers => if dark { 0xe76624 } else { 0xf47230 }
-        .Volumes => if dark { 0x00a888 } else { 0x00b894 }
-        .Cache => if dark { 0xd28e05 } else { 0xf2a600 }
-    }, 1.0)
 }
 
 pub fn DiskPart.share(p: DiskPart, total: i64) -> str {
@@ -111,94 +96,4 @@ pub fn DiskPart.note(p: DiskPart) -> str {
         facts.push(if p.kind == .Containers { "$amount in stopped ones" } else { "$amount unused" })
     }
     std.text.join(facts, "  ·  ")
-}
-
-priv fn figure_box(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, w: f32) {
-    let st = v.style(ui.Style { font: ui.Font { tabular_digits: true, ..ui.Font.aligned(13.0, ui.FACE_REGULAR, .Right) }, color: .Some(color) })
-    v.text_box(key, text, .Fixed { pt: w }, .Hug, st)
-}
-
-priv fn disk_bar(l: Look, mut v: ui.View<Msg>, d: DiskSummary, room: f32) {
-    let total = d.total()
-    let shown = [p for p in d.parts() if p.tally.size > 0]
-    let track = v.style(ui.Style { radius: DISK_BAR / 2.0, clip_children: true, bg: .Some(if shown.is_empty() { l.t.border } else { ui.Color.clear() }) })
-    v.row("bar", ui.Box { style: track, w: .Fixed { pt: room }, h: .Fixed { pt: DISK_BAR }, gap: DISK_GAP }) { mut v =>
-        let spare = room - DISK_GAP * (shown.len().to_f32() - 1.0) - DISK_SLIVER * shown.len().to_f32()
-        for p in shown {
-            let st = v.style(ui.Style { bg: .Some(p.kind.ink(l)) })
-            v.rect(p.kind.label(), ui.Box { style: st, ..ui.Box.fixed(DISK_SLIVER + spare * (p.tally.size.to_f64() / total.to_f64()).to_f32(), DISK_BAR) })
-        }
-    }
-    let said = ["${p.kind.label()} ${p.share(total)}" for p in shown]
-    v.describe_image(if said.is_empty() { "No disk space used" } else { std.text.join(said, ", ") })
-}
-
-priv fn disk_row(l: Look, mut v: ui.View<Msg>, p: DiskPart, total: i64) {
-    let label = p.kind.label()
-    let section = p.kind.section()
-    let hover = if section.is_some() { l.t.text.with_alpha(0.05) } else { ui.Color.clear() }
-    let st = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(12.0, 0.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(hover) })
-    v.row(label, ui.Box { style: st, h: .Fixed { pt: 46.0 }, gap: 10.0, align: .Center }) { mut v =>
-        if section is .Some(to) {
-            v.on_click(.Show { section: to })
-            v.describe_click_label("Show ${std.text.ascii_lower_str(label)}, ${bytes(p.tally.size)}")
-        }
-        let key = v.style(ui.Style { radius: 3.0, bg: .Some(p.kind.ink(l)) })
-        v.rect("key", ui.Box { style: key, ..ui.Box.fixed(10.0, 10.0) })
-        name_and_note(l, mut v, label, p.note())
-        figure_box(mut v, "size", bytes(p.tally.size), l.t.text, 76.0)
-        figure_box(mut v, "share", p.share(total), l.t.muted, 40.0)
-    }
-}
-
-priv fn cleanup_row(s: State, l: Look, mut v: ui.View<Msg>, cache: bool, title: str, note: str, ready: bool) {
-    let busy = s.asks(.Prune { cache: true }) || s.asks(.Prune { cache: false })
-    let running = s.asks(.Prune { cache })
-    v.row(if cache { "cache" } else { "images" }, ui.Box { min_h: 46.0, gap: 12.0, align: .Center }) { mut v =>
-        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-            words(mut v, "title", title, 13.0, ui.FACE_MEDIUM, l.t.text, .Fill)
-            words(mut v, "note", if running { "Cleaning…" } else { note }, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-        }
-        ui.kit.button(mut v, "clean", if cache { "Clean…" } else { "Remove…" }, ui.kit.ButtonStyle { kind: .Secondary, disabled: busy || !ready }, l.theme, .Ask { target: .Prune { cache } })
-        v.describe_label(if cache { "Clean build cache" } else { "Remove dangling images" })
-    }
-}
-
-priv fn dangling_note(t: DiskTally) -> str {
-    if t.count == 0 { "Nothing to remove." } else { "${counted(t.count, "untagged image")} that no container uses, about ${bytes(t.size)}." }
-}
-
-fn storage_view(s: State, l: Look, mut v: ui.View<Msg>) {
-    let measuring = s.asks(.Disk)
-    let note = match s.disk { .Some(_) if measuring => "Measuring again…", .Some(d) => "Measured ${since(d.at, s.now)}", .None => "" }
-    resource_header(l, mut v, "Disk usage", .Some(.ReloadResources), note)
-    let .Some(d) = s.disk else {
-        if measuring { return empty(l, mut v, "Measuring disk usage…", "Large volumes may take a while to measure.", "") }
-        return empty(l, mut v, "Disk usage is not available", "Docker did not return a measurement. Large volumes may take a while to measure.", "Measure again", .ReloadResources)
-    }
-    let total = d.total()
-    let room = std.f32.min(v.width() - SIDEBAR - 1.0 - PAD * 2.0, DISK_WIDEST)
-    v.scroll("disk", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 16.0 }, ..ui.Box.fill() }) { mut v =>
-        v.col("summary", ui.Box { gap: 12.0, pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: 10.0 } }) { mut v =>
-            v.row("total", ui.Box { gap: 8.0, align: .End }) { mut v =>
-                words(mut v, "size", bytes(total), 26.0, ui.FACE_SEMIBOLD, l.t.text, .Hug)
-                v.row("used", ui.Box { pad: ui.Insets { bottom: 5.0 } }) { mut v => words(mut v, "label", "used by Docker", 12.0, ui.FACE_REGULAR, l.t.muted, .Fill) }
-            }
-            disk_bar(l, mut v, d, room)
-        }
-        v.col("parts", ui.Box { max_w: DISK_WIDEST + 24.0 }) { mut v => for p in d.parts() { disk_row(l, mut v, p, total) } }
-        v.col("cleanup", ui.Box { max_w: DISK_WIDEST + 24.0, pad: ui.Insets { left: 12.0, top: 14.0, right: 12.0 } }) { mut v =>
-            v.row("heading", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
-                words(mut v, "title", "Clean up", 13.0, ui.FACE_SEMIBOLD, l.t.text, .Hug)
-                v.describe_heading()
-                words(mut v, "result", s.cleanup, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-                v.describe_live_polite()
-            }
-            cleanup_row(s, l, mut v, false, "Dangling images", dangling_note(d.dangling), d.dangling.count > 0)
-            let idle = d.cache.idle
-            cleanup_row(s, l, mut v, true, "Build cache", if idle > 0 { "${bytes(idle)} unused. Later builds may take longer." } else { "Nothing to clean." }, idle > 0)
-            v.spacer("rest", .Fill, .Fixed { pt: 8.0 })
-            words(mut v, "about", "Container sizes leave out volumes. Build cache leaves out layers shared with images. Cleanup never deletes volumes.", 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-        }
-    }
 }

@@ -2,14 +2,14 @@ namespace supalight.app.check
 
 @derive(std.Show) pub struct Unmet { step: str, problem: str }
 
-priv fn turn(mut s: supalight.app.State, mut child: Option<std.sys.IoChild>) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+priv fn turn(mut s: supalight.app.State, mut child: Option<std.sys.IoChild>) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock } {
     let ready: Vec<i32> = []
     for c in s.calls { ready.push(c.fd) }
-    for fd in ready { supalight.app.update(mut s, .Ready { fd }, mut child) }
-    if s.waiting() { supalight.app.update(mut s, .Tick, mut child) }
+    for fd in ready { supalight.app.ready(mut s, fd) }
+    if s.waiting() { supalight.app.tick(mut s, mut child) }
 }
 
-priv fn until(mut s: supalight.app.State, mut child: Option<std.sys.IoChild>, step: str, met: |supalight.app.State| -> bool) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.desktop.Host } fails { Unmet } {
+priv fn until(mut s: supalight.app.State, mut child: Option<std.sys.IoChild>, step: str, met: |supalight.app.State| -> bool) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Unmet } {
     let started = std.sys.Clock.now()
     let asked = started
     while !met(s) {
@@ -17,7 +17,7 @@ priv fn until(mut s: supalight.app.State, mut child: Option<std.sys.IoChild>, st
         if now - started > 40000000000 { fail Unmet { step: step.clone(), problem: s.problem.clone() } }
         if now - asked > 200000000 && s.polls() {
             asked = now
-            supalight.app.update(mut s, .Tick, mut child)
+            supalight.app.tick(mut s, mut child)
         }
         turn(mut s, mut child)
         std.time.sleep(std.time.millis(1))
@@ -52,7 +52,7 @@ priv fn read_volume(mut s: supalight.app.State, mut jobs: supalight.app.FileJobs
     fail Unmet { step: step.clone(), problem: "timed out" }
 }
 
-priv fn browse(mut s: supalight.app.State) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.desktop.Host } fails { Unmet } {
+priv fn browse(mut s: supalight.app.State) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Unmet } {
     let jobs = supalight.app.FileJobs {}
     defer supalight.app.close_files(move jobs)
     assert s.files.next.is_none()
@@ -61,7 +61,7 @@ priv fn browse(mut s: supalight.app.State) needs { std.os.Libc, std.sys.Net, std
     supalight.app.update_files(mut s, .Go { path: "/folder" })
     read_volume(mut s, mut jobs, "volume folder opened") { f => f.path == "/folder" && std.slice.any(f.entries, { e => e.name == "test.txt" }) }?
     supalight.app.update_files(mut s, .Open { path: "/folder/test.txt", link: false })
-    read_volume(mut s, mut jobs, "volume text previewed") { f => f.pane == .Text && f.doc.text.text == "sample\n" }?
+    read_volume(mut s, mut jobs, "volume text previewed") { f => f.pane == .Text && f.doc.text == "sample\n" }?
     let to = "${s.home}/downloaded file.txt"
     s.files.order = .Some(.Download { path: "/folder/test.txt", pack: false, to: to.clone() })
     read_volume(mut s, mut jobs, "volume file downloaded") { f => f.notice is .Done { .. } }?
@@ -69,7 +69,7 @@ priv fn browse(mut s: supalight.app.State) needs { std.os.Libc, std.sys.Net, std
 }
 
 pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unmet } {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Live } {
+    provide { std.sys.Host, std.os.Libc } {
         let s = supalight.app.State { home: std.os.env("SUPALIGHT_HOME")? }
         let child: Option<std.sys.IoChild> = .None
         defer supalight.app.abandon(move child)
@@ -92,7 +92,7 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         until(mut s, mut child, "logs followed") { s => s.logs_rev > seen }?
         supalight.app.update(mut s, .SelectTab { tab: .Info }, mut child)
         assert !s.asks(.Logs { id: web.id.clone() })
-        until(mut s, mut child, "container inspected") { s => s.info.view is .Ready { sections } && !sections.is_empty() }?
+        until(mut s, mut child, "container inspected") { s => s.info is .Ready { sections } && !sections.is_empty() }?
         supalight.app.update(mut s, .SelectTab { tab: .Stats }, mut child)
         assert !s.asks(.Inspect { id: web.id.clone() })
         until(mut s, mut child, "first memory reading") { s => !s.stats.samples.is_empty() && s.stats.samples[0].memory.is_some() }?
@@ -198,14 +198,14 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         supalight.app.update(mut s, .Delete, mut child)
         until(mut s, mut child, "container deleted") { s => named(s, "one-off").is_none() }?
         assert s.problem == ""
-        supalight.app.update(mut s, .Show { section: .Settings }, mut child)
+        supalight.app.update(mut s, .Settings { action: .Show { on: true } }, mut child)
         s.focused = true
         let _ = supalight.app.drive_settings(mut s)
         assert s.preferences.report is .Some(initial) && !initial.pending
-        supalight.app.update(mut s, .SettingsAction { action: .Cpus { count: 2 } }, mut child)
-        supalight.app.update(mut s, .SettingsAction { action: .Memory { mib: 2048 } }, mut child)
-        supalight.app.update(mut s, .SettingsAction { action: .Sync { mode: "full" } }, mut child)
-        supalight.app.update(mut s, .SettingsAction { action: .Save }, mut child)
+        supalight.app.update(mut s, .Settings { action: .Cpus { count: 2 } }, mut child)
+        supalight.app.update(mut s, .Settings { action: .Memory { mib: 2048 } }, mut child)
+        supalight.app.update(mut s, .Settings { action: .Sync { mode: "full" } }, mut child)
+        supalight.app.update(mut s, .Settings { action: .Save }, mut child)
         let _ = supalight.app.drive_settings(mut s)
         assert s.preferences.report is .Some(saved) && saved.pending && saved.chosen.sync == "full"
         supalight.app.update(mut s, .Power, mut child)
@@ -215,7 +215,7 @@ pub fn main() -> u8 fails { std.NotFound, std.sys.IoError, std.sys.Nonzero, Unme
         until(mut s, mut child, "engine started again") { s => s.loaded }?
         let _ = supalight.app.drive_settings(mut s)
         assert s.preferences.report is .Some(applied) && !applied.pending && applied.chosen.cpus == 2 && applied.chosen.memory == 2048 && applied.chosen.sync == "full"
-        supalight.app.update(mut s, .SettingsAction { action: .Reset }, mut child)
+        supalight.app.update(mut s, .Settings { action: .Reset }, mut child)
         let _ = supalight.app.drive_settings(mut s)
         assert s.preferences.report is .Some(reset) && reset.chosen.sync_from == .Default
         supalight.app.update(mut s, .Power, mut child)

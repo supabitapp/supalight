@@ -3,51 +3,44 @@ namespace supalight.app
 priv const SETTINGS_ANSWER: str = r#"{"chosen":{"cpus":4,"cpus_from":"Saved","memory":8192,"memory_from":"Default","sync":"fsync","sync_from":"Default"},"cores":8,"physical":16384,"disk":{"used":12400000000,"limit":274877906944},"saved":true,"pending":false}"#
 
 priv fn settings_state_of(answer: str) -> State {
-    let s = preview.sample(true)
-    s.section = .Settings
+    let s = preview.sample()
+    s.preferences.open = true
     accept_settings(mut s.preferences, false, .Ok(answer.clone()))
     s
 }
 
-priv fn settings_press(s: State, path: [str]) -> Vec<Msg> {
-    let full: Vec<str> = ["root", "content", "settings"]
-    for part in path { full.push(part.clone()) }
-    press(s, full)
-}
-
-priv fn settings_apply(mut s: State, move sent: Vec<Msg>) {
-    for msg in move sent { if move msg is .SettingsAction { action } { update_settings(mut s, move action) } }
-}
+priv fn limits_of(s: State) -> LimitsView fails { std.NotFound } { s.screen_view().settings.limits ?? { fail std.NotFound {} } }
 
 test "only edited settings are saved and undoing an edit leaves nothing to save" {
     let s = settings_state_of(SETTINGS_ANSWER)
-    assert settings_press(s, ["actions", "save"]).is_empty()
-    settings_apply(mut s, settings_press(s, ["CPUs", "body", "control", "slider", "action"]))
-    settings_apply(mut s, settings_press(s, ["Memory", "body", "control", "slider", "action"]))
-    settings_apply(mut s, settings_press(s, ["Disk sync", "body", "control", "modes", "items", "Full"]))
+    assert !limits_of(s)?.changed
+    update_settings(mut s, .Cpus { count: 5 })
+    update_settings(mut s, .Memory { mib: 9216 })
+    update_settings(mut s, .Sync { mode: "full" })
     assert s.preferences.changes() == ["SUPALIGHT_CPUS=5", "SUPALIGHT_MEMORY_MIB=9216", "SUPALIGHT_DISK_SYNC=full"]
+    assert limits_of(s)?.changed && limits_of(s)?.cpus.text == "5 of 8" && limits_of(s)?.memory.text == "9 of 16 GB" && limits_of(s)?.full
     update_settings(mut s, .Memory { mib: 8192 })
     update_settings(mut s, .Sync { mode: "fsync" })
-    settings_apply(mut s, settings_press(s, ["actions", "save"]))
+    update_settings(mut s, .Save)
     assert s.preferences.order == .Some(["SUPALIGHT_CPUS=5"])
     update_settings(mut s, .Cpus { count: 4 })
     assert s.preferences.changes().is_empty()
 }
 
-test "a value set in the environment cannot be edited" {
+test "a value set in the environment is marked as fixed" {
     let s = settings_state_of(SETTINGS_ANSWER.replace(r#""cpus_from":"Saved""#, r#""cpus_from":"Environment""#))
-    assert settings_press(s, ["CPUs", "body", "control", "slider", "action"]).is_empty()
-    assert settings_press(s, ["Memory", "body", "control", "slider", "action"]).len() == 1
+    assert limits_of(s)?.cpus.fixed && !limits_of(s)?.memory.fixed && !limits_of(s)?.syncFixed
 }
 
 test "reset is offered for saved values and for settings that cannot be read" {
     let s = settings_state_of(SETTINGS_ANSWER)
-    settings_apply(mut s, settings_press(s, ["actions", "reset"]))
+    assert s.screen_view().settings.resettable
+    update_settings(mut s, .Reset)
     assert s.preferences.order == .Some(["reset"])
     let defaults = settings_state_of(SETTINGS_ANSWER.replace(r#""saved":true"#, r#""saved":false"#))
-    assert settings_press(defaults, ["actions", "reset"]).is_empty()
+    assert !defaults.screen_view().settings.resettable
     accept_settings(mut defaults.preferences, false, .Err("Cannot use the saved settings."))
-    assert defaults.preferences.report.is_none() && settings_press(defaults, ["actions", "reset"]).len() == 1
+    assert defaults.screen_view().settings.limits.is_none() && defaults.screen_view().settings.resettable
 }
 
 test "a refused save keeps the edits and says why" {
@@ -59,16 +52,15 @@ test "a refused save keeps the edits and says why" {
     assert s.preferences.problem == "" && s.preferences.changes().is_empty() && s.preferences.report is .Some(r) && r.chosen.cpus == 6
 }
 
-test "the engine only stops or starts when its button is pressed" {
+test "the engine is offered a restart only when that would change something" {
     let s = settings_state_of(SETTINGS_ANSWER)
-    assert settings_press(s, ["power"]).is_empty()
+    assert limits_of(s)?.action == ""
     let waiting = settings_state_of(SETTINGS_ANSWER.replace(r#""pending":false"#, r#""pending":true"#))
-    let sent = settings_press(waiting, ["power"])
-    assert sent.len() == 1 && sent[0] is .Power
+    assert limits_of(waiting)?.action == "Stop Engine"
     waiting.engine = .Stopping
-    assert settings_press(waiting, ["power"]).is_empty()
+    assert limits_of(waiting)?.action == ""
     waiting.engine = .Stopped
-    assert settings_press(waiting, ["power"]).len() == 1
+    assert limits_of(waiting)?.action == "Start Engine"
 }
 
 test "memory reads in whole or tenth gigabytes" {

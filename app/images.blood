@@ -1,9 +1,5 @@
 namespace supalight.app
 
-priv const FORM_LABEL: f32 = 116.0
-priv const FORM_GAP: f32 = 12.0
-priv const FORM_WIDEST: f32 = 480.0
-
 @derive(std.Json)
 pub struct ImageConfig {
     @std.Json(rename: "Entrypoint") entry: Option<Vec<str>> = .None
@@ -28,9 +24,8 @@ pub struct ImageInfo {
     @std.Json(rename: "RootFS") root: Option<ImageRoot> = .None
 }
 
-@derive(Copy, Eq) pub enum ImagePage { Details, History, Run }
-@derive(Copy, Eq) pub enum InputField { Name, Host, Guest, Network }
-@derive(Copy, Eq) pub enum FieldState { Ready, Blocked, Wrong }
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase") pub enum ImagePage { Details, History, Run }
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase") pub enum InputField { Name, Host, Guest, Network }
 
 pub struct ImagePanel {
     id: str
@@ -42,27 +37,6 @@ pub struct ImagePanel {
     name: str = ""
     host: str = ""
     guest: str = ""
-}
-
-fn resource_field(l: Look, mut v: ui.View<Msg>, field: InputField, label: str, value: str, hint: str, state: FieldState = .Ready) {
-    v.row(label, ui.Box { align: .Center, gap: FORM_GAP, max_w: FORM_WIDEST }) { mut v =>
-        words(mut v, "name", label, 12.0, ui.FACE_MEDIUM, l.t.text, .Fixed { pt: FORM_LABEL })
-        let st = v.style(input(l, 13.0, value == "", state == .Wrong))
-        v.field("value", hint, value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: st }) { move text => .Input { field, text: move text } }
-        v.describe_label(label)
-        if state == .Ready { v.on_key(ui.KeyIn.Enter, ui.Mods {}, .RunImage) }
-    }
-}
-
-fn resource_line(l: Look, mut v: ui.View<Msg>, label: str, text: str) {
-    let room = v.width() - SIDEBAR - 1.0 - PAD * 2.0 - FORM_LABEL - FORM_GAP * 2.0 - ACTION
-    let value = info_fitted(mut v, info_one_line(text), INFO_CODE, room)
-    v.row(label, ui.Box { gap: FORM_GAP, align: .Center }) { mut v =>
-        words(mut v, "name", label, 12.0, ui.FACE_REGULAR, l.t.muted, .Fixed { pt: FORM_LABEL })
-        words(mut v, "value", value, 11.5, ui.FACE_MONO, l.t.text, .Fill)
-        if value != text { v.describe_label(text) }
-        icon_button(l, mut v, "copy", "Copy $label", "doc.on.doc", .Copy { text: text.clone() })
-    }
 }
 
 fn valid_name(name: str) -> bool {
@@ -81,7 +55,7 @@ fn post_json(path: str, body: str) -> str {
 
 fn quoted_words(args: [str]) -> str { std.text.join([info_quoted(arg) for arg in args], " ") }
 
-priv fn ImagePanel.sections(i: ImagePanel, info: ImageInfo) -> Vec<InfoSection> {
+fn ImagePanel.sections(i: ImagePanel, info: ImageInfo) -> Vec<InfoSection> {
     let cfg = info.config.clone() ?? ImageConfig {}
     let about: Vec<InfoRow> = [info_code("Tag", tag) for tag in info.tags ?? []]
     about.push(InfoRow { label: "ID", value: .Code { text: short(i.id) }, copy: .Some(i.id.clone()) })
@@ -111,47 +85,4 @@ priv fn ImagePanel.sections(i: ImagePanel, info: ImageInfo) -> Vec<InfoSection> 
         InfoSection { key: "environment", title: "Environment", none: "No variables", rows: environment_rows(cfg.env) }
         InfoSection { key: "layers", title: "Layers", none: "No layers", rows: move layers }
     ]
-}
-
-fn image_missing(s: State, l: Look, mut v: ui.View<Msg>, i: ImagePanel, purpose: Purpose, what: str) {
-    if s.asks(purpose) { return empty(l, mut v, "Loading $what…", "", "") }
-    empty(l, mut v, "Could not load the $what", "Docker did not return an answer the app can read.", "Try again", .Image { id: i.id.clone(), page: i.page })
-}
-
-priv fn image_details(s: State, l: Look, mut v: ui.View<Msg>, i: ImagePanel) {
-    let .Some(info) = i.info else { return image_missing(s, l, mut v, i, .ImageInfo { id: i.id.clone() }, "details") }
-    v.scroll("details", ui.Box { pad: ui.Insets { left: PAD, top: 4.0, right: INFO_RIGHT, bottom: 16.0 }, ..ui.Box.fill() }) { mut v =>
-        v.col("sections", ui.Box { max_w: INFO_WIDEST }) { mut v =>
-            for section in i.sections(info) { info_section(s, l, mut v, section) }
-        }
-    }
-}
-
-priv fn image_note(s: State, i: ImagePanel) -> str {
-    for image in s.images { if image.id == i.id && image.created > 0 { return "${bytes(i.size)}  ·  ${age(image.created, s.now)}" } }
-    bytes(i.size)
-}
-
-fn image_panel(s: State, l: Look, mut v: ui.View<Msg>, i: ImagePanel) {
-    v.row("top", ui.Box { h: .Fixed { pt: 56.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        icon_button(l, mut v, "back", "Back to images", "chevron.left", .Back)
-        let note = image_note(s, i)
-        let taken = v.measure_text(note, ui.Font.sized(12.0, ui.FACE_REGULAR)) + ACTION + 48.0
-        let title = info_fitted(mut v, i.title, ui.Font.sized(15.0, ui.FACE_SEMIBOLD), v.width() - SIDEBAR - taken)
-        words(mut v, "title", title, 15.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
-        v.describe_heading()
-        if title != i.title { v.describe_label(i.title) }
-        words(mut v, "size", note, 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
-    }
-    v.row("tabs", ui.Box { gap: 4.0, pad: ui.Insets { left: 16.0, bottom: 8.0 } }) { mut v =>
-        panel_button(l, mut v, "Details", i.page == .Details, .ImagePage { page: .Details })
-        panel_button(l, mut v, "History", i.page == .History, .ImagePage { page: .History })
-        panel_button(l, mut v, "Run", i.page == .Run, .ImagePage { page: .Run })
-    }
-    ui.kit.divider_h(mut v, "rule", l.theme)
-    match i.page {
-        .Details => image_details(s, l, mut v, i)
-        .History => image_history(s, l, mut v, i)
-        .Run => image_run(s, l, mut v, i)
-    }
 }

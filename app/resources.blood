@@ -1,16 +1,5 @@
 namespace supalight.app
 
-fn resource_header(l: Look, mut v: ui.View<Msg>, title: str, move reload: Option<Msg>, note: str = "", search: Option<ListSearch> = .None) {
-    v.row("heading", ui.Box { align: .Center, gap: 8.0, h: .Fixed { pt: 52.0 }, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
-        words(mut v, "title", title, 16.0, ui.FACE_SEMIBOLD, l.t.text, .Hug)
-        v.describe_heading()
-        words(mut v, "note", note, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-        if search is .Some(wanted) && wanted.query != "" { v.describe_live_polite() }
-        if search is .Some(wanted) { list_search_field(wanted, l, mut v, "Search ${std.text.ascii_lower_str(title)}") }
-        if move reload is .Some(msg) { icon_button(l, mut v, "refresh", "Refresh ${std.text.ascii_lower_str(title)}", "arrow.clockwise", move msg) }
-    }
-}
-
 fn counted(n: u64, thing: str) -> str { if n == 1 { "1 $thing" } else { "$n ${thing}s" } }
 
 fn since(at: i64, now: i64) -> str { std.text.ascii_lower_str(age(at, now)) }

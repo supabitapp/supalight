@@ -1,11 +1,12 @@
 namespace supalight.app
 
-@derive(Copy, Eq) pub enum Section { Containers, Images, Volumes, Networks, Storage, Settings }
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase") pub enum Section { Containers, Images, Volumes, Networks, Storage }
 
 pub enum Engine { Starting, Running, Stopping, Stopped, Failed { reason: str } }
 
-@derive(Copy, Eq) pub enum Act { Start, Stop, Restart }
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase") pub enum Act { Start, Stop, Restart }
 
+@derive(std.Json) @std.Json(rename_all: "camelCase")
 pub enum Target {
     Containers { ids: Vec<str>, name: str }
     Image { id: str, name: str }
@@ -18,39 +19,36 @@ pub fn Target.name(t: Target) -> str {
     match t { .Containers { name, .. } | .Image { name, .. } | .Volume { name, .. } | .Network { name, .. } => name.clone(), .Prune { cache } => if cache { "unused build cache" } else { "dangling images" } }
 }
 
-@derive(Copy, Eq) pub enum Tab { Info, Logs, Terminal, Files, Stats }
+@derive(Copy, Eq, std.Json) @std.Json(rename_all: "camelCase") pub enum Tab { Info, Logs, Terminal, Files, Stats }
 
+@derive(std.Json) @std.Json(rename_all: "camelCase")
 pub enum Msg {
+    Show { section: Section }
+    Filter { query: str }
+    Open { id: str }
+    OpenTab { id: str, tab: Tab }
+    SelectTab { tab: Tab }
+    Back
     Project { name: str, logs: bool }
     Image { id: str, page: ImagePage }
     ImagePage { page: ImagePage }
     Input { field: InputField, text: str }
-    SettingsAction { action: SettingsMsg }
-    BrowseVolume { name: str, made: str }
     RunImage
-    ReloadResources
+    BrowseVolume { name: str, made: str }
+    Reload
     AddNetwork
     InspectNetwork { id: str }
-    SelectTab { tab: Tab }
-    OpenTab { id: str, tab: Tab }
-    Copy { text: str }
-    ListAction { action: ListMsg }
-    LogAction { action: LogMsg }
-    InfoAction { action: InfoMsg }
-    TerminalAction { action: TerminalMsg }
-    FileAction { action: FileMsg }
-    Show { section: Section }
-    Open { id: str }
-    Back
+    Log { action: LogMsg }
+    File { action: FileMsg }
+    Terminal { action: TerminalMsg }
+    Settings { action: SettingsMsg }
     Do { act: Act, ids: Vec<str> }
     Ask { target: Target }
     Delete
     Dismiss
-    Visit { address: str }
     Power
-    Tick
-    Ready { fd: i32 }
-    Window { info: ui.WindowInfo }
+    Peek
+    Focus { on: bool }
 }
 
 @derive(Eq) pub enum Purpose {
@@ -115,13 +113,12 @@ pub struct State {
     parent_project: str = ""
     open: Option<str> = .None
     tab: Tab = .Logs
-    listing: ListState = ListState {}
+    search: Option<ListSearch> = .None
     log_view: LogState = LogState {}
-    info: InfoState = InfoState {}
+    info: InfoView = .Waiting
     stats: StatsState = StatsState {}
     terminal: TerminalState = TerminalState {}
     files: FileState = FileState {}
-    clipboard: Option<str> = .None
     asking: Option<Target> = .None
     problem: str = ""
     containers: Vec<Container> = []
@@ -130,15 +127,12 @@ pub struct State {
     loaded: bool = false
     logs: Vec<str> = []
     logs_rev: u64 = 0
-    logs_seen: u64 = 0
-    logs_end: f32 = 0.0
+    documents: u64 = 0
+    listings: u64 = 0
     calls: Vec<Call> = []
     focused: bool = true
     now: i64 = 0
-    dark: bool = true
 }
-
-pub fn State.theme(s: State) -> ui.tokens.Theme { if s.dark { .Dark } else { .Light } }
 
 pub fn State.waiting(s: State) -> bool { s.engine is .Starting | .Stopping }
 

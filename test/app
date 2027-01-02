@@ -1,7 +1,6 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-check=$1
 cli=.build/Supalight.app/Contents/Resources/engine/supalight
 SUPALIGHT_HOME=$(mktemp -d /tmp/supalight.XXXXXX)
 project=$(mktemp -d /tmp/supalight-app.XXXXXX)
@@ -22,7 +21,7 @@ name: shop
 services:
   web:
     image: python:3.14-alpine
-    command: sh -c 'while true; do echo "GET / 200"; sleep .5; done'
+    command: sh -c 'seq 300; while true; do echo "GET / 200"; sleep .5; done'
     ports: ["8080"]
     stop_grace_period: 0s
   db:
@@ -42,4 +41,4 @@ docker commit "$fixture" local/app-http:latest >/dev/null
 docker rm "$fixture" >/dev/null
 APP_CHECK_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 export APP_CHECK_PORT
-"$check"
+for check in "$@"; do "$check"; done

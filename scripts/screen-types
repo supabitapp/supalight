@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+import re
+import sys
+
+NAMES = {
+    "RowView": "InfoRow",
+    "SectionView": "InfoSection",
+    "ImageView": "DockerImage",
+    "StepView": "BuildStep",
+    "FieldView": "FormField",
+    "RunView": "RunForm",
+    "TerminalView": "Shell",
+    "SettingsView": "Configuration",
+}
+PRIMITIVES = {"str": "String", "bool": "Bool", "i64": "Int", "u64": "Int", "f64": "Double"}
+TYPE = r"(?:Option|Vec)<(?:[^<>]|<[^<>]*>)*>|\w+"
+
+
+def swift_name(name):
+    return NAMES.get(name, name.removesuffix("View"))
+
+
+def swift_type(blood):
+    if inner := re.fullmatch(r"Option<(.*)>", blood):
+        return swift_type(inner[1]) + "?"
+    if inner := re.fullmatch(r"Vec<(.*)>", blood):
+        return f"[{swift_type(inner[1])}]"
+    return PRIMITIVES.get(blood) or swift_name(blood)
+
+
+def camel(name):
+    return name[0].lower() + name[1:]
+
+
+source = open(sys.argv[1]).read()
+for name, cases in re.findall(r"^@derive\(Copy, Eq, std\.Json\).* enum (\w+) \{ (.*) \}$", source, re.M):
+    print(f"enum {name}: String, Decodable {{ case {', '.join(map(camel, cases.split(', ')))} }}\n")
+for name, body in re.findall(r"^struct (\w+View) \{(.*?)\n?\}$", source, re.M | re.S):
+    fields = re.findall(rf"(\w+): ({TYPE})", body)
+    if re.sub(rf"\w+: (?:{TYPE})|[,\s]", "", body):
+        sys.exit(f"{sys.argv[1]}: cannot read every field of {name}")
+    print(f"struct {swift_name(name)}: Decodable, Equatable {{")
+    for field, blood in fields:
+        print(f"    let {field}: {swift_type(blood)}")
+    print("}\n")

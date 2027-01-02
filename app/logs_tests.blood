@@ -2,24 +2,20 @@ namespace supalight.app
 
 priv const AT: str = "2026-12-30T23:10:07.123456789Z"
 
-fn sent_by(s: State, event: ui.Input) -> Vec<Msg> { deliver(s, event, 620.0, 360.0) }
-
 priv fn watching(lines: str) -> State {
-    let s = preview.sample(true)
+    let s = preview.sample()
     s.open = .Some("web")
     s.receive(.Logs { id: "web" }, preview.answer(lines))
     s
 }
 
-priv fn search(mut s: State, query: str) {
-    s.log_view.search.select_all()
-    let change = ui.FieldChange { operation: .Type, selection: s.log_view.search.selection, text: query.clone() }
-    update_logs(mut s, .Search { change })
-}
+fn search(mut s: State, query: str) { update_logs(mut s, .Search { query: query.clone() }) }
 
-priv fn copied(mut s: State) -> str {
-    update_logs(mut s, .Copy)
-    std.mem.replace(mut s.clipboard, .None) ?? ""
+fn copied(s: State) -> str { s.log_copy() }
+
+priv fn aimed(s: State) -> Option<str> {
+    let view = s.lines_view()
+    match view.target { .Some(at) => .Some(view.lines[at].text.clone()), .None => .None }
 }
 
 priv fn frame(stream: u8, text: str) -> Vec<u8> {
@@ -60,24 +56,26 @@ test "terminal output reads as the terminal shows it" {
 test "Docker is asked for timestamps, which stay hidden until they are turned on" {
     assert log_request("web").contains("timestamps=1") && log_request("web").contains("tail=1000")
     let s = watching("$AT 2026-01-01T00:00:00Z from the app\n$AT \nno stamp\n2026-12-30T23:10:07.5+07:00 zone\n")
-    assert copied(mut s) == "2026-01-01T00:00:00Z from the app\n\nno stamp\nzone"
+    assert copied(s) == "2026-01-01T00:00:00Z from the app\n\nno stamp\nzone"
     update_logs(mut s, .Stamps)
-    assert copied(mut s) == "2026-12-30T23:10:07.123Z 2026-01-01T00:00:00Z from the app\n2026-12-30T23:10:07.123Z \nno stamp\n2026-12-30T23:10:07.5+07:00 zone"
+    assert copied(s) == "2026-12-30T23:10:07.123Z 2026-01-01T00:00:00Z from the app\n2026-12-30T23:10:07.123Z \nno stamp\n2026-12-30T23:10:07.5+07:00 zone"
 }
 
 test "search starts at the newest match, ignores case and wraps around" {
     let s = watching("GET /a\nerror one\nGET /b\nERROR two\n")
     search(mut s, "error")
-    assert s.log_view.matches == [1, 3] && s.log_view.target() == .Some(3)
+    assert s.screen_view().log.matches == 2 && aimed(s) == .Some("ERROR two") && !s.log_view.paused
     update_logs(mut s, .Step { older: true })
-    assert s.log_view.target() == .Some(1)
+    assert aimed(s) == .Some("error one") && s.log_view.paused
     update_logs(mut s, .Step { older: true })
-    assert s.log_view.target() == .Some(3)
+    assert aimed(s) == .Some("ERROR two")
     update_logs(mut s, .Step { older: false })
-    assert s.log_view.target() == .Some(1)
+    assert aimed(s) == .Some("error one")
+    update_logs(mut s, .Only)
+    assert aimed(s) == .Some("error one")
     search(mut s, "absent")
     update_logs(mut s, .Step { older: true })
-    assert s.log_view.target().is_none()
+    assert aimed(s).is_none()
 }
 
 test "timestamps are searched only while they are shown" {
@@ -91,23 +89,24 @@ test "timestamps are searched only while they are shown" {
 test "the filter keeps matching lines and copies only those" {
     let s = watching("GET /a\nerror one\nGET /b\n")
     update_logs(mut s, .Only)
-    assert copied(mut s) == "GET /a\nerror one\nGET /b"
+    assert copied(s) == "GET /a\nerror one\nGET /b"
     search(mut s, "get")
-    assert copied(mut s) == "GET /a\nGET /b"
+    assert copied(s) == "GET /a\nGET /b"
     s.receive(.Logs { id: "web" }, preview.answer("GET /a\nerror one\nGET /b\nGET /c\n"))
-    assert copied(mut s) == "GET /a\nGET /b\nGET /c"
-    update_logs(mut s, .Leave)
-    assert copied(mut s) == "GET /a\nerror one\nGET /b\nGET /c"
+    assert copied(s) == "GET /a\nGET /b\nGET /c"
+    search(mut s, "")
+    assert copied(s) == "GET /a\nerror one\nGET /b\nGET /c"
 }
 
 test "a paused log holds still and catches up when it follows again" {
     let s = watching("one\n")
-    update_logs(mut s, .Follow)
+    update_logs(mut s, .Pause)
+    let before = s.logs_rev
     s.receive(.Logs { id: "web" }, preview.answer("one\ntwo\n"))
     s.receive(.Logs { id: "web" }, preview.answer("one\ntwo\nthree\n"))
-    assert s.logs == ["one"] && s.logs_rev == 1
-    update_logs(mut s, .Follow)
-    assert s.logs == ["one", "two", "three"] && s.logs_rev == 2
+    assert s.logs == ["one"] && s.logs_rev == before && s.screen_view().log.held
+    update_logs(mut s, .Resume)
+    assert s.logs == ["one", "two", "three"] && s.logs_rev > before
     s.receive(.Logs { id: "web" }, preview.answer("two\nthree\nfour\n"))
     assert s.logs == ["two", "three", "four"]
 }
@@ -120,124 +119,8 @@ test "a refused log says why and keeps the lines already read" {
     assert s.log_view.feed == .Ready
 }
 
-test "Escape clears a search before it leaves the container, and Cmd-F opens search" {
-    let s = watching("one\n")
-    let find = sent_by(s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods { cmd: true } })
-    assert find.len() == 1 && find[0] is .LogAction { action } && action is .Find
-    assert sent_by(s, .Key { key: .Escape })[0] is .Back
-    search(mut s, "one")
-    let left = sent_by(s, .Key { key: .Escape })
-    assert left.len() == 1 && left[0] is .LogAction { action } && action is .Leave
-}
-
-test "every log control fits the smallest window" {
-    let s = watching("$AT one\n")
-    search(mut s, "one")
-    update_logs(mut s, .Stamps)
-    let probe = Probe { s, sent: [] }
-    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
-    let shell = ui.FakeShell {}
-    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
-    let tools = ui.key("window").child("root").child("content").child("log-tools")
-    let edge: f32 = 188.0
-    for key in ["search", "only", "stamps", "wrap", "follow", "copy"] {
-        let .Some(r) = scene.rect_of(tools.child(key)) else { fail std.Malformed { at: 0 } }
-        assert r.x >= edge && r.x + r.w <= 620.0 && r.w >= 28.0
-        edge = r.x + r.w
-    }
-    let .Some(field) = scene.rect_of(log_search_id()) else { fail std.Malformed { at: 0 } }
-    assert field.w >= 80.0
-    let .Some(area) = scene.rect_of(log_scroll_id()) else { fail std.Malformed { at: 0 } }
-    assert area.h >= 180.0 && area.y + area.h <= 360.0
-}
-
-priv fn long_log(count: u64) -> str { std.text.join([if i == 5 { "needle" } else { "line $i" } for i in 0..count], "\n") }
-
-priv fn settle_logs(mut scene: ui.Scene<Msg>, mut p: Probe) {
-    let shell = ui.FakeShell {}
-    for _ in 0..4 {
-        scene.invalidate()
-        let _ = scene.step_with(p, mut shell, ui.OutlineText {}, paint)
-        let _ = place_logs(mut scene, mut p.s, 0)
-    }
-}
-
-priv fn wheel(mut scene: ui.Scene<Msg>, mut p: Probe, dy: f32) {
-    scene.input_with(mut p, .Wheel { x: 400.0, y: 300.0, dy, precise: true }, paint, note)
-    let _ = place_logs(mut scene, mut p.s, 0)
-    settle_logs(mut scene, mut p)
-}
-
-priv fn bottom(scene: ui.Scene<Msg>) -> f32 { match scene.scroll_range_of(log_scroll_id()) { .Some(range) => range.most, .None => -1.0 } }
-
-test "the log follows new lines until the reader scrolls up, and again from the end" {
-    let p = Probe { s: watching(long_log(200)), sent: [] }
-    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
-    settle_logs(mut scene, mut p)
-    let end = bottom(scene)
-    assert end > 0.0 && scene.scroll_of(log_scroll_id()) == end
-    p.s.receive(.Logs { id: "web" }, preview.answer(long_log(220)))
-    settle_logs(mut scene, mut p)
-    assert bottom(scene) > end && scene.scroll_of(log_scroll_id()) == bottom(scene) && !p.s.log_view.paused
-    wheel(mut scene, mut p, -300.0)
-    let reading = scene.scroll_of(log_scroll_id())
-    assert p.s.log_view.paused && reading < bottom(scene)
-    p.s.receive(.Logs { id: "web" }, preview.answer(long_log(240)))
-    settle_logs(mut scene, mut p)
-    assert scene.scroll_of(log_scroll_id()) == reading && p.s.logs.len() == 220
-    wheel(mut scene, mut p, 5000.0)
-    assert !p.s.log_view.paused && p.s.logs.len() == 240 && scene.scroll_of(log_scroll_id()) == bottom(scene)
-}
-
-test "a paused log at its end stays paused, and turning wrapping off does not pause" {
-    let p = Probe { s: watching("${std.text.repeat("wide ", 400)}\n${long_log(100)}"), sent: [] }
-    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
-    settle_logs(mut scene, mut p)
-    let wrapped = bottom(scene)
-    update_logs(mut p.s, .Wrap)
-    settle_logs(mut scene, mut p)
-    assert bottom(scene) < wrapped && !p.s.log_view.paused && scene.scroll_of(log_scroll_id()) == bottom(scene)
-    update_logs(mut p.s, .Follow)
-    settle_logs(mut scene, mut p)
-    assert p.s.log_view.paused
-}
-
-test "a match out of view is scrolled into view, and leaving the filter keeps it there" {
-    let p = Probe { s: watching(long_log(200)), sent: [] }
-    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
-    settle_logs(mut scene, mut p)
-    let row = log_scroll_id().child("pane").child("lines").index(5)
-    let .Some(area) = scene.rect_of(log_scroll_id()) else { fail std.Malformed { at: 0 } }
-    search(mut p.s, "needle")
-    settle_logs(mut scene, mut p)
-    let .Some(shown) = scene.rect_of(row) else { fail std.Malformed { at: 0 } }
-    assert p.s.log_view.paused && p.s.log_view.target() == .Some(5) && shown.y >= area.y && shown.y + shown.h <= area.y + area.h
-    update_logs(mut p.s, .Only)
-    settle_logs(mut scene, mut p)
-    assert scene.rect_of(log_scroll_id().child("pane").child("lines").index(6)).is_none()
-    update_logs(mut p.s, .Leave)
-    settle_logs(mut scene, mut p)
-    let .Some(kept) = scene.rect_of(row) else { fail std.Malformed { at: 0 } }
-    assert kept.y >= area.y && kept.y + kept.h <= area.y + area.h
-}
-
-test "with wrapping off a sideways scroll moves long lines and stops at their end" {
-    let s = watching("${std.text.repeat("wide ", 100)}\nshort\n")
-    let sideways: ui.Input = .Wheel { x: 400.0, y: 300.0, dy: 1.0, dx: 40.0, precise: true }
-    assert sent_by(s, sideways).is_empty()
-    update_logs(mut s, .Wrap)
-    let moved = sent_by(s, sideways)
-    assert moved.len() == 1 && moved[0] is .LogAction { action } && action is .Slide { to } && to == 40.0
-    let far = sent_by(s, .Wheel { x: 400.0, y: 300.0, dy: 0.0, dx: 90000.0, precise: true })
-    assert far.len() == 1 && far[0] is .LogAction { action } && action is .Slide { to } && to > 40.0 && to < 5000.0
-}
-
-test "Cmd-F moves the keyboard to the search field and Escape gives it back" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
-        let d = list_desk(watching("one\n"), 860.0, 560.0)
-        d.key(.Char { ch: 'f' }, ui.Mods { cmd: true })
-        assert d.scene.focused() == log_search_id()
-        d.key(.Escape)
-        assert d.scene.focused().is_none()
-    }
+test "a very long line is cut for display but copied whole" {
+    let s = watching("${"é".repeat(5000)}\n")
+    let line = s.lines_view().lines[0].text.clone()
+    assert line.len() <= 4003 && line.ends_with("é…") && copied(s) == "é".repeat(5000)
 }

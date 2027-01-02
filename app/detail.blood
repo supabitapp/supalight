@@ -1,28 +1,17 @@
 namespace supalight.app
 
-fn copy_pending(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
-    let .Some(text) = std.mem.replace(mut s.clipboard, .None) else { return }
-    let copied = true
-    let _ = runner.with_window(ui.app.MAIN) { mut sh => copied = sh.clipboard_write(text) }
-    if copied { return }
-    s.problem = "Could not copy to the clipboard."
-    runner.invalidate(ui.app.MAIN)
-}
-
 fn State.reset_detail(mut s: State, move open: Option<str>, tab: Tab) {
     s.parent_project = if open.is_some() && s.project is .Some(p) { p.name.clone() } else { "" }
     s.project = .None
     s.image = .None
     s.open = move open
     s.tab = tab
-    s.listing.menu = .None
-    s.info = InfoState {}
+    s.info = .Waiting
     s.stats = StatsState {}
     s.files = FileState {}
     s.log_view = LogState { stamps: s.log_view.stamps, clip: s.log_view.clip, only: s.log_view.only }
     s.logs.clear()
     s.logs_rev += 1
-    s.logs_end = 0.0
 }
 
 fn State.detail_request(s: State) -> Option<Purpose> {
@@ -47,47 +36,6 @@ fn cancel_detail(mut s: State) needs { std.os.Libc, std.sys.Net } {
 fn select_tab(mut s: State, tab: Tab) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     if s.tab == tab || s.open.is_none() { return }
     cancel_detail(mut s)
-    s.info.revealed.clear()
     s.tab = tab
     refresh_detail(mut s)
-}
-
-fn stopped_panel(s: State, l: Look, mut v: ui.View<Msg>, c: Container, reason: str) {
-    if s.busy(c.id) { return empty(l, mut v, "Updating container…", "", "") }
-    if c.state != "exited" && c.state != "created" { return empty(l, mut v, "Container unavailable", c.status, "") }
-    empty(l, mut v, "Container stopped", reason, "Start container", .Do { act: .Start, ids: [c.id.clone()] })
-}
-
-fn panel_button(l: Look, mut v: ui.View<Msg>, label: str, on: bool, move msg: Msg) {
-    let st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
-        radius: 6.0
-        pad: ui.Insets.xy(11.0, 6.0)
-        color: .Some(if on { l.t.text } else { l.t.muted })
-        bg: .Some(if on { l.t.border } else { ui.Color.clear() })
-        hover_bg: .Some(l.t.text.with_alpha(if on { 0.13 } else { 0.07 }))
-        pressed_bg: .Some(l.t.text.with_alpha(0.17))
-    })
-    v.button_styled(label, label, st, move msg)
-    v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-}
-
-fn detail(s: State, l: Look, mut v: ui.View<Msg>, c: Container) {
-    v.row("top", ui.Box { h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets { left: 12.0, right: 12.0 } }) { mut v =>
-        let back = if s.parent_project == "" { "Back to containers" } else { "Back to ${s.parent_project}" }
-        icon_button(l, mut v, "back", back, "chevron.left", .Back)
-        container(s, l, mut v, c, true)
-    }
-    v.row("tabs", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, bottom: 7.0 } }) { mut v =>
-        let tabs: [(Tab, str); 5] = [(.Info, "Info"), (.Logs, "Logs"), (.Terminal, "Terminal"), (.Files, "Files"), (.Stats, "Stats")]
-        for (tab, label) in tabs { panel_button(l, mut v, label, s.tab == tab, .SelectTab { tab }) }
-    }
-    ui.kit.divider_h(mut v, "rule", l.theme)
-    match s.tab {
-        .Info => info_panel(s, l, mut v)
-        .Logs => logs(s, l, mut v)
-        .Terminal => terminal_panel(s, l, mut v, c)
-        .Files => files_panel(s, l, mut v)
-        .Stats => stats_panel(s, l, mut v, c)
-    }
 }

@@ -1,8 +1,5 @@
 namespace supalight.app
 
-priv const NETWORK_INDENT: f32 = 34.0
-priv const NETWORK_FACT: f32 = 76.0
-
 @derive(std.Json)
 struct NewNetwork { @std.Json(rename: "Name") name: str }
 
@@ -62,7 +59,7 @@ pub fn Network.matches(n: Network, terms: [str]) -> bool {
     }
 }
 
-priv fn Network.note(n: Network) -> str {
+fn Network.note(n: Network) -> str {
     if n.scope == "local" {
         if n.name == "bridge" { return "Default network for containers" }
         if n.name == "host" { return "Shares the engine’s own network" }
@@ -145,11 +142,11 @@ fn State.network_hold(s: State, n: Network) -> NetworkHold {
     if count > 0 { .Project { count } } else { .Free }
 }
 
-priv fn NetworkHold.label(hold: NetworkHold) -> str {
+fn NetworkHold.label(hold: NetworkHold) -> str {
     match hold { .BuiltIn => "Built in", .Managed => "Managed", .Deleting => "Deleting…", .Connected | .Stopped { .. } | .Project { .. } => "In use", .Free => "" }
 }
 
-priv fn NetworkHold.reason(hold: NetworkHold, n: Network) -> str {
+fn NetworkHold.reason(hold: NetworkHold, n: Network) -> str {
     match hold {
         .BuiltIn => "Docker creates this network and does not let you delete it."
         .Managed => "A swarm manages this network. Change it with the Docker command line."
@@ -168,120 +165,4 @@ fn State.network_issue(s: State) -> str {
     if name == "bridge" || name == "host" || name == "none" || name == "default" { return "Docker reserves the name $name. Choose another name." }
     if std.slice.any(s.networks, { n => n.name == name }) { return "A network named $name already exists." }
     ""
-}
-
-priv fn network_form(s: State, l: Look, mut v: ui.View<Msg>) {
-    let issue = s.network_issue()
-    let creating = s.network_name != "" && s.asks(.AddNetwork { name: s.network_name.clone() })
-    let ready = s.network_name != "" && issue == "" && !creating
-    v.col("form", ui.Box { gap: 6.0, pad: ui.Insets { left: PAD, right: PAD, bottom: 12.0 } }) { mut v =>
-        v.row("fields", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            let st = v.style(input(l, 13.0, s.network_name == "", issue != ""))
-            v.field("name", "New network name", s.network_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: st }) { move text => .Input { field: .Network, text: move text } }
-            if ready { v.on_key(ui.KeyIn.Enter, ui.Mods {}, .AddNetwork) }
-            ui.kit.button(mut v, "create", "Create network", ui.kit.ButtonStyle { kind: .Secondary, disabled: !ready }, l.theme, .AddNetwork)
-        }
-        let hint = if creating { "Creating ${s.network_name}…" } else if issue != "" { issue.clone() } else { "Containers on the same network reach each other by name." }
-        words(mut v, "hint", hint, 12.0, ui.FACE_REGULAR, if issue == "" { l.t.muted } else { l.danger }, .Fill)
-        if s.network_name != "" { v.describe_live_polite() }
-    }
-}
-
-priv fn network_row(s: State, l: Look, mut v: ui.View<Msg>, n: Network, hold: NetworkHold, open: bool) {
-    let st = v.style(ui.Style { radius: 8.0, pad: ROW_PAD, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.over_srgb(l.t.bg, l.t.text, 0.05)) })
-    v.row("row", ui.Box { style: st, h: .Fixed { pt: 50.0 }, gap: 10.0, align: .Center }) { mut v =>
-        v.on_click(.InspectNetwork { id: n.id.clone() })
-        v.describe_click_label("${if open { "Hide" } else { "Show" }} details of ${n.name}")
-        v.describe(if open { ui.EXPANDED } else { 0 }, "")
-        v.system_symbol("open", if open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, 2, ui.IconTint.Color { color: l.t.muted })
-        name_and_note(l, mut v, n.name, n.note())
-        if hold is .Free {
-            icon_button(l, mut v, "delete", "Delete ${n.name}", "trash", .Ask { target: .Network { id: n.id.clone(), name: n.name.clone() } })
-        } else {
-            v.row("held", ui.Box { w: .Hug, pad: ui.Insets { right: 4.0 } }) { mut v => words(mut v, "label", hold.label(), 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
-        }
-    }
-}
-
-priv fn network_fact(l: Look, mut v: ui.View<Msg>, key: str, label: str, text: str) {
-    v.row(key, ui.Box { min_h: ACTION, align: .Center }) { mut v =>
-        words(mut v, "label", label, 12.0, ui.FACE_REGULAR, l.t.muted, .Fixed { pt: NETWORK_FACT })
-        line(mut v, "value", text, 12.0, ui.FACE_MONO, l.t.text)
-        icon_button(l, mut v, "copy", "Copy ${std.text.ascii_lower_str(label)}", "doc.on.doc", .Copy { text: text.clone() })
-    }
-}
-
-priv fn network_members(s: State, l: Look, mut v: ui.View<Msg>, n: Network, room: f32) {
-    v.row("members", ui.Box { min_h: ACTION, align: .Center, pad: ui.Insets { right: 4.0 } }) { mut v =>
-        words(mut v, "title", "Connected containers", 12.0, ui.FACE_MEDIUM, l.t.text, .Fill)
-        v.describe_heading()
-        if n.links is .Some(links) { words(mut v, "at", "Checked ${since(links.at, s.now)}", 12.0, ui.FACE_REGULAR, l.t.muted, .Hug) }
-    }
-    if n.links.is_none() {
-        let loading = s.problem == "" && s.asks(.NetworkInfo { id: n.id.clone() })
-        words(mut v, "state", if loading { "Loading containers…" } else { "Could not load the containers. Refresh to try again." }, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-        return
-    }
-    let live = s.connected(n)
-    if live.is_empty() { return words(mut v, "state", "No running container uses this network.", 12.0, ui.FACE_REGULAR, l.t.muted, .Fill) }
-    for m in live {
-        v.row("member-${m.id}", ui.Box { min_h: ACTION, gap: 8.0, align: .Center }) { mut v =>
-            dot(mut v, l.ok)
-            let mono = ui.Font.sized(12.0, ui.FACE_MONO)
-            let space = room - ACTION - 34.0
-            let address = clipped(mut v, m.address, mono, space * 0.6)
-            let taken = v.measure_text(address, mono)
-            let shown = clipped(mut v, m.name, ui.Font.sized(12.0, ui.FACE_REGULAR), space - taken)
-            words(mut v, "name", shown, 12.0, ui.FACE_REGULAR, l.t.text, .Fill)
-            if shown != m.name { v.describe_label(m.name) }
-            if m.address != "" {
-                words(mut v, "address", address, 12.0, ui.FACE_MONO, l.t.muted, .Hug)
-                if address != m.address { v.describe_label(m.address) }
-                icon_button(l, mut v, "copy", "Copy address of ${m.name}", "doc.on.doc", .Copy { text: m.address.clone() })
-            }
-        }
-    }
-}
-
-priv fn network_details(s: State, l: Look, mut v: ui.View<Msg>, n: Network, hold: NetworkHold) {
-    let room = v.width() - SIDEBAR - 1.0 - 16.0 - NETWORK_INDENT - ROW_PAD.right
-    v.col("details", ui.Box { pad: ui.Insets { left: NETWORK_INDENT, right: ROW_PAD.right, bottom: 14.0 } }) { mut v =>
-        network_members(s, l, mut v, n, room)
-        v.spacer("gap", .Fill, .Fixed { pt: 6.0 })
-        for i in 0..n.ranges.len() {
-            let range: view NetworkRange = n.ranges[i]
-            if range.subnet != "" { network_fact(l, mut v, "subnet-$i", "Subnet", range.subnet) }
-            if range.gateway != "" { network_fact(l, mut v, "gateway-$i", "Gateway", range.gateway) }
-        }
-        network_fact(l, mut v, "id", "Network ID", n.id)
-        v.spacer("before-reason", .Fill, .Fixed { pt: 6.0 })
-        words(mut v, "reason", hold.reason(n), 12.0, ui.FACE_REGULAR, l.t.muted, .Fill)
-    }
-}
-
-fn networks_view(s: State, l: Look, mut v: ui.View<Msg>) {
-    if s.networks.is_empty() {
-        resource_header(l, mut v, "Networks", .Some(.ReloadResources))
-        if s.problem == "" && s.asks(.Networks) { return empty(l, mut v, "Loading networks…", "", "") }
-        return empty(l, mut v, "Networks are not available", "Docker did not return its networks.", "Try again", .ReloadResources)
-    }
-    let search = s.list_search()
-    let wanted = list_terms(search.query)
-    let shown = [i for i in 0..s.networks.len() if s.networks[i].matches(wanted)]
-    let note = if wanted.is_empty() { "${s.networks.len()}" } else { "${shown.len()} of ${s.networks.len()}" }
-    resource_header(l, mut v, "Networks", .Some(.ReloadResources), note, .Some(search.clone()))
-    list_search_keys(search, mut v)
-    network_form(s, l, mut v)
-    if shown.is_empty() { return no_list_matches(search, l, mut v, "No matching networks", "name, project, driver, subnet or ID") }
-    v.scroll("networks", ui.Box { pad: ui.Insets { left: 8.0, right: 8.0, bottom: 12.0 }, ..ui.Box.fill() }) { mut v =>
-        for i in shown {
-            let n: view Network = s.networks[i]
-            let open = s.network_id == n.id
-            let hold = s.network_hold(n)
-            v.col(n.id, ui.Box {}) { mut v =>
-                network_row(s, l, mut v, n, hold, open)
-                if open { network_details(s, l, mut v, n, hold) }
-            }
-        }
-    }
 }

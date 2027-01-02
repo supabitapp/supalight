@@ -1,0 +1,9 @@
+namespace supalight.app
+
+test "commands decode from the JSON the app sends" {
+    assert (try std.json.decode<Msg>(r#"{"back":{}}"#)) is .Ok(.Back)
+    assert (try std.json.decode<Msg>(r#"{"show":{"section":"storage"}}"#)) is .Ok(.Show { section }) && section == .Storage
+    assert (try std.json.decode<Msg>(r#"{"ask":{"target":{"containers":{"ids":["a"],"name":"n"}}}}"#)) is .Ok(.Ask { target: .Containers { ids, .. } }) && ids == ["a"]
+    assert (try std.json.decode<Msg>(r#"{"terminal":{"action":{"size":{"rows":24,"cols":80}}}}"#)) is .Ok(.Terminal { action: .Size { rows: 24, cols: 80 } })
+    assert (try std.json.decode<Msg>(r#"{"erase":{}}"#)) is .Err(_)
+}

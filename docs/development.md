@@ -11,7 +11,18 @@ Supalight is three programs on the Mac and one Linux system.
 | `supalight` | `*.blood` | The command line. It owns the instance folder, its locks and the data disk. `start` runs a copy of itself as a supervisor that holds `docker.sock` and runs the worker. |
 | `supalight-vm` | `host/` | The worker. It boots the VM with [our own hypervisor](./hypervisor.md) in `vmm/` and is the only program with the hypervisor entitlement. `worker.blood` builds the VM configuration and `life.blood` decides when the VM listens, sleeps and stops. The Objective-C files hold Apple's objects, the sockets and the event loop. |
 | Guest | `guest/` | The Linux system: our kernel build, a kernel module (`refresh.c`), an Alpine image with Alpine's own `dockerd`, shell scripts for boot and shutdown, and one Blood program installed as `/sbin/network`. |
-| `Supalight.app` | `app/` | The window, on Blood's UI toolkit. It talks to `docker.sock` like any other Docker client and carries the engine in `Contents/Resources/engine`. |
+| `Supalight.app` | `app/`, `mac/` | The window. `app/` is a Blood static library that holds the app's state and logic and talks to `docker.sock` like any other Docker client. `mac/` draws it with SwiftUI and AppKit. The app carries the engine in `Contents/Resources/engine`. |
+
+## How the app is split
+
+`app/core.blood` exports the C functions that `mac/Core.swift` calls. All calls happen on the main thread.
+
+- Swift sends each action as one JSON `Msg` (`app/state.blood`, `mac/Command.swift`).
+- Blood answers with snapshots: the screen, the log lines, the folder listing and the open file. `app/screen.blood` defines them, and `scripts/screen-types` generates the matching Swift types during the build.
+- Blood waits for sockets, shells and timers on one kqueue. Swift watches its descriptor and calls `sl_core_turn` when it has work.
+- After a trap in Blood, the state cannot be trusted. The app shows the reason and closes. Containers keep running.
+
+Blood runs each container shell in a pseudo-terminal and passes its output on unchanged. `mac/Terminal/` interprets and draws it with [libghostty-vt](https://lib.ghostty.org/vt/), which [scripts/ghostty](../scripts/ghostty) downloads and checks.
 
 `test/` holds the suites that run against a real VM. The worker looks for the guest in a folder named `guest` next to itself, so `supalight`, `supalight-vm` and `guest` move together.
 
@@ -91,7 +102,7 @@ The system image is a read-only EROFS filesystem, compressed with LZ4 in 16 KiB 
 
 ## Build
 
-On an Apple silicon Mac, install the Xcode Command Line Tools and [mise](https://mise.jdx.dev/). Run these commands from the repository root to install the [pinned tools](../mise.toml) and the [Git hooks](../hk.pkl).
+On an Apple silicon Mac, install Xcode 26 or later and [mise](https://mise.jdx.dev/). Run these commands from the repository root to install the [pinned tools](../mise.toml) and the [Git hooks](../hk.pkl).
 
 ```sh
 mise trust
@@ -121,13 +132,13 @@ Before each commit, hk runs the lint checks that match the staged files. Before 
 | Command | What it does |
 | --- | --- |
 | `make lint` | Checks Blood lint and dead code, compiles Mac native sources with warnings as errors, and runs ShellCheck, Ruff and Arbitre. |
-| `make test` | Runs lint, type checks and Blood tests. Builds the CLI, worker and app binary without starting a VM. |
+| `make test` | Runs lint, type checks and Blood tests. Builds the CLI, worker and app binary, checks that Swift reads every kind of snapshot, and tests the terminal view. Does not start a VM. |
 | `make guest` | Builds the Linux program, kernel, modules and system image. Module warnings fail the build. |
 | `make release-check` | Runs `make test`, `make app-check`, `make contract` and the smoke suite against the bundled engine without release credentials. |
 | `make contract` | Checks that Supalight behaves like Docker on Linux for shared files, file watchers, the Docker API, crash recovery, Intel images and common developer workflows. Reports all failures and exits nonzero if any case fails. |
 | `make smoke` | Runs `test/smoke` against a temporary VM with its own folder under `/tmp`. Needs Python 3.9 or later. |
-| `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM. Exercises Compose logs, image inspection, container creation, a loopback HTTP request, network changes, cleanup, volume browsing and saved settings across engine restarts. |
-| `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
+| `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM, first through its window and then through its core. Exercises typing in a container shell, editing a file in a container, Compose logs, image inspection, container creation, a loopback HTTP request, network changes, cleanup, volume browsing and saved settings across engine restarts. |
+| `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. The sidebar and the selected tab stay blank, because their glass is drawn by the window server. |
 
 `test/smoke` starts the VM, runs a few checks inline and then one Python file per area: `streams.py`, `network.py`, `datagrams.py`, `crowd.py`, `published.py`, `gpu.py`, `binds.py`, `engine.py`, `settings.py`, `share.py` and `idle.py`. `SUPALIGHT_BIN` points the suite at another build:
 
@@ -232,7 +243,7 @@ Bundled software keeps its own licenses. See `Contents/Resources/Licenses` in th
 
 ### System links
 
-[app/install.m](../app/install.m) offers system setup once when the app runs from Applications. It runs [app/authorize.applescript](../app/authorize.applescript) inside the app so that the administrator prompt names Supalight. `supalight setup` runs the same script with `osascript`. [app/system-links](../app/system-links) links missing commands, saves a displaced socket link in `/var/run` and installs `/Library/LaunchDaemons/app.supabit.supalight.socket.plist`. At boot, the job runs `/bin/ln` once to recreate the socket link if the path is free. Removing system links restores the saved link if it still exists and Supalight still owns the path.
+[mac/Install.m](../mac/Install.m) offers system setup once when the app runs from Applications. It runs [app/authorize.applescript](../app/authorize.applescript) inside the app so that the administrator prompt names Supalight. `supalight setup` runs the same script with `osascript`. [app/system-links](../app/system-links) links missing commands, saves a displaced socket link in `/var/run` and installs `/Library/LaunchDaemons/app.supabit.supalight.socket.plist`. At boot, the job runs `/bin/ln` once to recreate the socket link if the path is free. Removing system links restores the saved link if it still exists and Supalight still owns the path.
 
 ### Sign a release
 

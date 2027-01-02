@@ -6,7 +6,7 @@ On an Apple silicon Mac with macOS 26 or later, [build the app](./development.md
 2. Choose **Skip** to run without administrator access or **Install** to add [system links](#system-links).
 3. Once the engine starts, run `docker version` in a new terminal. Look for both Client and Server.
 
-Click a container to read its logs or a port to open it in your browser. Closing the window leaves containers running.
+Click a container to read its logs or a port to open it in your browser. Closing the window leaves containers running and keeps Supalight in the menu bar.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="app-dark.png">
@@ -20,17 +20,17 @@ Press **⌘1**, **⌘2** or **⌘3** to switch between Containers, Images and Vo
 Open a container to switch between five tabs.
 
 - **Info** shows health, IDs, the startup command, ports, mounts, networks and environment variables. Values are hidden until you reveal them. Click a published port to open it.
-- **Logs** shows the last 1,000 lines. Press **⌘F** to find text and **⌘G** to move between matches. Use the toolbar to show only matches, toggle timestamps and wrapping, pause or resume following, and copy logs.
-- **Terminal** opens Bash or falls back to sh. Your shell stays open when you switch tabs or containers. Type `exit` to end the session.
-- **Files** lets you browse folders, upload files and download files or folders. Folder downloads are tar archives. Open a text file up to 1 MB and press **⌘S** to save. If the file changed on disk, Supalight asks before overwriting it. Changes to a bind mount also change the file on your Mac.
+- **Logs** shows the last 1,000 lines. Press **⌘F** to find text and **⌘G** to move between matches. Select lines to copy them, which pauses following, or use the toolbar to show only matches, toggle timestamps and wrapping, pause or resume following, and copy logs.
+- **Terminal** opens Bash or falls back to sh. Your shell stays open when you switch tabs or containers. Hold **⌘** and click a link to open it. Type `exit` to end the session.
+- **Files** lets you browse folders, upload files and download files or folders. Double-click an item to open it. Folder downloads are tar archives. Open a text file up to 1 MB and press **⌘S** to save. If the file changed on disk, Supalight asks before overwriting it. Changes to a bind mount also change the file on your Mac.
 - **Stats** charts the last minute of CPU, memory, network and disk activity. Each fully used CPU counts as 100%. Rates appear after two readings.
 
-The Files tab also works with stopped containers and images without a shell. In either case, start a container with a shell to save through a symbolic link. Save your changes before quitting. If you quit again after the warning, Supalight discards unsaved edits.
+The Files tab also works with stopped containers and images without a shell. In either case, start a container with a shell to save through a symbolic link. If you quit with unsaved edits, Supalight asks whether to review or discard them.
 
 ## Projects and resources
 
 - **Containers** → click a Compose project name. Start or stop its services, open a container, or choose **Combined logs** to follow messages from multiple services in time order. Each line identifies its source.
-- **Images** → click an image to see its configuration and layers. **History** shows the build steps. **Run** creates a container using the image’s default command. Leave the name blank for an automatic name. To publish a TCP port on this Mac only, choose a Mac port from 1024 to 65535 and enter the port the server listens on inside the container.
+- **Images** → double-click an image to see its configuration and layers. **History** shows the build steps. **Run** creates a container using the image’s default command. Leave the name blank for an automatic name. To publish a TCP port on this Mac only, choose a Mac port from 1024 to 65535 and enter the port the server listens on inside the container.
 - **Volumes** → open a volume, then choose **Browse files**. You can preview text files up to 1 MB and download individual files, even if no container uses the volume. Supalight mounts the volume read-only in a temporary container without network access.
 - **Networks** (**⌘4**) → expand a network to see connected containers and their addresses. Create a bridge by name or remove an unused network. Supalight keeps built-in networks and networks that stopped containers need to start again.
 - **Disk usage** (**⌘5**) → compare image layers, containers, volumes and build cache. Confirm each cleanup separately. Removing dangling images leaves tagged images in place. Clearing unused build cache can slow the next build. Neither action removes volumes.
@@ -148,7 +148,7 @@ The VM returns memory and unused disk space to macOS on sleep or shutdown. Image
 
 ## Settings
 
-In a build from source, press **⌘,** to save CPU, memory and disk sync preferences for both the app and the CLI. The data disk section shows space in use and the maximum size. It does not resize the disk. Run `supalight settings` to see which values will apply, or `supalight settings reset` to clear saved preferences. Environment variables take precedence.
+Press **⌘,** to save CPU, memory and disk sync preferences for both the app and the CLI. The data disk section shows space in use and the maximum size. It does not resize the disk. Run `supalight settings` to see which values will apply, or `supalight settings reset` to clear saved preferences. Environment variables take precedence.
 
 Running and sleeping instances keep their startup values. Stop and start the engine to apply a change. For example, to set a 4 GiB memory limit for one start, run
 
