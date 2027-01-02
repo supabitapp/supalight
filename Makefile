@@ -35,7 +35,7 @@ lint-blood: deps
 		test $$result -eq 0 && printf '%s\n' "$$report" | grep -Fxq 'ok: 0 lint findings'
 
 lint-native:
-	$(CC) $(WARNINGS) -Ihost -fsyntax-only -fobjc-arc host/*.m app/*.m
+	$(CC) $(WARNINGS) -fsyntax-only -fobjc-arc host/*.m app/*.m
 	$(CC) $(WARNINGS) -fsyntax-only stream/*.c $(STREAM_TEST)
 
 lint-scripts:
@@ -106,7 +106,7 @@ stream: .build/stream/check
 	blood build -o $@.tmp
 	mv $@.tmp $@
 
-.build/supalight-vm: $(wildcard host/* vmm/*.blood vmm/*.c guest/*.h) $(STREAM_BLOOD) $(STREAM_NATIVE)
+.build/supalight-vm: $(wildcard host/* vmm/*.blood guest/*.h) $(STREAM_BLOOD) $(STREAM_NATIVE)
 	mkdir -p $(@D)
 	blood build supalight.vm.main --release -o $@.tmp
 	codesign --force --sign - --entitlements host/entitlements.plist $@.tmp

@@ -4,7 +4,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-static void connectLoopback(uint16_t port, VZVirtioSocketConnection *guest) {
+static void connectLoopback(uint16_t port, SLConnection *guest) {
     struct sockaddr_in address = {
         .sin_family = AF_INET, .sin_port = port, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)
     };
@@ -46,7 +46,7 @@ static int bindPort(struct sl_request request, int family, int type) {
     return fd;
 }
 
-static void waitForContainer(int client, VZVirtioSocketConnection *guest, VZVirtioSocketConnection *lease) {
+static void waitForContainer(int client, SLConnection *guest, SLConnection *lease) {
     int fd = guest.fileDescriptor;
     dispatch_queue_t queue = dispatch_get_main_queue();
     dispatch_source_t input = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, queue);
@@ -74,7 +74,7 @@ static void waitForContainer(int client, VZVirtioSocketConnection *guest, VZVirt
     });
 }
 
-static void publish(struct sl_request request, VZVirtioSocketConnection *lease, VZVirtioSocketDevice *device, VZMACAddress *mac) {
+static void publish(struct sl_request request, SLConnection *lease, ether_addr_t mac) {
     BOOL udp = request.operation == SL_UDP4 || request.operation == SL_UDP6;
     int family = request.operation == SL_TCP4 || request.operation == SL_UDP4 ? AF_INET : AF_INET6;
     int fd = bindPort(request, family, udp ? SOCK_DGRAM : SOCK_STREAM);
@@ -96,13 +96,13 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
     void (^receive)(int) = ^(int client) {
         [route connect:client fallback:^{
             if (!sl_pending(client, lease)) { close(client); return; }
-            [device connectToPort:ntohl(request.service) completionHandler:^(VZVirtioSocketConnection *guest, NSError *__unused error) {
+            sl_dial(ntohl(request.service), ^(SLConnection *guest) {
                 if (guest && sl_pending(client, lease)) waitForContainer(client, guest, lease);
                 else {
                     [guest close];
                     close(client);
                 }
-            }];
+            });
         }];
     };
     dispatch_source_t source = sl_listen(fd, arrivals, ^(int client) {
@@ -116,14 +116,14 @@ static void publish(struct sl_request request, VZVirtioSocketConnection *lease, 
     });
 }
 
-static void receive(VZVirtioSocketConnection *guest, VZVirtioSocketDevice *device, NSIndexSet *allowed, VZMACAddress *mac, NSMutableData *data) {
+static void receive(SLConnection *guest, NSIndexSet *allowed, ether_addr_t mac, NSMutableData *data) {
     size_t length = sizeof(struct sl_request);
     uint8_t bytes[sizeof(struct sl_request)];
     ssize_t n = read(guest.fileDescriptor, bytes, length - data.length);
     if (n > 0) [data appendBytes:bytes length:n];
     else if (!n || (errno != EAGAIN && errno != EINTR)) return;
     if (data.length != length) {
-        sl_ready(guest.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{ receive(guest, device, allowed, mac, data); });
+        sl_ready(guest.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{ receive(guest, allowed, mac, data); });
         return;
     }
     struct sl_request request;
@@ -134,15 +134,15 @@ static void receive(VZVirtioSocketConnection *guest, VZVirtioSocketDevice *devic
         connectLoopback(request.port, guest);
     } else if (request.operation == SL_UDP4 || request.operation == SL_UDP6 ||
                (tcp && ntohl(request.service) > 1024)) {
-        publish(request, guest, device, mac);
+        publish(request, guest, mac);
     }
 }
 
 @implementation SLNetwork {
     NSIndexSet *_allowed;
-    VZMACAddress *_mac;
+    ether_addr_t _mac;
 }
-- (instancetype)initWithDevice:(VZVirtioSocketDevice *)device hostPorts:(NSString *)ports mac:(VZMACAddress *)mac {
+- (instancetype)initWithHostPorts:(NSString *)ports mac:(ether_addr_t)mac {
     if ((self = [super init])) {
         NSMutableIndexSet *allowed = [NSMutableIndexSet indexSet];
         if ([ports isEqualToString:@"all"]) [allowed addIndexesInRange:NSMakeRange(1, UINT16_MAX)];
@@ -151,20 +151,13 @@ static void receive(VZVirtioSocketConnection *guest, VZVirtioSocketDevice *devic
         }
         _allowed = allowed;
         _mac = mac;
-        VZVirtioSocketListener *listener = [VZVirtioSocketListener new];
-        listener.delegate = self;
-        [device setSocketListener:listener forPort:SL_NETWORK];
     }
     return self;
 }
 
-- (BOOL)listener:(VZVirtioSocketListener *)listener shouldAcceptNewConnection:(VZVirtioSocketConnection *)guest
-        fromSocketDevice:(VZVirtioSocketDevice *)device {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        int fd = guest.fileDescriptor;
-        if (fd < 0 || fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)) return;
-        receive(guest, device, self->_allowed, self->_mac, [NSMutableData data]);
-    });
-    return YES;
+- (void)arrived:(SLConnection *)guest {
+    int fd = guest.fileDescriptor;
+    if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)) return;
+    receive(guest, _allowed, _mac, [NSMutableData data]);
 }
 @end

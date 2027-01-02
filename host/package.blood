@@ -5,26 +5,16 @@ Package {
     deps: [Dep { name: "stream", allow_ffi: true }, Dep { name: "supalight.vmm", allow_ffi: true }]
     ffi: Ffi {
         symbols: [
-            "VZLinuxRosettaDirectoryShare",
-            "VZVirtualMachineConfiguration",
             "arm:",
             "askIdle:",
-            "availability",
             "getrlimit",
             "listen",
-            "new",
-            "objc_autoreleasePoolPop",
-            "objc_autoreleasePoolPush",
-            "objc_release",
             "part",
-            "setCPUCount:",
-            "setMemorySize:",
             "setrlimit",
             "sl_*",
         ]
         macos: Link {
             c_sources: [
-                "configuration.m",
                 "datagram.m",
                 "engine.m",
                 "machine.m",
@@ -32,10 +22,8 @@ Package {
                 "route.m",
                 "share.m",
                 "transport.m",
-                "vmm.m",
             ]
             c_flags: ["-O2", "-std=c17", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"]
-            include_dirs: ["."]
             frameworks: ["CoreFoundation", "CoreServices", "Foundation"]
         }
     }

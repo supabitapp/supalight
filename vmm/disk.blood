@@ -10,7 +10,7 @@ linear struct Disk {
     workers: std.sync.Shared<Workers>
 }
 
-struct DiskPlan { path: str, writable: bool, full_sync: bool }
+pub struct DiskPlan { pub path: str, pub writable: bool, pub full_sync: bool }
 
 struct Workers {
     bell: std.sync.Semaphore

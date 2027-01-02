@@ -60,7 +60,7 @@ static int ended;
 }
 @end
 
-void sl_engine(int client, VZVirtioSocketConnection *socket, dispatch_block_t finished) {
+void sl_engine(int client, SLConnection *socket, dispatch_block_t finished) {
     static dispatch_queue_t queue;
     static dispatch_source_t endings;
     static dispatch_once_t once;

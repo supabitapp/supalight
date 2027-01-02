@@ -44,12 +44,11 @@ priv fn set_option(fd: i32, name: i32, value: i32) needs { Mac } {
 @derive(Copy)
 struct Exchange { slot: u64, watch: Watch, dials: i32, listen_port: u32 }
 
-fn Exchange.new(slot: u64, listen_port: u32) -> Exchange needs { Mac } fails { Problem } {
+fn Exchange.new(slot: u64, listen_port: u32) -> (Exchange, i32) needs { Mac } fails { Problem } {
     let .Some(dials) = open_pair(SOCK_DGRAM) else { fail Problem { what: "open a socket for calls" } }
     let watch = Watch.new()?
     watch.input(dials.ours, DIALS)?
-    Mac.keep_dialer(dials.theirs)
-    Exchange { slot, watch, dials: dials.ours, listen_port }
+    (Exchange { slot, watch, dials: dials.ours, listen_port }, dials.theirs)
 }
 
 fn Exchange.model() -> Model {
@@ -77,7 +76,7 @@ fn Exchange.serve(x: Exchange, port: Port, owner: Owner) needs { Mac, Hypervisor
         } }
         next = then
         if received || sent { port.interrupt() }
-        for fd in streams.arrived { Callback.arrived(owner.arrived, owner.context, fd) }
+        for fd in streams.arrived { Callback.arrived(owner.arrived.raw(), fd) }
         streams.arrived.clear()
         for (fd, key) in streams.opened { if streams.has(key, fd) { x.watch.changes(fd, key)? } }
         streams.opened.clear()
@@ -94,12 +93,12 @@ priv fn Exchange.take_calls(x: Exchange, mut streams: Streams, answered: bool) n
     }
 }
 
-fn dial(port: u32) -> Option<i32> needs { Mac } {
+fn dial(dialer: i32, port: u32) -> Option<i32> needs { Mac } {
     let .Some(pair) = open_pair(SOCK_STREAM) else { return .None }
     let call = std.bytes.Bytes.new()
     call.push_u32_le(pair.ours.cast_unsigned())
     call.push_u32_le(port)
-    if (try Mac.write(Mac.dialer(), call.view_of())) is .Err(_) {
+    if (try Mac.write(dialer, call.view_of())) is .Err(_) {
         let _ = Mac.close(pair.ours)
         let _ = Mac.close(pair.theirs)
         return .None

@@ -3,6 +3,33 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+int sl_dialer;
+int sl_vmm_call(int dialer, uint32_t port);
+
+@implementation SLConnection { int _fd; }
+- (instancetype)initWithDescriptor:(int)fd {
+    if ((self = [super init])) _fd = fd;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
+    return self;
+}
+- (int)fileDescriptor { @synchronized(self) { return _fd; } }
+- (void)close {
+    @synchronized(self) {
+        if (_fd >= 0) close(_fd);
+        _fd = -1;
+    }
+}
+- (void)dealloc { [self close]; }
+@end
+
+void sl_dial(uint32_t port, void (^handler)(SLConnection *)) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        int fd = sl_vmm_call(sl_dialer, port) - 1;
+        SLConnection *connection = fd < 0 ? nil : [[SLConnection alloc] initWithDescriptor:fd];
+        dispatch_async(dispatch_get_main_queue(), ^{ handler(connection); });
+    });
+}
+
 void sl_ready(int fd, dispatch_source_type_t type, dispatch_block_t action) {
     dispatch_source_t source = dispatch_source_create(type, fd, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(source, ^{ dispatch_source_cancel(source); });
@@ -45,7 +72,7 @@ static void pump(int input, int output, dispatch_group_t group, NSData *pending,
     sl_ready(input, DISPATCH_SOURCE_TYPE_READ, ^{ pump(input, output, group, nil, 0); });
 }
 
-void sl_forward(int client, VZVirtioSocketConnection *connection) {
+void sl_forward(int client, SLConnection *connection) {
     sl_relay(client, connection.fileDescriptor, ^{ [connection close]; });
 }
 

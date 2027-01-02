@@ -58,7 +58,6 @@ Package {
             "socket"
             "socketpair"
             "statfs"
-            "strlen"
             "symlinkat"
             "sync_volume_np"
             "umask"
@@ -71,8 +70,6 @@ Package {
             "xpc_*"
         ]
         macos: Link {
-            c_sources: ["dialer.c"]
-            c_flags: ["-O2", "-std=c17", "-Wall", "-Wextra", "-Werror"]
             frameworks: ["Hypervisor", "vmnet"]
         }
     }

@@ -42,8 +42,7 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
 
 @implementation SLShare {
     dispatch_queue_t _queue, _reader;
-    VZVirtioSocketDevice *_device;
-    VZVirtioSocketConnection *_guest;
+    SLConnection *_guest;
     dispatch_source_t _incoming;
     FSEventStreamRef _stream;
     NSArray<NSString *> *_streamed;
@@ -59,9 +58,8 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     BOOL _unmounted;
 }
 
-- (instancetype)initWithDevice:(VZVirtioSocketDevice *)device {
+- (instancetype)init {
     if (!(self = [super init])) return nil;
-    _device = device;
     _known = [NSMutableDictionary dictionary];
     _listed = [NSMutableDictionary dictionary];
     _asking = [NSMutableSet set];
@@ -104,17 +102,17 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
 }
 
 - (void)connect:(unsigned)delay {
-    [_device connectToPort:SL_SHARE_PORT completionHandler:^(VZVirtioSocketConnection *guest, NSError *__unused error) {
+    sl_dial(SL_SHARE_PORT, ^(SLConnection *guest) {
         if (guest) {
             dispatch_async(self->_queue, ^{ [self follow:guest]; });
             return;
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay * NSEC_PER_MSEC), dispatch_get_main_queue(),
                        ^{ [self connect:MIN(delay * 2, 2000)]; });
-    }];
+    });
 }
 
-- (void)follow:(VZVirtioSocketConnection *)guest {
+- (void)follow:(SLConnection *)guest {
     int wire = guest.fileDescriptor;
     _guest = guest;
     fcntl(wire, F_SETFL, fcntl(wire, F_GETFL) & ~O_NONBLOCK);
@@ -278,7 +276,7 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
     FSEventStreamRelease(old);
 }
 
-- (void)inventory:(VZVirtioSocketConnection *)guest {
+- (void)inventory:(SLConnection *)guest {
     NSData *names;
     struct timespec received;
     @synchronized (self) {
@@ -314,8 +312,8 @@ static void changed(ConstFSEventStreamRef __unused stream, void *info, size_t co
 }
 @end
 
-void sl_watch(VZVirtioSocketDevice *device) {
+void sl_watch(void) {
     static SLShare *share;
-    share = [[SLShare alloc] initWithDevice:device];
+    share = [SLShare new];
     [share connect:50];
 }

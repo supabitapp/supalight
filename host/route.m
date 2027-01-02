@@ -39,11 +39,10 @@ static unsigned bridge(struct in_addr address) {
     return index;
 }
 
-static struct sl_route lookup(VZMACAddress *mac) {
+static struct sl_route lookup(ether_addr_t mac) {
     NSString *leases = [NSString stringWithContentsOfFile:@(leasePath) encoding:NSUTF8StringEncoding error:nil];
     struct sl_route route = {0};
     unsigned long long now = time(NULL);
-    ether_addr_t expected = mac.ethernetAddress;
     for (NSString *entry in [leases componentsSeparatedByString:@"}"]) {
         uint8_t hardware[6] = {0};
         char ip[INET_ADDRSTRLEN] = {0};
@@ -56,7 +55,7 @@ static struct sl_route lookup(VZMACAddress *mac) {
             sscanf(text, " lease=%llx", &expiry);
         }
         struct in_addr address;
-        if (expiry <= now || inet_pton(AF_INET, ip, &address) != 1 || memcmp(hardware, &expected, 6)) continue;
+        if (expiry <= now || inet_pton(AF_INET, ip, &address) != 1 || memcmp(hardware, &mac, 6)) continue;
         if (route.expiry) return (struct sl_route){0};
         route.address = address;
         route.expiry = expiry;
@@ -65,25 +64,23 @@ static struct sl_route lookup(VZMACAddress *mac) {
     return route;
 }
 
-static struct sl_route destination(VZMACAddress *mac) {
+static struct sl_route destination(ether_addr_t mac) {
     static struct stat previous;
-    static VZMACAddress *owner;
     static struct sl_route route;
     struct stat current;
     if (stat(leasePath, &current)) return (struct sl_route){0};
-    if (route.expiry <= (unsigned long long)time(NULL) || ![owner isEqual:mac] ||
+    if (route.expiry <= (unsigned long long)time(NULL) ||
         previous.st_ino != current.st_ino || previous.st_size != current.st_size ||
         previous.st_mtimespec.tv_sec != current.st_mtimespec.tv_sec ||
         previous.st_mtimespec.tv_nsec != current.st_mtimespec.tv_nsec) {
         previous = current;
-        owner = mac;
         route = lookup(mac);
         if (!route.index) route.expiry = time(NULL) + 1;
     }
     return route;
 }
 
-static BOOL ownsNeighbor(struct sl_route route, VZMACAddress *mac) {
+static BOOL ownsNeighbor(struct sl_route route, ether_addr_t mac) {
     int fd = socket(PF_ROUTE, SOCK_RAW, AF_INET);
     if (fd < 0) return NO;
     struct {
@@ -114,8 +111,7 @@ static BOOL ownsNeighbor(struct sl_route route, VZMACAddress *mac) {
         reply.address.sin_family != AF_INET || reply.address.sin_len != sizeof(reply.address) ||
         reply.address.sin_addr.s_addr != route.address.s_addr || reply.link.sdl_family != AF_LINK ||
         reply.link.sdl_index != route.index || reply.link.sdl_alen != 6 || reply.link.sdl_nlen != 0) return NO;
-    ether_addr_t expected = mac.ethernetAddress;
-    return !memcmp(LLADDR(&reply.link), &expected, 6);
+    return !memcmp(LLADDR(&reply.link), &mac, 6);
 }
 
 static BOOL reserveConnection(void) {
@@ -127,7 +123,7 @@ static BOOL reserveConnection(void) {
     return YES;
 }
 
-BOOL sl_pending(int client, VZVirtioSocketConnection *lease) {
+BOOL sl_pending(int client, SLConnection *lease) {
     struct pollfd watch = {.fd = lease.fileDescriptor, .events = POLLIN};
     if (watch.fd < 0 || poll(&watch, 1, 0) != 0) return NO;
     struct tcp_connection_info tcp;
@@ -151,14 +147,14 @@ static BOOL finishing(int fd) {
 }
 
 @implementation SLRoute {
-    VZMACAddress *_mac;
+    ether_addr_t _mac;
     uint32_t _port;
-    VZVirtioSocketConnection *_lease;
+    SLConnection *_lease;
     NSMutableIndexSet *_relays;
     uint64_t _suspended;
 }
 
-- (instancetype)initWithMAC:(VZMACAddress *)mac port:(uint32_t)port lease:(VZVirtioSocketConnection *)lease {
+- (instancetype)initWithMAC:(ether_addr_t )mac port:(uint32_t)port lease:(SLConnection *)lease {
     if ((self = [super init])) {
         _mac = mac;
         _port = port;

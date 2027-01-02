@@ -33,7 +33,7 @@ static void deliver(int fd, NSMutableData *input, NSMutableDictionary<NSData *, 
     if (position) [input replaceBytesInRange:NSMakeRange(0, position) withBytes:NULL length:0];
 }
 
-void sl_udp(int fd, VZVirtioSocketConnection *lease) {
+void sl_udp(int fd, SLConnection *lease) {
     int capacity = SL_UDP_QUEUE;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity));
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &capacity, sizeof(capacity));

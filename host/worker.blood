@@ -1,19 +1,10 @@
 namespace supalight.vm
 
-@derive(Copy)
-@repr(transparent)
-priv struct Pool { priv raw: u64 }
+priv const BOOT: str = "console=hvc0 root=/dev/vda ro rootfstype=erofs rootflags=cache_strategy=readahead rootwait loglevel=4 panic=-1 swiotlb=512 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1 rcu_nocbs=all"
 
-@derive(Copy)
-@repr(transparent)
-priv struct Class { priv raw: u64 }
-
-@derive(Copy)
-@repr(transparent)
-priv struct Configuration { priv raw: u64 }
-
-priv const ROSETTA_INSTALLED: i64 = 2
-priv const BOOT: str = "console=hvc0 root=/dev/vda ro rootfstype=erofs rootflags=cache_strategy=readahead rootwait loglevel=4 panic=-1 swiotlb=512 rcupdate.rcu_expedited=1 rcutree.jiffies_till_first_fqs=0 rcutree.jiffies_till_next_fqs=1 rcu_nocbs=all arm64.nosme"
+/// Tags of the shared folders, which the guest mounts at the same places.
+priv const SHARED: [str; 3] = ["Users", "Volumes", "private"]
+priv const CALLS_FROM_GUEST: u32 = 2378
 
 priv const OPEN_FILES: i32 = 8
 priv const MOST_OPEN_FILES: u64 = 131072
@@ -28,25 +19,6 @@ priv extern service Process {
 }
 
 priv fn raised(limit: Limit) -> Limit { Limit { current: std.num.max(limit.current, std.num.min(limit.most, MOST_OPEN_FILES)), ..limit } }
-
-priv extern service Virtualization {
-    fn pool() -> Pool = "objc_autoreleasePoolPush"
-    fn drain(pool: Pool) = "objc_autoreleasePoolPop"
-    @objc_class("VZVirtualMachineConfiguration") fn configuration_class() -> Class
-    @objc_class("VZLinuxRosettaDirectoryShare") fn rosetta_class() -> Class
-    @objc("new") fn configuration(class: Class) -> Configuration
-    @objc("availability") fn rosetta_availability(class: Class) -> i64
-    @objc("setCPUCount:") fn set_cpus(config: Configuration, count: u64)
-    @objc("setMemorySize:") fn set_memory(config: Configuration, bytes: u64)
-    fn release(config: Configuration) = "objc_release"
-    fn add_rosetta(config: Configuration) -> bool = "sl_rosetta"
-    fn add_shares(config: Configuration) = "sl_shares"
-    fn add_disk(config: Configuration, image: [u8], writable: bool, full_sync: bool) -> bool = "sl_disk"
-    fn random_address(mut text: [u8]) -> u64 = "sl_address"
-    fn add_network(config: Configuration, address: [u8]) -> bool = "sl_network"
-    fn boot_linux(config: Configuration, kernel: [u8], command_line: [u8]) = "sl_linux"
-    fn validate(config: Configuration) -> bool = "sl_validate"
-}
 
 priv struct Settings {
     home: str
@@ -77,53 +49,61 @@ priv fn settings(args: [str]) -> Option<Settings> {
     })
 }
 
-priv fn command_line(rosetta: bool, home: str) -> str {
-    let line = BOOT.clone()
-    if rosetta { line.push(" supalight.rosetta") }
-    if !home.is_empty() { line.push(" supalight.home=${std.enc.hex_str(home)}") }
-    line
-}
+priv fn command_line(home: str) -> str { if home.is_empty() { BOOT.clone() } else { "$BOOT supalight.home=${std.enc.hex_str(home)}" } }
 
-priv fn network_address(path: str) -> Vec<u8> needs { Virtualization, std.sys.Fs } fails { std.sys.IoError } {
-    if std.sys.Fs.exists(path)? { return std.sys.Fs.read(path)? }
-    let text: [u8; 17] = [0; 17]
-    let size = Virtualization.random_address(mut text)
-    std.sys.Fs.write_atomic(path, text[0..size])?
-    text[0..size].to_vec()
-}
-
-priv fn configure(config: Configuration, settings: Settings, guest: str) -> bool needs { Virtualization, std.sys.Fs, std.sys.Stdio } {
-    Virtualization.set_cpus(config, settings.cpus)
-    Virtualization.set_memory(config, settings.memory_mib << 20)
-    let rosetta = Virtualization.rosetta_availability(Virtualization.rosetta_class()) == ROSETTA_INSTALLED
-    if rosetta && !Virtualization.add_rosetta(config) { return false }
-    Virtualization.add_shares(config)
-    if !Virtualization.add_disk(config, "$guest/system.erofs", false, false) { return false }
-    if !Virtualization.add_disk(config, "${settings.home}/data.raw", true, settings.full_sync) { return false }
-    let path = "${settings.home}/mac-address"
-    let address = network_address(path) catch {
-        e => {
-            std.sys.Stdio.eprintln("VM configuration: $path: ${e.kind.message()}")
-            return false
-        },
+/// A network address that no vendor can have given to a device.
+priv fn parsed_address(text: str) -> Option<[u8; 6]> {
+    let address: [u8; 6] = [0; 6]
+    let parts = text.trim().split(":")
+    if parts.len() != 6 { return .None }
+    for n in 0..6 {
+        if parts[n].len() != 2 { return .None }
+        let bytes = std.enc.hex_decode_vec(parts[n]) ?? return .None
+        address[n] = bytes[0]
     }
-    if !Virtualization.add_network(config, address) {
-        std.sys.Stdio.eprintln("VM configuration: Invalid MAC address in $path")
-        return false
-    }
-    Virtualization.boot_linux(config, "$guest/Image", command_line(rosetta, std.sys.Fs.resolve(settings.home) ?? ""))
-    Virtualization.validate(config)
+    if address[0] & 3 == 2 { .Some(address) } else { .None }
 }
 
-priv fn work(args: [str]) -> u8 needs { Virtualization, Adapter, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn network_address(path: str) -> [u8; 6] needs { std.sys.Fs, std.sys.Random } fails { supalight.vmm.Problem } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            let bytes = std.sys.Random.bytes(6)?
+            bytes[0] = bytes[0] & 0xfc | 2
+            std.sys.Fs.write_atomic(path, std.text.join([std.enc.hex_str(bytes[n..n + 1]) for n in 0..6], ":"))?
+        }
+        parsed_address(std.text.from_utf8_lossy(std.sys.Fs.read(path)?))
+    } catch {
+        std.sys.IoError { kind, .. } => fail supalight.vmm.Problem { what: "$path: ${kind.message()}" }
+        std.os.Errno { .. } => fail supalight.vmm.Problem { what: "macOS gave no random bytes" }
+    } ?? fail supalight.vmm.Problem { what: "Invalid MAC address in $path" }
+}
+
+priv fn work(args: [str]) -> u8 needs { Adapter, supalight.vmm.Own, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let .Some(settings) = settings(args) else { return 2 }
     std.sys.Process.ignore_sigpipe()
     let guest = std.path.join(std.path.parent(std.sys.Process.self_path() ?? "") ?? "", "guest")
-    let config = Virtualization.configuration(Virtualization.configuration_class())
-    defer Virtualization.release(config)
-    if !configure(config, settings, guest) { return 1 }
     let life = Life.new(settings.idle)
-    if !Adapter.run(config, mut life, settings.api, settings.stop, settings.home, settings.host_ports) {
+    let (dialer, mac) = try {
+        let mac = network_address("${settings.home}/mac-address")?
+        let dialer = supalight.vmm.start(supalight.vmm.Plan {
+            cpus: settings.cpus.to_u32(), memory: settings.memory_mib << 20, kernel: "$guest/Image"
+            command_line: command_line(std.sys.Fs.resolve(settings.home) ?? "")
+            disks: [
+                supalight.vmm.DiskPlan { path: "$guest/system.erofs", writable: false, full_sync: false }
+                supalight.vmm.DiskPlan { path: "${settings.home}/data.raw", writable: true, full_sync: settings.full_sync }
+            ]
+            shares: [supalight.vmm.SharePlan { tag: tag.clone(), path: "/$tag" } for tag in SHARED]
+            mac, console: 1, listen_port: CALLS_FROM_GUEST
+            owner: supalight.vmm.Owner { arrived: Adapter.arrived(), stopped: Adapter.stopped() }
+        })?
+        (dialer, mac)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("VM configuration: ${e.what}")
+            return 1
+        }
+    }
+    if !Adapter.run(mut life, dialer, settings.api, settings.stop, settings.home, settings.host_ports, mac) {
         std.sys.Stdio.eprintln("Cannot open ${settings.home}/ready.lock")
         return 1
     }
@@ -131,11 +111,9 @@ priv fn work(args: [str]) -> u8 needs { Virtualization, Adapter, std.sys.Fs, std
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Process, Virtualization, Adapter } {
+    provide { std.sys.Host, Process, Adapter, supalight.vmm.Own } {
         let limit = Limit {}
         if Process.limit(OPEN_FILES, mut limit) == 0 { let _ = Process.set_limit(OPEN_FILES, raised(limit)) }
-        let pool = Virtualization.pool()
-        defer Virtualization.drain(pool)
         work(std.os.args())
     }
 }
@@ -156,8 +134,14 @@ test "the worker takes six settings and two sockets" {
     assert settings(args[0..7]).is_none()
 }
 
-test "the kernel command line names each enabled feature once" {
-    assert command_line(false, "") == BOOT
-    assert command_line(true, "") == "$BOOT supalight.rosetta"
-    assert command_line(true, "/a b") == "$BOOT supalight.rosetta supalight.home=2f612062"
+test "the kernel command line names the instance folder" {
+    assert command_line("") == BOOT
+    assert command_line("/a b") == "$BOOT supalight.home=2f612062"
+}
+
+test "only an address for local use is accepted" {
+    assert parsed_address("92:0e:9c:77:11:d8\n") == .Some([0x92, 0x0e, 0x9c, 0x77, 0x11, 0xd8])
+    for text in ["", "92:0e:9c:77:11", "92:0e:9c:77:11:d8:00", "90:0e:9c:77:11:d8", "93:0e:9c:77:11:d8", "92:0e:9c:77:11:zz", "92:0e:9c:77:11:1d8"] {
+        assert parsed_address(text) is .None
+    }
 }

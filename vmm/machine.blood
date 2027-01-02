@@ -17,8 +17,9 @@ linear struct Machine {
     calls: std.sync.Shared<Bell>
 }
 
+/// C functions. `arrived` gets each connection from the guest, and `stopped` is called once.
 @derive(Copy)
-struct Owner { context: u64, arrived: u64, stopped: u64 }
+pub struct Owner { pub arrived: std.ffi.CFn<i32>, pub stopped: std.ffi.CFn<i32> }
 
 struct Cpus {
     slots: Vec<Slot>

@@ -19,7 +19,9 @@ priv struct Machine { priv raw: u64 }
 priv enum Step { Stay, Arm, Ask, Part }
 
 priv extern service Adapter {
-    fn run(config: Configuration, mut life: Life, api: i32, stop: i32, home: [u8], host_ports: [u8]) -> bool = "sl_run"
+    @c_symbol("sl_arrived") fn arrived() -> std.ffi.CFn<i32>
+    @c_symbol("sl_stopped") fn stopped() -> std.ffi.CFn<i32>
+    fn run(mut life: Life, dialer: i32, api: i32, stop: i32, home: [u8], host_ports: [u8], mac: [u8]) -> bool = "sl_run"
     @objc("listen") fn listen(machine: Machine)
     @objc("part") fn part(machine: Machine)
     @objc("arm:") fn arm(machine: Machine, seconds: u32)

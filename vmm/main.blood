@@ -1,128 +1,73 @@
 namespace supalight.vmm
 
-@repr(C)
-struct Config {
-    cpus: u32
-    memory: u64
-    kernel: std.ffi.Ptr<u8>
-    command_line: std.ffi.Ptr<u8>
-    folder: std.ffi.Ptr<u8>
-    disks: std.ffi.Ptr<DiskConfig>
-    disk_count: u32
-    shares: std.ffi.Ptr<ShareConfig>
-    share_count: u32
-    mac: [u8; 6]
-    console: i32
-    listen_port: u32
-    context: u64
-    arrived: u64
-    stopped: u64
+pub struct Plan {
+    pub cpus: u32
+    pub memory: u64
+    pub kernel: str
+    pub command_line: str
+    pub disks: Vec<DiskPlan>
+    pub shares: Vec<SharePlan>
+    pub mac: [u8; 6]
+    pub console: i32
+    pub listen_port: u32
+    pub owner: Owner
 }
 
-@derive(Copy)
-@repr(C)
-struct DiskConfig { path: std.ffi.Ptr<u8>, writable: bool, full_sync: bool }
+pub struct SharePlan { pub tag: str, pub path: str }
 
-@derive(Copy)
-@repr(C)
-struct ShareConfig { tag: std.ffi.Ptr<u8>, path: std.ffi.Ptr<u8> }
+/// What `start` needs, for the program that calls it.
+pub bundle Own = { Mac, Hypervisor, Threads }
 
-/// A trap makes an exported function return 0, which means success here. So another one does the work, where it means failure.
-@export("sl_vmm_start")
-fn start_machine(config: Config) -> i32 {
-    provide { std.Unsafe, Callback, Mac, Threads } {
-        if Threads.build(config) { return 0 }
-        log("could not start ${trap_text()}")
-        1
-    }
-}
-
-/// Waits until the guest accepts a connection at `port`, and returns its descriptor, or -1 if the guest refuses.
-@export("sl_vmm_dial")
-fn dial_guest(port: u32) -> i32 { provide { Threads } { Threads.dial(port) - 1 } }
-
-/// One more than the descriptor, so that a trap is a refusal.
-@export("sl_vmm_call")
-fn call_guest(port: u32) -> i32 { provide { Mac } { (dial(port) ?? -1) + 1 } }
-
-@export("sl_vmm_build")
-fn build_machine(config: Config) -> bool {
-    provide { std.Unsafe, Mac, Hypervisor, Threads } {
-        let disks: Vec<DiskPlan> = []
-        for n in 0..config.disk_count.to_u64() {
-            let disk = config.disks.read_at(n)
-            disks.push(DiskPlan { path: text_at(disk.path), writable: disk.writable, full_sync: disk.full_sync })
-        }
-        let shares: Vec<SharePlan> = []
-        for n in 0..config.share_count.to_u64() {
-            let share = config.shares.read_at(n)
-            shares.push(SharePlan { tag: text_at(share.tag), path: text_at(share.path) })
-        }
-        try {
-            build(config, disks, shares)?
-            true
-        } catch {
-            e => {
-                log(e.what)
-                false
-            }
-        }
-    }
-}
-
-struct SharePlan { tag: str, path: str }
-
-priv fn build(config: Config, disks: [DiskPlan], shares: [SharePlan]) needs { Mac, Hypervisor, Threads } fails { Problem } {
-    if config.cpus == 0 { fail Problem { what: "a machine needs a CPU" } }
-    create_machine(RAM + config.memory)?
+/// Returns once the threads of the machine run, with what `sl_vmm_call` takes to reach the guest.
+pub fn start(plan: Plan) -> i32 needs { Mac, Hypervisor, Threads } fails { Problem } {
+    if plan.cpus == 0 { fail Problem { what: "a machine needs a CPU" } }
+    create_machine(RAM + plan.memory)?
     create_gic()?
-    let memory = Memory.new(config.memory)?
+    let memory = Memory.new(plan.memory)?
     let home = look_at(whole("/Users")) catch { e => fail problem("look at /Users", e.code) }
     let volumes = look_at(whole("/Volumes")) catch { e => fail problem("look at /Volumes", e.code) }
     let devices: Vec<Device> = [.Console, .Entropy, .Balloon, .Exchange, .Network]
-    let network = Network.new(4, config.mac)?
+    let network = Network.new(4, plan.mac)?
     let models: Vec<Model> = [console_model(), entropy_model(), balloon_model(), Exchange.model(), network.model()]
-    let exchange = Exchange.new(3, config.listen_port)?
-    let folders = Folders.new(home.device, volumes.file, disks.any { d => d.full_sync })?
+    let (exchange, dialer) = Exchange.new(3, plan.listen_port)?
+    let folders = Folders.new(home.device, volumes.file, plan.disks.any { d => d.full_sync })?
     let machine = Machine {
         memory
-        owner: Owner { context: config.context, arrived: config.arrived, stopped: config.stopped }
-        fate: std.sync.Shared.new(Fate.new(config.cpus)), cpus: std.sync.Shared.new(Cpus.new(config.cpus))
-        ports: Vec.new_linear<Port>(), devices: [], console: config.console, disks: Vec.new_linear<Disk>(), exchange, network
+        owner: plan.owner
+        fate: std.sync.Shared.new(Fate.new(plan.cpus)), cpus: std.sync.Shared.new(Cpus.new(plan.cpus))
+        ports: Vec.new_linear<Port>(), devices: [], console: plan.console, disks: Vec.new_linear<Disk>(), exchange, network
         shares: [], folders, crew: std.sync.Shared.new_mutex(Crew.new()), calls: std.sync.Shared.new(Bell.new())
     }
     defer keep(move machine)
-    for n in 0..disks.len() {
-        let disk = Disk.open(devices.len(), disks[n])?
+    for n in 0..plan.disks.len() {
+        let disk = Disk.open(devices.len(), plan.disks[n])?
         models.push(disk.model())
         devices.push(.Disk { n })
         machine.disks.push_linear(move disk)
     }
-    for share in shares {
+    for share in plan.shares {
         let facts = look_at(whole(share.path)) catch { e => fail problem("look at ${share.path}", e.code) }
         machine.shares.push(Share { slot: devices.len(), root: machine.folders.nodes.enter(facts, 0, b"", NEVER_FORGOTTEN) })
-        models.push(share_model(share.tag, config.cpus))
+        models.push(share_model(share.tag, plan.cpus))
         devices.push(.Share { n: machine.shares.len() - 1 })
     }
     for model in move models { machine.ports.push_linear(Port.new(memory, line_of(machine.ports.len()), move model)) }
     machine.devices = devices
 
-    let start = load(memory, text_at(config.kernel), text_at(config.command_line), config.cpus, machine.ports.len())?
+    let start = load(memory, plan.kernel, plan.command_line, plan.cpus, machine.ports.len())?
     let _ = machine.cpus.with { c => c.slots[0].start(start) }
     for n in 0..machine.disks.len() {
-        for worker in 0..if disks[n].writable { DISK_THREADS } else { 1 } { machine.begin(.Disk { n, worker })? }
+        for worker in 0..if plan.disks[n].writable { DISK_THREADS } else { 1 } { machine.begin(.Disk { n, worker })? }
     }
     machine.begin(.Exchange)?
     machine.begin(.Network)?
     machine.begin(.Keeper)?
-    for n in 0..config.cpus.to_u64() { machine.begin(.Cpu { n })? }
+    for n in 0..plan.cpus.to_u64() { machine.begin(.Cpu { n })? }
+    dialer
 }
+
+/// Waits until the guest accepts a connection at `port`. Returns one more than its descriptor, or 0 if the guest refuses, which is also what a trap returns.
+@export("sl_vmm_call")
+fn call_guest(dialer: i32, port: u32) -> i32 { provide { Mac } { (dial(dialer, port) ?? -1) + 1 } }
 
 priv const DISK_THREADS: u64 = 4
-
-priv fn text_at(place: std.ffi.Ptr<u8>) -> str needs { Mac } {
-    let size = Mac.length(place.raw())
-    let text = std.bytes.Bytes.zeroed(size)
-    read_bytes(Span { at: place.raw(), len: size }, mut text.slice_mut(0, size))
-    text.into_str_lossy()
-}

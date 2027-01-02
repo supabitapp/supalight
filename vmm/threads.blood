@@ -1,6 +1,6 @@
 namespace supalight.vmm
 
-shareable extern service Threads {
+pub shareable extern service Threads {
     fn attributes(mut attributes: Attributes) -> i32 = "pthread_attr_init"
     fn set_stack(mut attributes: Attributes, size: u64) -> i32 = "pthread_attr_setstacksize"
     fn create(mut thread: u64, attributes: Attributes, start: std.ffi.CFn<u64>, argument: u64) -> i32 = "pthread_create"
@@ -8,8 +8,6 @@ shareable extern service Threads {
     fn set_quality(class: u32, less: i32) -> i32 = "pthread_set_qos_class_self_np"
     @c_symbol("sl_vmm_thread") fn start() -> std.ffi.CFn<u64>
     fn work(job: u64) -> bool = "sl_vmm_work"
-    fn build(config: Config) -> bool = "sl_vmm_build"
-    fn dial(port: u32) -> i32 = "sl_vmm_call"
     fn symbol(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
 }
 
@@ -18,9 +16,9 @@ shareable extern service Threads {
 struct Attributes { words: [u64; 8] = [0; 8] }
 
 extern service Callback {
-    @indirect fn arrived(function: u64, context: u64, fd: i32)
+    @indirect fn arrived(function: u64, fd: i32)
     @indirect fn trap_text(function: u64) -> std.ffi.CStr
-    @indirect fn stopped(function: u64, context: u64, status: i32)
+    @indirect fn stopped(function: u64, status: i32)
 }
 
 linear struct Duty { machine: Machine, part: Part }
@@ -50,7 +48,7 @@ priv fn packed(move duty: Duty) -> u64 {
 
 /// A trap ends `sl_vmm_work` and nothing else, so this thread is left to end the machine.
 @export("sl_vmm_thread")
-fn start(number: u64) -> u64 {
+fn run_thread(number: u64) -> u64 {
     provide { std.Unsafe, Callback, Mac, Hypervisor, Threads } {
         let duty = std.hot.box_take<Duty>(number)
         if !Threads.work(packed(Duty { machine: duty.machine.share(), part: duty.part })) {
@@ -108,7 +106,7 @@ priv fn Machine.outlast(m: Machine) needs { Mac, Callback } {
 priv fn Machine.tell(m: Machine) needs { Callback } {
     let (first, status) = m.fate.with { f => (!f.told.swap(true, .SeqCst), f.status.load(.SeqCst)) }
     if !first { return }
-    Callback.stopped(m.owner.stopped, m.owner.context, status)
+    Callback.stopped(m.owner.stopped.raw(), status)
 }
 
 fn keep(move m: Machine) { let _ = packed(Duty { machine: move m, part: .Keeper }) }

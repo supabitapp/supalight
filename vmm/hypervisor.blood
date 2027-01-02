@@ -1,6 +1,6 @@
 namespace supalight.vmm
 
-shareable extern service Hypervisor {
+pub shareable extern service Hypervisor {
     fn create(config: u64) -> i32 = "hv_vm_create"
     fn config() -> u64 = "hv_vm_config_create"
     fn usual_address_bits(mut bits: u32) -> i32 = "hv_vm_config_get_default_ipa_size"
