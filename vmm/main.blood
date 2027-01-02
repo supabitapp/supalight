@@ -12,7 +12,6 @@ struct Config {
     shares: std.ffi.Ptr<ShareConfig>
     share_count: u32
     mac: [u8; 6]
-    network: i32
     console: i32
     listen_port: u32
     context: u64
@@ -45,10 +44,6 @@ fn dial_guest(port: u32) -> i32 { provide { Threads } { Threads.dial(port) - 1 }
 /// One more than the descriptor, so that a trap is a refusal.
 @export("sl_vmm_call")
 fn call_guest(port: u32) -> i32 { provide { Mac } { (dial(port) ?? -1) + 1 } }
-
-/// The host gives machines that export this no network, since they get their own.
-@export("sl_vmm_owns_network")
-fn owns_network() -> bool { true }
 
 @export("sl_vmm_build")
 fn build_machine(config: Config) -> bool {

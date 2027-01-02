@@ -179,7 +179,7 @@ def main():
             tempfile.TemporaryDirectory(prefix="durability-", dir=ROOT / ".build") as parent:
         engine = Engine(Path(state) / "vm", image)
         engine.start()
-        engine.docker("pull", "-q", image)
+        subprocess.run([ROOT / "test/pull", "linux/arm64", image], env=engine.env, check=True)
         faults(engine, parent)
         crashes(engine, parent, rounds)
 

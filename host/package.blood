@@ -2,7 +2,7 @@ Package {
     name: "supalight.vm"
     version: "0.2.1"
     entry: "supalight.vm.main"
-    deps: [Dep { name: "stream", allow_ffi: true }]
+    deps: [Dep { name: "stream", allow_ffi: true }, Dep { name: "supalight.vmm", allow_ffi: true }]
     ffi: Ffi {
         symbols: [
             "VZLinuxRosettaDirectoryShare",
@@ -36,7 +36,7 @@ Package {
             ]
             c_flags: ["-O2", "-std=c17", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"]
             include_dirs: ["."]
-            frameworks: ["CoreFoundation", "CoreServices", "Foundation", "vmnet"]
+            frameworks: ["CoreFoundation", "CoreServices", "Foundation"]
         }
     }
 }

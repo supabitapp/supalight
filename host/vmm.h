@@ -24,7 +24,6 @@ struct sl_vmm {
     const struct sl_vmm_share *shares;
     uint32_t share_count;
     uint8_t mac[6];
-    int network;
     int console;
     uint32_t listen_port;
     void *context;
@@ -32,6 +31,5 @@ struct sl_vmm {
     void (*stopped)(void *context, int status);
 };
 
-/* A backend that exports `sl_vmm_owns_network` talks to vmnet itself and gets -1 as `network`. */
-typedef int (*sl_vmm_start_fn)(const struct sl_vmm *vmm);
-typedef int (*sl_vmm_dial_fn)(uint32_t port);
+int sl_vmm_start(const struct sl_vmm *vmm);
+int sl_vmm_dial(uint32_t port);

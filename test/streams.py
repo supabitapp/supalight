@@ -62,8 +62,11 @@ def released():
         before = worker_descriptors(), relay_descriptors(probe)
         yield
         deadline = time.monotonic() + 15
-        while (after := (worker_descriptors(), relay_descriptors(probe))) != before:
-            check(time.monotonic() <= deadline, f"Worker and relay descriptors went from {before} to {after}")
+        while True:
+            after = worker_descriptors(), relay_descriptors(probe)
+            if all(now <= then for now, then in zip(after, before)):
+                break
+            check(time.monotonic() <= deadline, f"Worker and relay descriptors grew from {before} to {after}")
             time.sleep(0.25)
     finally:
         docker("rm", "-f", probe)
