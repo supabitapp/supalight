@@ -102,16 +102,13 @@ Each file open requires a request to macOS. Use a Docker volume for directories 
 
 ## Intel images
 
-Install Rosetta once and restart the engine when you can interrupt your containers. The last command prints `x86_64`.
+Images for Intel and AMD CPUs run without any setup. This prints `x86_64`.
 
 ```sh
-softwareupdate --install-rosetta
-supalight stop
-supalight start
 docker run --rm --platform linux/amd64 alpine uname -m
 ```
 
-Add `--device=supalight.dev/rosetta=cached` to reuse translated programs on disk. Only enable this for trusted images. All containers using this option share one cache.
+They are slower than images for ARM, so Docker picks the ARM version when there is one.
 
 ## Sleep and shutdown
 

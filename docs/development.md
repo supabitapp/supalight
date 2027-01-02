@@ -9,7 +9,7 @@ Supalight is three programs on the Mac, one Linux system and one package that bo
 | Part | Code | Job |
 | --- | --- | --- |
 | `supalight` | `*.blood` | The command line. It owns the instance folder, its locks and the data disk. `start` runs a copy of itself as a supervisor that holds `docker.sock` and runs the worker. |
-| `supalight-vm` | `host/` | The worker. It boots the VM through Apple's Virtualization framework and is the only program with the virtualization entitlement. `worker.blood` builds the VM configuration and `life.blood` decides when the VM listens, sleeps and stops. The Objective-C files hold Apple's objects, the sockets and the event loop. |
+| `supalight-vm` | `host/` | The worker. It boots the VM with [our own hypervisor](./hypervisor.md) in `vmm/` and is the only program with the hypervisor entitlement. `worker.blood` builds the VM configuration and `life.blood` decides when the VM listens, sleeps and stops. The Objective-C files hold Apple's objects, the sockets and the event loop. |
 | Guest | `guest/` | The Linux system: our kernel build, two kernel modules (`flow.c`, `refresh.c`), an Alpine image with Alpine's own `dockerd`, shell scripts for boot and shutdown, and one Blood program installed as `/sbin/network`. |
 | `stream` | `stream/` | A Blood package that carries one Docker API connection over a virtio socket. The worker and the guest program both build it in. |
 | `Supalight.app` | `app/` | The window, on Blood's UI toolkit. It talks to `docker.sock` like any other Docker client and carries the engine in `Contents/Resources/engine`. |
@@ -136,7 +136,7 @@ Before each commit, hk runs the lint checks that match the staged files. Before 
 | `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM. Exercises Compose logs, image inspection, container creation, a loopback HTTP request, network changes, cleanup, volume browsing and saved settings across engine restarts. |
 | `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
 
-`test/smoke` starts the VM, runs a few checks inline and then one Python file per area: `streams.py`, `network.py`, `datagrams.py`, `crowd.py`, `routes.py`, `binds.py`, `engine.py`, `settings.py`, `share.py` and `idle.py`. The Intel image checks need [Rosetta](usage.md#intel-images). `SUPALIGHT_BIN` points the suite at another build:
+`test/smoke` starts the VM, runs a few checks inline and then one Python file per area: `streams.py`, `network.py`, `datagrams.py`, `crowd.py`, `routes.py`, `binds.py`, `engine.py`, `settings.py`, `share.py` and `idle.py`. `SUPALIGHT_BIN` points the suite at another build:
 
 ```sh
 SUPALIGHT_BIN=$PWD/.build/Supalight.app/Contents/Resources/engine/supalight ./test/smoke
