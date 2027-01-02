@@ -1,6 +1,6 @@
 Package {
     name: "supalight.vm"
-    version: "0.2.1"
+    version: "0.3.0"
     entry: "supalight.vm.main"
     deps: [Dep { name: "supalight.vmm", allow_ffi: true }]
     ffi: Ffi {
