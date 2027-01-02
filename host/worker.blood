@@ -81,7 +81,9 @@ priv fn network_address(path: str) -> [u8; 6] needs { std.sys.Fs, std.sys.Random
 priv fn work(args: [str]) -> u8 needs { Adapter, supalight.vmm.Own, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     let .Some(settings) = settings(args) else { return 2 }
     std.sys.Process.ignore_sigpipe()
-    let guest = std.path.join(std.path.parent(std.sys.Process.self_path() ?? "") ?? "", "guest")
+    let programs = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
+    let guest = std.path.join(programs, "guest")
+    let graphics = try std.sys.Fs.resolve(std.path.join(programs, "graphics"))
     let life = Life.new(settings.idle)
     let dialer = try {
         supalight.vmm.start(supalight.vmm.Plan {
@@ -92,6 +94,7 @@ priv fn work(args: [str]) -> u8 needs { Adapter, supalight.vmm.Own, std.sys.Fs, 
                 supalight.vmm.DiskPlan { path: "${settings.home}/data.raw", writable: true, full_sync: settings.full_sync }
             ]
             shares: [supalight.vmm.SharePlan { tag: tag.clone(), path: "/$tag" } for tag in SHARED]
+            card: if graphics is .Ok(folder) { .Some(supalight.vmm.CardPlan { folder }) } else { .None }
             mac: network_address("${settings.home}/mac-address")?, console: 1, listen_port: CALLS_FROM_GUEST
             owner: supalight.vmm.Owner { arrived: Adapter.arrived(), left: Adapter.left(), stopped: Adapter.stopped() }
         })?

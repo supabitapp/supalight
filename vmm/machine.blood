@@ -12,6 +12,7 @@ linear struct Machine {
     exchange: Exchange
     network: Network
     shares: Vec<Share>
+    cards: Vec<Card>
     folders: Folders
     crew: std.sync.Shared<std.sync.Mutex<Crew>>
     calls: std.sync.Shared<Bell>
@@ -38,10 +39,10 @@ const FAILED: i32 = 1
 const RESTARTED: i32 = 3
 
 @derive(Copy)
-enum Device { Console, Entropy, Balloon, Exchange, Network, Disk { n: u64 }, Share { n: u64 } }
+enum Device { Console, Entropy, Balloon, Exchange, Network, Disk { n: u64 }, Share { n: u64 }, Card }
 
 @derive(Copy, Show)
-enum Part { Cpu { n: u64 }, Disk { n: u64, worker: u64 }, Exchange, Network, Clerk, Keeper }
+enum Part { Cpu { n: u64 }, Disk { n: u64, worker: u64 }, Exchange, Network, Card, Clerk, Keeper }
 
 fn Cpus.new(count: u32) -> Cpus {
     let slots: Vec<Slot> = []
@@ -63,7 +64,7 @@ fn Machine.share(m: Machine) -> Machine {
     for n in 0..m.disks.len() { disks.push_linear(m.disks[n].share()) }
     Machine {
         memory: m.memory, owner: m.owner, fate: m.fate.share(), cpus: m.cpus.share(), ports: move ports
-        devices: m.devices.clone(), console: m.console, disks: move disks, exchange: m.exchange, network: m.network, shares: m.shares.clone()
+        devices: m.devices.clone(), console: m.console, disks: move disks, exchange: m.exchange, network: m.network, shares: m.shares.clone(), cards: m.cards.clone()
         folders: m.folders.share(), crew: m.crew.share(), calls: m.calls.share()
     }
 }
@@ -104,6 +105,7 @@ priv fn Machine.kick(m: Machine, slot: u64, queue: u64, mut desk: Desk) needs { 
         .Exchange => m.exchange.watch.wake()
         .Network => m.network.watch.wake()
         .Share { n } => m.answer_share(m.shares[n], queue, mut desk)?
+        .Card => m.cards[0].watch.wake()
     }
 }
 
@@ -111,6 +113,7 @@ priv fn Machine.settle(m: Machine, slot: u64) needs { Mac } {
     match m.devices[slot] {
         .Disk { n } => while m.disks[n].is_busy() && !m.is_stopping() { let _ = Mac.sleep(100) }
         .Exchange => m.exchange.watch.wake()
+        .Card => m.cards[0].watch.wake()
         .Console | .Entropy | .Balloon | .Network | .Share { .. } => {}
     }
 }

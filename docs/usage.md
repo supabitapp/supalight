@@ -100,6 +100,28 @@ File watchers usually see edits within two seconds, except while a container hol
 
 Each file open requires a request to macOS. Use a Docker volume for directories with many small files such as `node_modules`.
 
+## GPU
+
+Containers can use the Mac's GPU through Vulkan. Ask for it with `--gpus all`, or with `--device /dev/dri`:
+
+```sh
+docker run --rm --gpus all debian:trixie sh -c 'apt-get update -qq && apt-get install -y -qq mesa-vulkan-drivers vulkan-tools && vulkaninfo --summary'
+```
+
+In a Compose file:
+
+```yaml
+services:
+  model:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities: [gpu]
+```
+
+The image needs Mesa's Vulkan driver: `mesa-vulkan-drivers` on Debian 13, Ubuntu 22.04 and later, `mesa-vulkan-virtio` on Alpine 3.24 and later. Mesa in Debian 12 is too old. Programs with a Vulkan backend work, such as llama.cpp. Programs that need CUDA do not, and PyTorch has no Vulkan backend on Linux.
+
 ## Intel images
 
 Images for Intel and AMD CPUs run without any setup. This prints `x86_64`.

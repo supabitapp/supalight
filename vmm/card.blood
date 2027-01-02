@@ -1,0 +1,101 @@
+namespace supalight.vmm
+
+/// A graphics card without a screen. Containers use it through Vulkan, with Mesa's driver "Venus".
+///
+/// Each program in the guest that opens the card gets a process of its own on the Mac, which does the work. The two talk through memory
+/// that they share, and this device only introduces them.
+struct Card {
+    slot: u64
+    window: Span
+    watch: Watch
+    /// How to start the program that starts the others.
+    program: Vec<str>
+    /// What Mesa asks about that program.
+    abilities: std.bytes.Bytes
+}
+
+/// A folder with `virgl_render_server`, `libMoltenVK.dylib` and `abilities`.
+pub struct CardPlan { pub folder: str }
+
+priv const GRAPHICS_DEVICE: u32 = 16
+priv const RENDERS_3D: u64 = 1
+priv const NAMES: u64 = 1 << 2
+priv const BLOBS: u64 = 1 << 3
+priv const CONTEXT_KINDS: u64 = 1 << 4
+priv const GIB: u64 = 1 << 30
+priv const WINDOW_MAX: u64 = 64 << 30
+/// How long the renderer stays after the last program closed the card.
+priv const REST: u64 = 10000000000
+
+/// Containers can send the renderer anything, so it can read its own folder and nothing of the user's, cannot reach the network, and
+/// writes only to a cache for what Metal compiled.
+priv const RULES: str = r##"(version 1)
+(deny default)
+(import "system.sb")
+(deny network*)
+(allow process-fork)
+(allow process-exec (literal (param "PROGRAM")))
+(allow file-read* (subpath (param "FOLDER")))
+(allow file-read-metadata (regex #"^/private/var/folders(/[^/]+(/[^/]+(/[CT])?)?)?$"))
+(allow file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/[CT]/supalight-graphics(/|$)"))
+(allow file-issue-extension (require-all (extension-class "com.apple.app-sandbox.read") (subpath (param "FOLDER"))))
+(allow file-issue-extension (require-all (extension-class "com.apple.app-sandbox.read-write") (regex #"^/private/var/folders/[^/]+/[^/]+/[CT]/supalight-graphics(/|$)")))
+(allow signal (target same-sandbox))
+(allow ipc-posix-shm*)
+(allow iokit-open (iokit-user-client-class "IOSurfaceRootUserClient") (iokit-user-client-class "IOGPUDeviceUserClient"))
+(allow mach-lookup (global-name "com.apple.MTLCompilerService"))
+(allow user-preference-read (preference-domain "kCFPreferencesAnyApplication"))
+"##
+
+fn card_window(memory: u64) -> Span needs { Hypervisor } {
+    let bits: u32 = 0
+    let _ = Hypervisor.most_address_bits(mut bits)
+    let at = (RAM + memory + GIB - 1) / GIB * GIB
+    Span { at, len: std.num.min(WINDOW_MAX, (1 << bits.to_u64()).saturating_sub(at)) }
+}
+
+fn Card.new(slot: u64, plan: CardPlan, window: Span) -> Card needs { Mac } fails { Problem } {
+    let program = "${plan.folder}/virgl_render_server"
+    let path = "${plan.folder}/abilities"
+    let fd = Mac.open(HERE, ended(path).view_of(), O_RDONLY | O_CLOEXEC, 0, 0, 0, 0, 0, 0) catch { e => fail problem("open $path", e.code) }
+    let abilities: [u8; 4096] = [0; 4096]
+    let size = bytes_moved(try Mac.read(fd, mut abilities)) ?? 0
+    let _ = Mac.close(fd)
+    Card {
+        slot, window, watch: Watch.new()?, abilities: std.bytes.Bytes.from_vec(abilities[0..size].to_vec())
+        program: [
+            "/usr/bin/env", "-i", "DIRHELPER_USER_DIR_SUFFIX=supalight-graphics", "MVK_CONFIG_LOG_LEVEL=1", "VIRGL_LOG_LEVEL=error", "/usr/bin/sandbox-exec", "-p", RULES, "-D", "PROGRAM=$program"
+            "-D", "FOLDER=${plan.folder}", program.clone(), "--socket-fd", "3"
+        ]
+    }
+}
+
+fn Card.model(c: Card) -> Model {
+    let config = std.bytes.Bytes.zeroed(16)
+    config.put_u32_le(12, 1)
+    Model { kind: GRAPHICS_DEVICE, features: RENDERS_3D | NAMES | BLOBS | CONTEXT_KINDS, queues: 2, window: c.window, config }
+}
+
+fn Card.serve(card: Card, port: Port) needs { Mac, Hypervisor, Programs } {
+    let renders = Renders.new(card)
+    let chain = Chain {}
+    let news: Vec<News> = []
+    let epoch: u64 = 0
+    while true {
+        card.watch.wait(mut news, if renders.is_empty() || renders.has_contexts() { FOREVER } else { REST })
+        if news.is_empty() && !renders.has_contexts() { renders.close() }
+        let wanted = port.queues[0].with_mutex { mut q =>
+            if q.epoch != epoch {
+                epoch = q.epoch
+                renders.close()
+            }
+            for n in news { renders.hear(n.token, mut q) }
+            loop {
+                while q.pop(mut chain) { renders.obey(mut chain, mut q) }
+                if !q.listen_and_recheck() { break }
+            }
+            q.should_interrupt()
+        }
+        if wanted { port.interrupt() }
+    }
+}

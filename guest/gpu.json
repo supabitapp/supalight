@@ -1,0 +1,9 @@
+{
+    "cdiVersion": "0.6.0",
+    "kind": "amd.com/gpu",
+    "devices": [
+        {"name": "all", "containerEdits": {"deviceNodes": [{"path": "/dev/dri/card0"}, {"path": "/dev/dri/renderD128"}]}},
+        {"name": "0", "containerEdits": {"deviceNodes": [{"path": "/dev/dri/card0"}, {"path": "/dev/dri/renderD128"}]}}
+    ],
+    "containerEdits": {"env": ["VK_LOADER_DRIVERS_DISABLE=*asahi*"]}
+}

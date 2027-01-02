@@ -7,6 +7,7 @@ pub struct Plan {
     pub command_line: str
     pub disks: Vec<DiskPlan>
     pub shares: Vec<SharePlan>
+    pub card: Option<CardPlan>
     pub mac: [u8; 6]
     pub console: i32
     pub listen_port: u32
@@ -21,7 +22,8 @@ pub bundle Own = { Mac, Hypervisor, Threads }
 /// Returns once the threads of the machine run, with what `sl_vmm_call` takes to reach the guest.
 pub fn start(plan: Plan) -> i32 needs { Mac, Hypervisor, Threads } fails { Problem } {
     if plan.cpus == 0 { fail Problem { what: "a machine needs a CPU" } }
-    create_machine(RAM + plan.memory)?
+    let window = card_window(plan.memory)
+    create_machine(if plan.card is .Some(_) { window.at + window.len } else { RAM + plan.memory })?
     create_gic()?
     let memory = Memory.new(plan.memory)?
     let home = look_at(whole("/Users")) catch { e => fail problem("look at /Users", e.code) }
@@ -36,7 +38,7 @@ pub fn start(plan: Plan) -> i32 needs { Mac, Hypervisor, Threads } fails { Probl
         owner: plan.owner
         fate: std.sync.Shared.new(Fate.new(plan.cpus)), cpus: std.sync.Shared.new(Cpus.new(plan.cpus))
         ports: Vec.new_linear<Port>(), devices: [], console: plan.console, disks: Vec.new_linear<Disk>(), exchange, network
-        shares: [], folders, crew: std.sync.Shared.new_mutex(Crew.new()), calls: std.sync.Shared.new(Bell.new())
+        shares: [], cards: [], folders, crew: std.sync.Shared.new_mutex(Crew.new()), calls: std.sync.Shared.new(Bell.new())
     }
     defer keep(move machine)
     for n in 0..plan.disks.len() {
@@ -51,6 +53,11 @@ pub fn start(plan: Plan) -> i32 needs { Mac, Hypervisor, Threads } fails { Probl
         models.push(share_model(share.tag, plan.cpus))
         devices.push(.Share { n: machine.shares.len() - 1 })
     }
+    if plan.card is .Some(card) {
+        machine.cards.push(Card.new(devices.len(), card, window)?)
+        models.push(machine.cards[0].model())
+        devices.push(.Card)
+    }
     for model in move models { machine.ports.push_linear(Port.new(memory, line_of(machine.ports.len()), move model)) }
     machine.devices = devices
 
@@ -62,6 +69,7 @@ pub fn start(plan: Plan) -> i32 needs { Mac, Hypervisor, Threads } fails { Probl
     machine.begin(.Exchange)?
     machine.begin(.Network)?
     machine.begin(.Keeper)?
+    if plan.card is .Some(_) { machine.begin(.Card)? }
     for n in 0..plan.cpus.to_u64() { machine.begin(.Cpu { n })? }
     dialer
 }

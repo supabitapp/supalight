@@ -67,7 +67,7 @@ fn run_thread(number: u64) -> u64 {
 
 @export("sl_vmm_work")
 fn work(number: u64) -> bool {
-    provide { std.Unsafe, Callback, Mac, Hypervisor, Vmnet, Threads } {
+    provide { std.Unsafe, Callback, Mac, Hypervisor, Vmnet, Threads, Programs } {
         let duty = std.hot.box_take<Duty>(number)
         let _ = Threads.set_quality(USER_INTERACTIVE, 0)
         if (try duty.machine.run(duty.part)) is .Err(e) {
@@ -79,7 +79,7 @@ fn work(number: u64) -> bool {
     }
 }
 
-priv fn Machine.run(m: Machine, part: Part) needs { Mac, Hypervisor, Threads, Callback, Vmnet } fails { Problem } {
+priv fn Machine.run(m: Machine, part: Part) needs { Mac, Hypervisor, Threads, Callback, Vmnet, Programs } fails { Problem } {
     match part {
         .Cpu { n } => m.run_cpu(n)?
         .Disk { n, .. } => m.disks[n].serve(m.ports[m.disks[n].slot])
@@ -87,6 +87,7 @@ priv fn Machine.run(m: Machine, part: Part) needs { Mac, Hypervisor, Threads, Ca
         .Keeper => m.folders.look_after()?
         .Network => m.network.serve(m.ports[m.network.slot])?
         .Exchange => m.exchange.serve(m.ports[m.exchange.slot], m.owner)?
+        .Card => m.cards[0].serve(m.ports[m.cards[0].slot])
     }
 }
 

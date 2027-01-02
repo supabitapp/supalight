@@ -23,6 +23,7 @@ A process has one VM, and the process ends with it.
 | Exchange | 1 | Connections between the Mac and the guest |
 | Network | 1 | Packets to and from macOS |
 | Keeper | 1 | Closes files that nobody uses and follows drives as they come and go |
+| Card | 1 | Starts and ends the processes that use the Mac's GPU for containers |
 | Clerk | 0 to 128 | File requests that can wait for long, such as on a network drive |
 
 Each thread has its own `Machine`, a set of handles to shared state. Every queue, device and group of files has a lock of its own. Guest memory has none, so a value from the guest is copied once and only the copy is checked.
@@ -44,6 +45,27 @@ A change reaches the Mac before the container is told that it is done.
 Files on the main disk are opened by their number through `/.vol`, so a file that the Mac moves is still found. The server keeps a file open for as long as the guest has it open. A program can therefore go on with a file that the Mac deletes or replaces.
 
 `chown` and rights that macOS cannot express are kept in the extended attribute `app.supalight.owner`.
+
+## GPU
+
+Linux sees a virtio graphics card without a screen (`vmm/card.blood`, `vmm/renders.blood`). Containers use it through Vulkan with Mesa's driver "Venus", which sends Vulkan calls to the Mac instead of to hardware.
+
+The hypervisor does no graphics work. `virgl_render_server` from virglrenderer runs each program's calls on MoltenVK, which runs them on Metal. `graphics/build` builds the first and fetches the second at fixed versions. Each program in the guest that opens the card gets a process of its own on the Mac. The two talk through memory that they share, which the guest finds at addresses above its own memory. So the card's thread is only busy while a program starts, ends or asks for memory.
+
+Containers can send a renderer anything. Each one runs in a sandbox that lets it read its own folder, use the GPU and write to a cache for compiled shaders, and nothing else. The hypervisor checks every number that a renderer or the guest sends, and waits at most 10 seconds for an answer. The renderers end 10 seconds after the last program closes the card.
+
+On an M5 Max, llama.cpp with Qwen2.5 3B (Q4_0) gave these tokens per second on January 2, 2027:
+
+| Where | Reading a prompt | Writing |
+| --- | --- | --- |
+| Container, GPU | 2,226 | 153 |
+| Container, 18 CPUs | 509 | 74 |
+| Mac, Metal without tensor units | 2,440 | 208 |
+| Mac, Metal | 6,733 | 209 |
+
+Vulkan has no access to the tensor units in the GPU of an M5. CUDA cannot work, because it needs NVIDIA's hardware.
+
+`guest/graphics-in-mac-pages.patch` makes Linux hand out the card's memory in pieces of 16 KiB, the size of a page on the Mac.
 
 ## Intel images
 

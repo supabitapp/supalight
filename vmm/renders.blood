@@ -1,0 +1,487 @@
+namespace supalight.vmm
+
+struct Renders {
+    program: Vec<str>
+    abilities: std.bytes.Bytes
+    window: Span
+    watch: Watch
+    starter: i32
+    contexts: Vec<Render>
+    pieces: Vec<Piece>
+    places: Map<u32, u64>
+    names: u64
+    head: std.bytes.Bytes
+    body: std.bytes.Bytes
+    words: std.bytes.Bytes
+}
+
+struct Render {
+    id: u32
+    socket: i32
+    board: Board
+    progress: i32
+    asked: Vec<u32>
+    waiting: Vec<Fence>
+}
+
+struct Fence {
+    ring: u64
+    number: u32
+    chain: u16
+    writable: Vec<Span>
+    answer: std.bytes.Bytes
+}
+
+struct Piece {
+    id: u32
+    file: i32
+    size: u64
+    caching: u32
+    users: Vec<u32>
+    shown: bool
+    at: u64
+    host: u64
+}
+
+enum CardReply {
+    Done
+    Told { kind: u32, content: std.bytes.Bytes }
+    Failed { kind: u32 }
+}
+
+const RENDER_PATIENCE: u64 = 10000000000
+
+const RINGS: u64 = 64
+
+const VENUS: u32 = 4
+
+const COMMAND_HEAD: u64 = 24
+const WITH_FENCE: u32 = 1
+const WITH_RING: u32 = 2
+
+const FREE_PIECE: u32 = 0x102
+const ASK_ABOUT_KIND: u32 = 0x108
+const ASK_ABILITIES: u32 = 0x109
+const NAME_PIECE: u32 = 0x10b
+const MAKE_BLOB: u32 = 0x10c
+const OPEN_CONTEXT: u32 = 0x200
+const CLOSE_CONTEXT: u32 = 0x201
+const ATTACH: u32 = 0x202
+const DETACH: u32 = 0x203
+const SUBMIT: u32 = 0x207
+const SHOW_BLOB: u32 = 0x208
+const HIDE_BLOB: u32 = 0x209
+
+const CARD_OK: u32 = 0x1100
+const OK_KIND: u32 = 0x1102
+const OK_ABILITIES: u32 = 0x1103
+const OK_NAMED: u32 = 0x1105
+const OK_SHOWN: u32 = 0x1106
+const CARD_FAILED: u32 = 0x1200
+const CARD_NO_MEMORY: u32 = 0x1201
+const NO_SUCH_PIECE: u32 = 0x1203
+const NO_SUCH_CONTEXT: u32 = 0x1204
+const CARD_WRONG: u32 = 0x1205
+
+const MEMORY_OF_HOST: u32 = 2
+const SUBMIT_MAX: u64 = 16777216
+
+fn Renders.new(card: Card) -> Renders {
+    Renders {
+        program: card.program.clone(), abilities: card.abilities.clone(), window: card.window, watch: card.watch, starter: NO_FILE, contexts: [], pieces: [], places: Map.new(), names: 0
+        head: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), words: std.bytes.Bytes.new()
+    }
+}
+
+fn Renders.has_contexts(d: Renders) -> bool { !d.contexts.is_empty() }
+
+fn Renders.is_empty(d: Renders) -> bool { d.contexts.is_empty() && d.starter == NO_FILE }
+
+fn Renders.close(mut d: Renders) needs { Mac, Hypervisor } {
+    while !d.contexts.is_empty() {
+        d.end_process(0)
+        d.forget_context(0)
+    }
+    while !d.pieces.is_empty() { d.free_piece(0) }
+    d.close_starter()
+}
+
+priv fn Renders.close_starter(mut d: Renders) needs { Mac, Hypervisor } {
+    if d.starter != NO_FILE { close_file(d.starter) }
+    d.starter = NO_FILE
+}
+
+fn Renders.hear(mut d: Renders, token: u64, mut queue: Queue) needs { Mac, Hypervisor } {
+    if token == WOKEN { return }
+    let c = d.context_at((token >> 1).to_u32()) ?? return
+    if token & 1 == OF_PROGRESS {
+        empty_pipe(d.contexts[c].progress)
+        d.return_finished(c, mut queue)
+    } else {
+        d.lose_process(c, mut queue)
+    }
+}
+
+const NOWHERE: u64 = 18446744073709551615
+const OF_PROGRESS: u64 = 0
+const OF_RENDER: u64 = 1
+
+fn Renders.context_at(d: Renders, id: u32) -> Option<u64> {
+    for i in 0..d.contexts.len() {
+        if d.contexts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Renders.living_at(d: Renders, id: u32) -> Option<u64> {
+    let c = d.context_at(id) ?? return .None
+    if d.contexts[c].socket == NO_FILE { .None } else { .Some(c) }
+}
+
+fn render_token(id: u32, of: u64) -> u64 { id.to_u64() << 1 | of }
+
+fn Renders.obey(mut d: Renders, mut chain: Chain, mut queue: Queue) needs { Mac, Hypervisor, Programs } {
+    if !take_whole(mut chain.readable, mut d.head, COMMAND_HEAD) { return queue.push(chain.head, 0) }
+    let kind = d.word(0)
+    let flags = d.word(4)
+    let id = d.word(16)
+    let ring = d.head.byte(20).to_u64()
+    d.words.clear()
+    let outcome = d.carry_out(kind, id, mut chain, mut queue)
+    let waits = outcome is .Done && flags & WITH_FENCE != 0 && flags & WITH_RING != 0
+    let number: u32 = 0
+    let c = d.living_at(id) ?? NOWHERE
+    if c != NOWHERE {
+        if waits { number = d.ask_for_fence(c, ring) }
+        if !d.words.is_empty() && !d.speak(c) {
+            d.lose_process(c, mut queue)
+            number = 0
+        }
+    }
+    let answer = std.bytes.Bytes.new()
+    answer.push_u32_le(match outcome {
+        .Done => CARD_OK
+        .Told { kind, .. } => kind
+        .Failed { kind } => kind
+    })
+    answer.push_u32_le(flags & (WITH_FENCE | WITH_RING))
+    answer.push_bytes(d.head.view_range(8, COMMAND_HEAD))
+    if outcome is .Told { content, .. } { answer.push_bytes(content.view_of()) }
+    if number != 0 {
+        d.contexts[c].waiting.push(Fence { ring, number, chain: chain.head, writable: chain.writable.clone(), answer: move answer })
+        d.return_finished(c, mut queue)
+    } else {
+        hand_back(mut queue, chain.head, chain.writable, answer)
+    }
+}
+
+priv fn hand_back(mut queue: Queue, chain: u16, writable: Vec<Span>, answer: std.bytes.Bytes) needs { Mac } {
+    queue.push(chain, if fill_front(writable, answer.view_of()) == answer.len() { answer.len() } else { 0 })
+}
+
+priv fn Renders.word(d: Renders, at: u64) -> u32 { std.bytes.load_u32_le(d.head.view_of(), at) }
+priv fn Renders.part(d: Renders, at: u64) -> u32 { std.bytes.load_u32_le(d.body.view_of(), at) }
+priv fn Renders.wide_part(d: Renders, at: u64) -> u64 { std.bytes.load_u64_le(d.body.view_of(), at) }
+
+priv fn Renders.carry_out(mut d: Renders, kind: u32, id: u32, mut chain: Chain, mut queue: Queue) -> CardReply needs { Mac, Hypervisor, Programs }
+{
+    let size: u64 = match kind {
+        MAKE_BLOB => 32
+        OPEN_CONTEXT => 72
+        SHOW_BLOB => 16
+        CLOSE_CONTEXT => 0
+        FREE_PIECE | ASK_ABOUT_KIND | ASK_ABILITIES | NAME_PIECE | ATTACH | DETACH | SUBMIT | HIDE_BLOB => 8
+        _ => return .Failed { kind: CARD_FAILED }
+    }
+    if !take_whole(mut chain.readable, mut d.body, size) { return .Failed { kind: CARD_WRONG } }
+    match kind {
+        ASK_ABOUT_KIND => d.describe_kind()
+        ASK_ABILITIES => if d.part(0) == VENUS { .Told { kind: OK_ABILITIES, content: d.abilities.clone() } } else { .Failed { kind: CARD_WRONG } }
+        OPEN_CONTEXT => d.open_context(id)
+        CLOSE_CONTEXT => d.close_context(id, mut queue)
+        MAKE_BLOB => d.make_blob(id, mut queue)
+        NAME_PIECE => d.name_piece(d.part(0))
+        SHOW_BLOB => d.show_blob(d.part(0), d.wide_part(8))
+        HIDE_BLOB => d.hide_blob(d.part(0))
+        FREE_PIECE => {
+            d.free_piece(d.places.lookup(d.part(0)) ?? return .Failed { kind: NO_SUCH_PIECE })
+            .Done
+        }
+        ATTACH => d.attach(id, d.part(0), mut queue)
+        DETACH => d.detach(id, d.part(0))
+        _ => d.submit(id, mut chain)
+    }
+}
+
+priv fn Renders.describe_kind(d: Renders) -> CardReply {
+    if d.part(0) != 0 { return .Failed { kind: CARD_WRONG } }
+    let content = std.bytes.Bytes.new()
+    content.push_u32_le(VENUS)
+    content.push_u32_le(0)
+    content.push_u32_le(d.abilities.len().to_u32())
+    content.push_u32_le(0)
+    .Told { kind: OK_KIND, content }
+}
+
+priv fn Renders.open_context(mut d: Renders, id: u32) -> CardReply needs { Mac, Hypervisor, Programs } {
+    if id == 0 || id > std.u32.MAX / 2 || d.context_at(id) is .Some(_) { return .Failed { kind: NO_SUCH_CONTEXT } }
+    if d.part(4) & 0xff != VENUS { return .Failed { kind: CARD_WRONG } }
+    let had_starter = d.starter != NO_FILE
+    let got = try d.start_process(id)
+    if got is .Err(_) && had_starter { got = try d.start_process(id) }
+    match got {
+        .Ok(c) => {
+            d.contexts.push(c)
+            .Done
+        }
+        .Err(_) => .Failed { kind: CARD_NO_MEMORY }
+    }
+}
+
+priv fn Renders.start_process(mut d: Renders, id: u32) -> Render needs { Mac, Hypervisor, Programs } fails { std.os.Errno } {
+    let got = try d.ask_starter(id)
+    let socket = match got {
+        .Ok(s) => s
+        .Err(e) => {
+            d.close_starter()
+            fail e
+        }
+    }
+    errdefer close_file(socket)
+    let board = new_board(RINGS)?
+    errdefer close_board(board)
+    let .Some(pipe) = open_pair(SOCK_STREAM) else { fail errno(std.os.EMFILE) }
+    let (progress, report) = (pipe.ours, pipe.theirs)
+    defer close_file(report)
+    errdefer close_file(progress)
+    d.words.clear()
+    begin_context(mut d.words, VENUS, RINGS * 4)
+    let told = try tell(socket, d.words.view_of(), [board.fd, report], RENDER_PATIENCE)
+    d.words.clear()
+    told?
+    try {
+        d.watch.input(progress, render_token(id, OF_PROGRESS))?
+        d.watch.input(socket, render_token(id, OF_RENDER))?
+    } catch { _ => fail errno(std.os.EMFILE) }
+    Render { id, socket, board, progress, asked: Vec.filled(RINGS, 0u32), waiting: [] }
+}
+
+priv fn Renders.ask_starter(mut d: Renders, id: u32) -> i32 needs { Mac, Hypervisor, Programs } fails { std.os.Errno } {
+    d.words.clear()
+    if d.starter == NO_FILE {
+        d.starter = start_apart(d.program)?
+        begin_starter(mut d.words)
+    }
+    start_context(mut d.words, id)
+    let answer: [u8; 5] = [0; 5]
+    let file = NO_FILE
+    let went = try {
+        tell(d.starter, d.words.view_of(), [], RENDER_PATIENCE)?
+        file = hear(d.starter, mut answer, RENDER_PATIENCE)?
+    }
+    d.words.clear()
+    went?
+    if answer[4] != 1 || file == NO_FILE {
+        if file != NO_FILE { close_file(file) }
+        fail errno(std.os.ECONNREFUSED)
+    }
+    file
+}
+
+priv fn Renders.close_context(mut d: Renders, id: u32, mut queue: Queue) -> CardReply needs { Mac, Hypervisor } {
+    let c = d.context_at(id) ?? return .Failed { kind: NO_SUCH_CONTEXT }
+    d.lose_process(c, mut queue)
+    d.forget_context(c)
+    .Done
+}
+
+priv fn Renders.lose_process(mut d: Renders, c: u64, mut queue: Queue) needs { Mac, Hypervisor } {
+    d.end_process(c)
+    let waiting: Vec<Fence> = std.mem.take(mut d.contexts[c].waiting)
+    for w in waiting { hand_back(mut queue, w.chain, w.writable, w.answer) }
+}
+
+priv fn Renders.end_process(mut d: Renders, c: u64) needs { Mac, Hypervisor } {
+    if d.contexts[c].socket == NO_FILE { return }
+    close_file(d.contexts[c].socket)
+    d.contexts[c].socket = NO_FILE
+    if d.starter == NO_FILE { return }
+    let words = std.bytes.Bytes.new()
+    end_context(mut words, d.contexts[c].id)
+    if (try tell(d.starter, words.view_of(), [], RENDER_PATIENCE)) is .Err(_) { d.close_starter() }
+}
+
+priv fn Renders.forget_context(mut d: Renders, c: u64) needs { Mac, Hypervisor } {
+    let id = d.contexts[c].id
+    close_board(d.contexts[c].board)
+    close_file(d.contexts[c].progress)
+    let _ = (try d.contexts.remove(c)).ok()
+    for p in 0..d.pieces.len() { d.no_longer_uses(id, p) }
+}
+
+priv fn Renders.uses(d: Renders, id: u32, p: u64) -> bool { d.pieces[p].users.contains(id) }
+
+priv fn Renders.no_longer_uses(mut d: Renders, id: u32, p: u64) {
+    let left: Vec<u32> = []
+    for u in d.pieces[p].users { if u != id { left.push(u) } }
+    d.pieces[p].users = left
+}
+
+priv fn Renders.speak(d: Renders, c: u64) -> bool needs { Mac, Hypervisor } {
+    (try tell(d.contexts[c].socket, d.words.view_of(), [], RENDER_PATIENCE)) is .Ok(_)
+}
+
+priv fn Renders.make_blob(mut d: Renders, id: u32, mut queue: Queue) -> CardReply needs { Mac, Hypervisor } {
+    let piece = d.part(0)
+    let size = d.wide_part(24)
+    let c = d.living_at(id) ?? return .Failed { kind: NO_SUCH_CONTEXT }
+    if piece == 0 || d.places.contains(piece) { return .Failed { kind: NO_SUCH_PIECE } }
+    if d.part(4) != MEMORY_OF_HOST || size == 0 || size > d.window.len { return .Failed { kind: CARD_WRONG } }
+    ask_for_piece(mut d.words, piece, d.wide_part(16), size, d.part(8))
+    let answer: [u8; 68] = [0; 68]
+    let got: Result<i32, std.os.Errno> = try {
+        tell(d.contexts[c].socket, d.words.view_of(), [], RENDER_PATIENCE)?
+        hear(d.contexts[c].socket, mut answer, RENDER_PATIENCE)?
+    }
+    d.words.clear()
+    let file = match got {
+        .Ok(f) => f
+        .Err(_) => {
+            d.lose_process(c, mut queue)
+            return .Failed { kind: NO_SUCH_CONTEXT }
+        }
+    }
+    if file == NO_FILE { return .Failed { kind: CARD_NO_MEMORY } }
+    if piece_kind(answer) != SHARED_MEMORY || shared_size(file) < size {
+        close_file(file)
+        drop_piece(mut d.words, piece)
+        return .Failed { kind: CARD_NO_MEMORY }
+    }
+    d.places.insert(piece, d.pieces.len())
+    d.pieces.push(Piece { id: piece, file, size, caching: piece_caching(answer), users: [id], shown: false, at: 0, host: 0 })
+    .Done
+}
+
+priv fn Renders.name_piece(mut d: Renders, id: u32) -> CardReply {
+    if !d.places.contains(id) { return .Failed { kind: NO_SUCH_PIECE } }
+    d.names += 1
+    let content = std.bytes.Bytes.new()
+    content.push_str("supaligh")
+    content.push_u64_le(d.names)
+    .Told { kind: OK_NAMED, content }
+}
+
+priv fn Renders.show_blob(mut d: Renders, id: u32, at: u64) -> CardReply needs { Mac, Hypervisor } {
+    let p = d.places.lookup(id) ?? return .Failed { kind: NO_SUCH_PIECE }
+    if d.pieces[p].shown { return .Failed { kind: CARD_WRONG } }
+    let size = d.pieces[p].size
+    if !fits(d.window.len, at, size) || (at | size) % SHARED_PAGE != 0 { return .Failed { kind: CARD_WRONG } }
+    for i in 0..d.pieces.len() {
+        if d.pieces[i].shown && at < d.pieces[i].at + d.pieces[i].size && d.pieces[i].at < at + size { return .Failed { kind: CARD_WRONG } }
+    }
+    let got = try show(d.window, d.pieces[p].file, at, size)
+    match got {
+        .Ok(host) => {
+            d.pieces[p].shown = true
+            d.pieces[p].at = at
+            d.pieces[p].host = host
+        }
+        .Err(_) => return .Failed { kind: CARD_NO_MEMORY }
+    }
+    let content = std.bytes.Bytes.new()
+    content.push_u32_le(d.pieces[p].caching)
+    content.push_u32_le(0)
+    .Told { kind: OK_SHOWN, content }
+}
+
+priv fn Renders.hide_blob(mut d: Renders, id: u32) -> CardReply needs { Mac, Hypervisor } {
+    let p = d.places.lookup(id) ?? return .Failed { kind: NO_SUCH_PIECE }
+    if !d.pieces[p].shown { return .Failed { kind: CARD_WRONG } }
+    d.hide_piece(p)
+    .Done
+}
+
+priv fn Renders.hide_piece(mut d: Renders, p: u64) needs { Mac, Hypervisor } {
+    if !d.pieces[p].shown { return }
+    hide(d.window, d.pieces[p].host, d.pieces[p].at, d.pieces[p].size)
+    d.pieces[p].shown = false
+}
+
+priv fn Renders.free_piece(mut d: Renders, p: u64) needs { Mac, Hypervisor } {
+    d.hide_piece(p)
+    let words = std.bytes.Bytes.new()
+    drop_piece(mut words, d.pieces[p].id)
+    for user in d.pieces[p].users {
+        let c = d.living_at(user) ?? continue
+        let _ = (try tell(d.contexts[c].socket, words.view_of(), [], RENDER_PATIENCE)).ok()
+    }
+    close_file(d.pieces[p].file)
+    let _ = d.places.remove(d.pieces[p].id)
+    let last = (try d.pieces.pop()).ok() ?? return
+    if p < d.pieces.len() {
+        d.places.insert(last.id, p)
+        d.pieces[p] = last
+    }
+}
+
+priv fn Renders.attach(mut d: Renders, id: u32, piece: u32, mut queue: Queue) -> CardReply needs { Mac, Hypervisor } {
+    let c = d.living_at(id) ?? return .Failed { kind: NO_SUCH_CONTEXT }
+    let p = d.places.lookup(piece) ?? return .Failed { kind: NO_SUCH_PIECE }
+    if d.uses(id, p) { return .Done }
+    let words = std.bytes.Bytes.new()
+    take_piece(mut words, piece, d.pieces[p].size)
+    let told = try tell(d.contexts[c].socket, words.view_of(), [d.pieces[p].file], RENDER_PATIENCE)
+    if told is .Err(_) {
+        d.lose_process(c, mut queue)
+        return .Failed { kind: NO_SUCH_CONTEXT }
+    }
+    d.pieces[p].users.push(id)
+    .Done
+}
+
+priv fn Renders.detach(mut d: Renders, id: u32, piece: u32) -> CardReply {
+    if d.context_at(id) is .None { return .Failed { kind: NO_SUCH_CONTEXT } }
+    let p = d.places.lookup(piece) ?? return .Done
+    if !d.uses(id, p) { return .Done }
+    d.no_longer_uses(id, p)
+    drop_piece(mut d.words, piece)
+    .Done
+}
+
+priv fn Renders.submit(mut d: Renders, id: u32, mut chain: Chain) -> CardReply needs { Mac } {
+    let size = d.part(0).to_u64()
+    if d.living_at(id) is .None { return .Failed { kind: NO_SUCH_CONTEXT } }
+    if size > SUBMIT_MAX || !take_whole(mut chain.readable, mut d.body, size) { return .Failed { kind: CARD_WRONG } }
+    if size > 0 { pass_on(mut d.words, d.body.view_of()) }
+    .Done
+}
+
+priv fn Renders.ask_for_fence(mut d: Renders, c: u64, ring: u64) -> u32 {
+    if ring >= RINGS { return 0 }
+    let number = d.contexts[c].asked[ring].wrapping_add(1)
+    if number == 0 { number = 1 }
+    d.contexts[c].asked[ring] = number
+    ask_for_number(mut d.words, ring.to_u32(), number)
+    number
+}
+
+priv fn Renders.return_finished(mut d: Renders, c: u64, mut queue: Queue) needs { Mac, Hypervisor } {
+    let board = d.contexts[c].board
+    let waiting: Vec<Fence> = std.mem.take(mut d.contexts[c].waiting)
+    let left: Vec<Fence> = []
+    for w in move waiting {
+        if is_reached(number_on(board, w.ring), w.number) {
+            hand_back(mut queue, w.chain, w.writable, w.answer)
+        } else {
+            left.push(w)
+        }
+    }
+    d.contexts[c].waiting = left
+}
+
+fn is_reached(now: u32, wanted: u32) -> bool { now.wrapping_sub(wanted) < std.u32.MAX / 2 }
+
+priv fn take_whole(mut spans: Vec<Span>, mut out: std.bytes.Bytes, len: u64) -> bool needs { Mac } {
+    out.clear()
+    take_front(mut spans, mut out, len)
+}

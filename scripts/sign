@@ -45,6 +45,8 @@ fi
 sign=(/usr/bin/codesign --force --sign "$identity" --timestamp --options runtime)
 engine=$app/Contents/Resources/engine
 "${sign[@]}" --identifier app.supabit.supalight.cli "$engine/supalight"
+"${sign[@]}" --identifier app.supabit.supalight.moltenvk "$engine/graphics/libMoltenVK.dylib"
+"${sign[@]}" --identifier app.supabit.supalight.renderer "$engine/graphics/virgl_render_server"
 "${sign[@]}" --identifier app.supabit.supalight.vm --entitlements host/entitlements.plist "$engine/supalight-vm"
 for tool in "$app"/Contents/Resources/bin/docker*; do
     "${sign[@]}" --identifier "app.supabit.supalight.${tool##*/}" "$tool"

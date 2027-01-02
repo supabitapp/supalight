@@ -107,6 +107,7 @@ Run `make app` in the repository root to build `.build/Supalight.app`. The first
 
 - `supalight` and `supalight-vm`. The worker is signed ad hoc with `host/entitlements.plist`.
 - `guest/Image` and `guest/system.erofs`, exported from the `guest/Dockerfile` build.
+- `graphics/`, the programs that use the Mac's GPU for containers, from `graphics/build`. Without this folder next to the worker, the VM has no GPU.
 - `linux/network`, the guest program. Blood compiles it on the Mac for `aarch64-linux-musl`, with the C library exported from the Alpine image and the linker from a pinned Zig release that `make` downloads into `.build/toolchain`.
 
 `rm -rf .build` gives a clean build. It also deletes the image archives the tests keep in `.build/images`.
@@ -128,7 +129,7 @@ Before each commit, hk runs the lint checks that match the staged files. Before 
 | `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM. Exercises Compose logs, image inspection, container creation, a loopback HTTP request, network changes, cleanup, volume browsing and saved settings across engine restarts. |
 | `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
 
-`test/smoke` starts the VM, runs a few checks inline and then one Python file per area: `streams.py`, `network.py`, `datagrams.py`, `crowd.py`, `published.py`, `binds.py`, `engine.py`, `settings.py`, `share.py` and `idle.py`. `SUPALIGHT_BIN` points the suite at another build:
+`test/smoke` starts the VM, runs a few checks inline and then one Python file per area: `streams.py`, `network.py`, `datagrams.py`, `crowd.py`, `published.py`, `gpu.py`, `binds.py`, `engine.py`, `settings.py`, `share.py` and `idle.py`. `SUPALIGHT_BIN` points the suite at another build:
 
 ```sh
 SUPALIGHT_BIN=$PWD/.build/Supalight.app/Contents/Resources/engine/supalight ./test/smoke

@@ -9,6 +9,7 @@ mkdir /run/tmp /dev/pts /dev/shm
 export TMPDIR=/run/tmp
 ln -s /proc/self/fd/0 /dev/stdin
 mount -t devpts devpts /dev/pts
+if [ -d /dev/dri ]; then chmod 666 /dev/dri/*; fi
 mount -t tmpfs tmpfs /dev/shm
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 mount -t bpf -o mode=0700,nosuid,nodev,noexec bpffs /sys/fs/bpf

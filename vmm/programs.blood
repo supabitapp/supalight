@@ -1,0 +1,252 @@
+namespace supalight.vmm
+
+/// Programs that we start, and the memory that we share with them. One may work for an attacker in the guest, so nothing that it says
+/// is trusted, and no call waits for it longer than `patience` nanoseconds.
+pub shareable extern service Programs {
+    fn spawn(mut pid: i32, path: u64, mut actions: u64, mut attributes: u64, arguments: u64, environment: u64) -> i32 = "posix_spawn"
+    fn begin_attributes(mut attributes: u64) -> i32 = "posix_spawnattr_init"
+    fn end_attributes(mut attributes: u64) -> i32 = "posix_spawnattr_destroy"
+    fn set_flags(mut attributes: u64, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn reset_signals(mut attributes: u64, mut signals: u32) -> i32 = "posix_spawnattr_setsigdefault"
+    fn begin_actions(mut actions: u64) -> i32 = "posix_spawn_file_actions_init"
+    fn end_actions(mut actions: u64) -> i32 = "posix_spawn_file_actions_destroy"
+    fn give(mut actions: u64, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn open(mut actions: u64, to: i32, @ptr path: [u8], flags: i32, mode: u16) -> i32 = "posix_spawn_file_actions_addopen"
+    fn keep(mut actions: u64, fd: i32) -> i32 = "posix_spawn_file_actions_addinherit_np"
+    fn signal(signal: i32, handler: u64) -> u64 = "signal"
+}
+
+@derive(Copy, Eq)
+struct Board { fd: i32, at: u64 }
+
+/// macOS shares memory in pieces of this size.
+const SHARED_PAGE: u64 = 16384
+
+priv const SOCKET_FILE: i32 = 3
+priv const SIGCHLD: i32 = 20
+priv const SIG_IGN: u64 = 1
+/// `POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF`
+priv const SPAWN_FLAGS: i16 = 0x4004
+priv const MAP_SHARED: i32 = 1
+priv const READ_WRITE_ONLY: u64 = 3
+priv const POLLIN: u16 = 1
+priv const POLLOUT: u16 = 4
+priv const SCM_RIGHTS: u32 = 1
+priv const CLOCK_UPTIME: u32 = 8
+priv const MAKE_NEW: i32 = 0xa02
+
+/// Starts a program with one end of a socket as file 3, our standard error and nothing else. Returns the other end.
+fn start_apart(program: [str]) -> i32 needs { Mac, Programs } fails { std.os.Errno } {
+    // Without this, each program that ends stays around until someone asks how it went.
+    let _ = Programs.signal(SIGCHLD, SIG_IGN)
+    let .Some(pair) = open_pair(SOCK_STREAM) else { fail errno(std.os.EMFILE) }
+    let code = spawn(program, pair.theirs)
+    let _ = Mac.close(pair.theirs)
+    if code != 0 {
+        let _ = Mac.close(pair.ours)
+        fail errno(code)
+    }
+    pair.ours
+}
+
+priv fn spawn(program: [str], socket: i32) -> i32 needs { Mac, Programs } {
+    let (places, texts) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let names = (program.len() + 1) * 8
+    let size = names + 8
+    for word in program { size += word.len() + 1 }
+    let at = Mac.mmap(0, size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if at == MAP_FAILED { return std.os.ENOMEM }
+    defer { let _ = Mac.unmap(at, size) }
+    for word in program {
+        places.push_u64_le(at + names + texts.len())
+        texts.push_str(word)
+        texts.push_byte(0)
+    }
+    places.push_u64_le(0)
+    places.push_bytes(texts.view_of())
+    write_bytes(Span { at, len: size }, places.view_of())
+
+    let (actions, attributes): (u64, u64) = (0, 0)
+    let _ = Programs.begin_actions(mut actions)
+    defer { let _ = Programs.end_actions(mut actions) }
+    let _ = Programs.begin_attributes(mut attributes)
+    defer { let _ = Programs.end_attributes(mut attributes) }
+    let signals: u32 = 1 << (SIGCHLD - 1).to_u32()
+    for step in [
+        Programs.give(mut actions, socket, SOCKET_FILE)
+        Programs.open(mut actions, 0, b"/dev/null\0", O_RDONLY, 0)
+        Programs.open(mut actions, 1, b"/dev/null\0", O_RDWR, 0)
+        Programs.keep(mut actions, 2)
+        Programs.set_flags(mut attributes, SPAWN_FLAGS)
+        Programs.reset_signals(mut attributes, mut signals)
+    ] { if step != 0 { return step } }
+    let pid: i32 = 0
+    // The last of the addresses above is 0, so the program gets an empty environment.
+    Programs.spawn(mut pid, at + names, mut actions, mut attributes, at, at + names - 8)
+}
+
+fn tell(fd: i32, message: [u8], files: [i32], patience: u64) needs { Mac } fails { std.os.Errno } {
+    let ends = Mac.clock(CLOCK_UPTIME).saturating_add(patience)
+    let sent: u64 = 0
+    while sent < message.len() {
+        let got: Result<u64, std.os.Errno> = try { if sent == 0 && !files.is_empty() { send_with(fd, message, files)? } else { Mac.write(fd, message[sent..])?.cast_unsigned() } }
+        match got {
+            .Ok(count) => { sent += count }
+            .Err(e) => if would_block(e) { wait_until(fd, POLLOUT, ends)? } else { fail e }
+        }
+    }
+}
+
+/// Fills `to`, and returns the file that came with it or `NO_FILE`.
+fn hear(fd: i32, mut to: [u8], patience: u64) -> i32 needs { Mac } fails { std.os.Errno } {
+    let ends = Mac.clock(CLOCK_UPTIME).saturating_add(patience)
+    let file = NO_FILE
+    let heard: u64 = 0
+    let all = try {
+        while heard < to.len() {
+            match try receive_with(fd, mut to[heard..], mut file) {
+                .Ok(0) => fail errno(std.os.ECONNRESET)
+                .Ok(count) => { heard += count }
+                .Err(e) => if would_block(e) { wait_until(fd, POLLIN, ends)? } else { fail e }
+            }
+        }
+    }
+    if all is .Err(e) {
+        close_file(file)
+        fail e
+    }
+    file
+}
+
+priv fn wait_until(fd: i32, what: u16, ends: u64) needs { Mac } fails { std.os.Errno } {
+    let now = Mac.clock(CLOCK_UPTIME)
+    if now >= ends { fail errno(std.os.ETIMEDOUT) }
+    let wanted: [u8; 8] = [0; 8]
+    std.bytes.store_u32_le_slice(mut wanted, 0, fd.cast_unsigned())
+    std.bytes.store_u16_le_slice(mut wanted, 4, what)
+    let _ = (try Mac.poll(mut wanted, 1, std.num.min((ends - now) / 1000000 + 1, 1000000).to_i32())).ok()
+}
+
+priv const VECTOR_AT: u64 = 64
+priv const FILES_AT: u64 = 128
+priv const TEXT_AT: u64 = 256
+priv const FILES_HEAD: u64 = 12
+priv const FILES_ROOM: u64 = 44
+
+/// A `struct msghdr` for memory at `at`, with its one vector, the files and the text at fixed places after it.
+priv fn message_head(at: u64, len: u64, files_size: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for n in [0u64, 0, at + VECTOR_AT, 1, if files_size == 0 { 0 } else { at + FILES_AT }, files_size] { b.push_u64_le(n) }
+    b.resize(VECTOR_AT, 0)
+    for n in [at + TEXT_AT, len] { b.push_u64_le(n) }
+    b.resize(FILES_AT, 0)
+    b
+}
+
+priv fn send_with(fd: i32, message: [u8], files: [i32]) -> u64 needs { Mac } fails { std.os.Errno } {
+    let size = TEXT_AT + message.len()
+    let at = Mac.mmap(0, size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if at == MAP_FAILED { fail errno(std.os.ENOMEM) }
+    defer { let _ = Mac.unmap(at, size) }
+    let b = message_head(at, message.len(), FILES_HEAD + files.len() * 4)
+    for n in [(FILES_HEAD + files.len() * 4).to_u32(), SOL_SOCKET.cast_unsigned(), SCM_RIGHTS] { b.push_u32_le(n) }
+    for f in files { b.push_u32_le(f.cast_unsigned()) }
+    b.resize(TEXT_AT, 0)
+    b.push_bytes(message)
+    write_bytes(Span { at, len: size }, b.view_of())
+    Mac.send_message(fd, at, 0)?.cast_unsigned()
+}
+
+/// More than one file means that the other end is up to something.
+priv fn receive_with(fd: i32, mut to: [u8], mut file: i32) -> u64 needs { Mac } fails { std.os.Errno } {
+    let size = TEXT_AT + to.len()
+    let at = Mac.mmap(0, size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if at == MAP_FAILED { fail errno(std.os.ENOMEM) }
+    defer { let _ = Mac.unmap(at, size) }
+    write_bytes(Span { at, len: FILES_AT }, message_head(at, to.len(), FILES_ROOM).view_of())
+    let got = Mac.receive_message(fd, at, 0)?.cast_unsigned()
+    let head: [u8; 256] = [0; 256]
+    read_bytes(Span { at, len: TEXT_AT }, mut head)
+    let room = std.num.min(std.bytes.load_u32_le(head, 40).to_u64(), FILES_ROOM)
+    let too_many = false
+    if room >= FILES_HEAD && std.bytes.load_u32_le(head, FILES_AT + 8) == SCM_RIGHTS {
+        let end = std.num.min(std.bytes.load_u32_le(head, FILES_AT).to_u64(), room)
+        for n in 0..end.saturating_sub(FILES_HEAD) / 4 {
+            let one = std.bytes.load_u32_le(head, FILES_AT + FILES_HEAD + n * 4).cast_signed()
+            let _ = Mac.set_flags(one, F_SETFD, 0, 0, 0, 0, 0, 0, CLOSE_ON_EXEC)
+            if file == NO_FILE { file = one } else {
+                close_file(one)
+                too_many = true
+            }
+        }
+    }
+    if too_many { fail errno(std.os.EINVAL) }
+    read_bytes(Span { at: at + TEXT_AT, len: got }, mut to)
+    got
+}
+
+/// Makes `count` numbers, all 0, that a program can change once it has the file.
+fn new_board(count: u64) -> Board needs { Mac } fails { std.os.Errno } {
+    let size = (count * 4 + SHARED_PAGE - 1) / SHARED_PAGE * SHARED_PAGE
+    let fd = new_shared_memory(size)?
+    let at = Mac.mmap(0, size, READ_WRITE, MAP_SHARED, fd, 0)
+    if at == MAP_FAILED {
+        close_file(fd)
+        fail errno(std.os.ENOMEM)
+    }
+    Board { fd, at }
+}
+
+fn number_on(board: Board, index: u64) -> u32 needs { Mac } { Mac.load_u32(board.at + index * 4, ACQUIRE) }
+
+fn close_board(board: Board) needs { Mac } {
+    let _ = Mac.unmap(board.at, SHARED_PAGE)
+    close_file(board.fd)
+}
+
+priv fn new_shared_memory(size: u64) -> i32 needs { Mac } fails { std.os.Errno } {
+    let random: [u8; 8] = [0; 8]
+    Mac.random_bytes(mut random, 8)
+    let name = ended("/supalight.${std.enc.hex_str(random)}")
+    let fd = Mac.open_memory(name.view_of(), MAKE_NEW, 0, 0, 0, 0, 0, 0, 0o600)?
+    let _ = Mac.forget_memory(name.view_of())
+    let _ = Mac.set_flags(fd, F_SETFD, 0, 0, 0, 0, 0, 0, CLOSE_ON_EXEC)
+    if (try Mac.set_size(fd, size.cast_signed())) is .Err(e) {
+        close_file(fd)
+        fail e
+    }
+    fd
+}
+
+/// How much shared memory a file is, and 0 for any other kind, which could become smaller while it is mapped.
+fn shared_size(fd: i32) -> u64 needs { Mac } {
+    let facts: [u8; 144] = [0; 144]
+    if (try Mac.stat_open(fd, mut facts)) is .Err(_) || std.bytes.load_u16_le(facts, 4) & 0xf000 != 0 { return 0 }
+    std.bytes.load_u64_le(facts, 96)
+}
+
+fn fits(room: u64, at: u64, size: u64) -> bool { size != 0 && size <= room && at <= room - size && (at | size) % SHARED_PAGE == 0 }
+
+/// Shows shared memory to the guest `at` bytes into `window`. Returns what `hide` needs.
+fn show(window: Span, fd: i32, at: u64, size: u64) -> u64 needs { Mac, Hypervisor } fails { std.os.Errno } {
+    if !fits(window.len, at, size) { fail errno(std.os.EINVAL) }
+    let host = Mac.mmap(0, size, READ_WRITE, MAP_SHARED, fd, 0)
+    if host == MAP_FAILED { fail errno(std.os.ENOMEM) }
+    if Hypervisor.map(host, window.at + at, size, READ_WRITE_ONLY) != 0 {
+        let _ = Mac.unmap(host, size)
+        fail errno(std.os.ENOMEM)
+    }
+    host
+}
+
+fn hide(window: Span, host: u64, at: u64, size: u64) needs { Mac, Hypervisor } {
+    let _ = Hypervisor.unmap(window.at + at, size)
+    let _ = Mac.unmap(host, size)
+}
+
+fn empty_pipe(fd: i32) needs { Mac } {
+    let some: [u8; 512] = [0; 512]
+    while (try Mac.read(fd, mut some)) is .Ok(512) {}
+}
+
+fn close_file(fd: i32) needs { Mac } { if fd != NO_FILE { let _ = Mac.close(fd) } }

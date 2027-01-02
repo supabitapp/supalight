@@ -38,6 +38,16 @@ vmm/inline_devices.blood, vmm/hypervisor.blood, vmm/watch.blood, vmm/packet.bloo
   pkg/virtio/{queue,device,block,balloon,packet,streams,vsock}.blood of https://github.com/tomanagle/vial at e258b8d, MIT License,
   Copyright (c) 2026 The Vial authors. Cut down and changed here.
 
+vmm/card.blood, vmm/renders.blood, vmm/card_words.blood, vmm/programs.blood and graphics/
+  Began as pkg/gpu/{device,desk,words}.blood, pkg/hv/{graphics,start}.blood, apps/viald/graphics.blood and graphics/ of the same
+  commit of Vial, MIT License, Copyright (c) 2026 The Vial authors. Changed here.
+
+test/gpu/check.c and test/gpu/mix.comp
+  tests/graphics of the same commit of Vial, MIT License, Copyright (c) 2026 The Vial authors, unchanged.
+
+guest/graphics-in-mac-pages.patch
+  guest/kernel/patches/graphics-in-mac-pages.patch of the same commit of Vial, GPL-2.0, unchanged.
+
 vmm/facts.blood, vmm/fuse.blood, vmm/nodes.blood, vmm/mounts.blood, vmm/listings.blood, vmm/folders.blood and vmm/share.blood
   Began as pkg/sharefs/{mac,wire,nodes,open,folders,server,device}.blood of the same commit of Vial, MIT License,
   Copyright (c) 2026 The Vial authors. Which replies the guest gets, and when, follows

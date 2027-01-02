@@ -47,7 +47,7 @@ OP_SERVICE_ACCOUNT_TOKEN="$token" fnox --config .github/fnox.toml --profile appl
 ditto -c -k --keepParent "$app" "$stage/$archive"
 ditto -x -k "$stage/$archive" "$stage/check"
 app=$stage/check/Supalight.app
-for item in "$disk/$image" "$app" "$app/Contents/Frameworks/Sparkle.framework" "$app"/Contents/Resources/engine/{supalight,supalight-vm} "$app"/Contents/Resources/bin/docker*; do
+for item in "$disk/$image" "$app" "$app/Contents/Frameworks/Sparkle.framework" "$app"/Contents/Resources/engine/{supalight,supalight-vm,graphics/virgl_render_server,graphics/libMoltenVK.dylib} "$app"/Contents/Resources/bin/docker*; do
     codesign --verify --strict --verbose=2 -R='anchor apple generic and certificate leaf[subject.OU] = "9ZLSJ2GN2B" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$item"
 done
 xcrun stapler validate "$app"

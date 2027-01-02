@@ -4,6 +4,7 @@ pub shareable extern service Hypervisor {
     fn create(config: u64) -> i32 = "hv_vm_create"
     fn config() -> u64 = "hv_vm_config_create"
     fn usual_address_bits(mut bits: u32) -> i32 = "hv_vm_config_get_default_ipa_size"
+    fn most_address_bits(mut bits: u32) -> i32 = "hv_vm_config_get_max_ipa_size"
     fn set_address_bits(config: u64, bits: u32) -> i32 = "hv_vm_config_set_ipa_size"
     fn map(host: u64, guest: u64, size: u64, flags: u64) -> i32 = "hv_vm_map"
     fn unmap(guest: u64, size: u64) -> i32 = "hv_vm_unmap"

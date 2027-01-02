@@ -6,6 +6,7 @@ export MACOSX_DEPLOYMENT_TARGET := 26.0
 VERSION := $(shell sed -n 's/^ *version: "\(.*\)"$$/\1/p' package.blood)
 ENGINE := .build/supalight .build/supalight-vm
 GUEST := .build/guest/.ready
+GRAPHICS := .build/graphics/.ready
 APP := .build/Supalight.app
 SIGNED := $(APP)/Contents/_CodeSignature/CodeResources
 ARCHIVE := supalight-$(VERSION)-arm64.zip
@@ -18,7 +19,7 @@ ZIG := zig-aarch64-macos-0.16.0
 LINKER := .build/toolchain/ld.lld
 endif
 
-all: $(ENGINE) $(GUEST)
+all: $(ENGINE) $(GUEST) $(GRAPHICS)
 
 guest: $(GUEST)
 
@@ -118,6 +119,9 @@ $(GUEST): $(filter-out guest/fex,$(wildcard guest/*)) .build/linux/network .buil
 	docker buildx build --platform linux/arm64 --output type=local,dest=$(@D) guest/fex
 	touch $@
 
+$(GRAPHICS): $(wildcard graphics/*)
+	./graphics/build
+
 .build/sysroot/.ready: guest/Dockerfile
 	docker buildx build --platform linux/arm64 --target sysroot --output type=local,dest=$(@D) guest
 	touch $@
@@ -145,9 +149,9 @@ $(GUEST): $(filter-out guest/fex,$(wildcard guest/*)) .build/linux/network .buil
 	./scripts/docker-tools
 	touch $@
 
-$(SIGNED): .build/docker-tools/.ready app/setup app/authorize.applescript app/system-links .build/supalight-app $(ENGINE) $(GUEST) app/Info.plist app/Supalight.icns LICENSE
+$(SIGNED): .build/docker-tools/.ready app/setup app/authorize.applescript app/system-links .build/supalight-app $(ENGINE) $(GUEST) $(GRAPHICS) app/Info.plist app/Supalight.icns LICENSE
 	rm -rf $(APP)
-	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources/engine/guest
+	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources/engine/guest $(APP)/Contents/Resources/engine/graphics
 	sed 's/VERSION/$(VERSION)/' app/Info.plist > $(APP)/Contents/Info.plist
 	cp app/Supalight.icns app/setup app/authorize.applescript app/system-links LICENSE $(APP)/Contents/Resources/
 	cp -R .build/docker-tools/bin .build/docker-tools/Licenses $(APP)/Contents/Resources/
@@ -155,6 +159,9 @@ $(SIGNED): .build/docker-tools/.ready app/setup app/authorize.applescript app/sy
 	cp .build/supalight-app $(APP)/Contents/MacOS/Supalight
 	cp $(ENGINE) $(APP)/Contents/Resources/engine/
 	cp -c .build/guest/Image .build/guest/system.erofs $(APP)/Contents/Resources/engine/guest/
+	cp $(addprefix .build/graphics/,virgl_render_server libMoltenVK.dylib abilities) $(APP)/Contents/Resources/engine/graphics/
+	cp .build/graphics/graphics-licences.txt $(APP)/Contents/Resources/Licenses/Graphics.txt
+	codesign --force --sign - $(addprefix $(APP)/Contents/Resources/engine/graphics/,virgl_render_server libMoltenVK.dylib)
 	codesign --force --sign - $(APP)
 
 .build/$(ARCHIVE:.zip=.dmg): $(SIGNED) scripts/disk-image $(wildcard app/disk/*)

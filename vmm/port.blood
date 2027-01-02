@@ -18,6 +18,8 @@ struct Registers {
     selected: u64 = 0
     largest: u16
     setups: Vec<Setup>
+    window: Span
+    window_selected: bool = false
 }
 
 @derive(Copy, Eq)
@@ -32,13 +34,15 @@ priv const INTERRUPT_STATUS: u64 = 0x060
 priv const INTERRUPT_ACKNOWLEDGE: u64 = 0x064
 priv const STATUS: u64 = 0x070
 priv const CONFIG: u64 = 0x100
+/// The only number that any device has for memory in common.
+priv const VISIBLE_TO_HOST: u32 = 1
 priv const DRIVER_OK: u32 = 4
 priv const FEATURES_OK: u32 = 8
 priv const USED_BUFFERS: u32 = 1
 priv const MAGIC: u32 = 0x74726976
 priv const VENDOR: u32 = 0x4d564c53
 
-struct Model { kind: u32, features: u64 = 0, queues: u64 = 1, largest: u16 = 256, config: std.bytes.Bytes = std.bytes.Bytes.new() }
+struct Model { kind: u32, features: u64 = 0, queues: u64 = 1, largest: u16 = 256, window: Span = Span { at: 0, len: 0 }, config: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 fn Port.new(memory: Memory, line: u32, move model: Model) -> Port {
     let queues = Vec.new_linear<std.sync.Shared<std.sync.Mutex<Queue>>>()
@@ -47,7 +51,7 @@ fn Port.new(memory: Memory, line: u32, move model: Model) -> Port {
         line
         registers: std.sync.Shared.new_mutex(Registers {
             kind: model.kind, offered: model.features | VERSION_1 | INDIRECT_TABLES | EVENT_INDEX, config: model.config
-            largest: model.largest, setups: Vec.filled(model.queues, Setup {})
+            largest: model.largest, setups: Vec.filled(model.queues, Setup {}), window: model.window
         })
         pending: std.sync.Shared.new_mutex(0u32)
         queues: move queues
@@ -145,10 +149,15 @@ priv fn Registers.read(r: Registers, offset: u64) -> u32 {
         0x034 => if r.selected < r.setups.len() { r.largest.to_u32() } else { 0 }
         0x044 => if r.selected < r.setups.len() && r.setups[r.selected].ready { 1 } else { 0 }
         STATUS => r.status
-        // The guest has no memory in common with any device.
-        0x0b0 | 0x0b4 | 0x0b8 | 0x0bc => 0xffffffff
+        0x0b0 | 0x0b4 => r.half_of_window(r.window.len, offset - 0x0b0)
+        0x0b8 | 0x0bc => r.half_of_window(r.window.at, offset - 0x0b8)
         _ => 0
     }
+}
+
+/// All ones mean that the device has no memory in common with the guest.
+priv fn Registers.half_of_window(r: Registers, whole: u64, at: u64) -> u32 {
+    if r.window_selected && r.window.len != 0 { half(whole, (at / 4).to_u32()) } else { 0xffffffff }
 }
 
 priv fn Registers.read_config(r: Registers, offset: u64, size: u32) -> u64 {
@@ -165,6 +174,7 @@ priv fn Registers.write(mut r: Registers, offset: u64, value: u32) {
         0x020 => if r.accepted_page < 2 { r.accepted = with_half(r.accepted, r.accepted_page, value) }
         0x024 => { r.accepted_page = value }
         0x030 => { r.selected = value.to_u64() }
+        0x0ac => { r.window_selected = value == VISIBLE_TO_HOST }
         _ => {
             if r.selected >= r.setups.len() { return }
             let s = r.setups[r.selected]

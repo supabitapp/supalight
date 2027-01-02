@@ -1,0 +1,83 @@
+namespace supalight.vmm
+
+priv fn a_card(memory: Memory) -> (Guest, Queue, Renders) needs { Mac } fails { Problem } {
+    let g = Guest.new(memory, 0)
+    let card = Card { slot: 0, window: Span { at: 2 * GIB, len: GIB }, watch: Watch.new()?, program: ["/usr/bin/false"], abilities: std.bytes.Bytes.from_vec(b"able".to_vec()) }
+    (g, g.queue(), Renders.new(card))
+}
+
+/// Sends a command for context 1, and returns the kind of the answer and what comes after its head.
+priv fn command(mut g: Guest, mut q: Queue, mut renders: Renders, kind: u32, words: [u32]) -> (u32, Vec<u8>) needs { Mac, Hypervisor, Programs } {
+    let b = std.bytes.Bytes.new()
+    for n in [kind, 0, 0, 0, 1, 0] { b.push_u32_le(n) }
+    for n in words { b.push_u32_le(n) }
+    let room = g.ask(b.view_of(), 256)
+    let chain = Chain {}
+    while q.pop(mut chain) { renders.obey(mut chain, mut q) }
+    let (_, size) = g.answers()
+    if size.to_u64() < COMMAND_HEAD { return (0, []) }
+    (std.bytes.load_u32_le(g.get(room, 4), 0), g.get(room + COMMAND_HEAD, size.to_u64() - COMMAND_HEAD))
+}
+
+test "the card tells what it can do, and refuses what makes no sense" {
+    provide { Mac, Hypervisor, Programs } {
+        let (g, q, renders) = a_card(new_memory()?)?
+        let (kind, able) = command(mut g, mut q, mut renders, ASK_ABILITIES, [VENUS, 0])
+        assert kind == OK_ABILITIES && able.view_of() == b"able"
+        assert command(mut g, mut q, mut renders, ASK_ABILITIES, [VENUS + 1, 0]).0 == CARD_WRONG
+        assert command(mut g, mut q, mut renders, 0x999, []).0 == CARD_FAILED
+        assert command(mut g, mut q, mut renders, MAKE_BLOB, [7]).0 == CARD_WRONG
+        assert command(mut g, mut q, mut renders, MAKE_BLOB, [7, MEMORY_OF_HOST, 0, 0, 0, 0, 16384, 0]).0 == NO_SUCH_CONTEXT
+        assert command(mut g, mut q, mut renders, SHOW_BLOB, [7, 0, 0, 0]).0 == NO_SUCH_PIECE
+        for kind in [HIDE_BLOB, FREE_PIECE, NAME_PIECE] { assert command(mut g, mut q, mut renders, kind, [7, 0]).0 == NO_SUCH_PIECE }
+        for kind in [ATTACH, DETACH, SUBMIT] { assert command(mut g, mut q, mut renders, kind, [7, 0]).0 == NO_SUCH_CONTEXT }
+    }
+}
+
+test "a renderer that does not start fails the program that asked, and nothing else" {
+    provide { Mac, Hypervisor, Programs } {
+        let (g, q, renders) = a_card(new_memory()?)?
+        let open: Vec<u32> = Vec.filled(18, 0u32)
+        open[1] = VENUS
+        assert command(mut g, mut q, mut renders, OPEN_CONTEXT, open).0 == CARD_NO_MEMORY
+        assert !renders.has_contexts() && renders.is_empty()
+        assert command(mut g, mut q, mut renders, ASK_ABILITIES, [VENUS, 0]).0 == OK_ABILITIES
+    }
+}
+
+test "the guest finds the window by its number, and nothing by others" {
+    provide { Mac, Hypervisor } {
+        let window = Span { at: 5 * GIB, len: 64 * GIB }
+        let port = Port.new(new_memory()?, 40, Model { kind: 16, window })
+        let read = [port.read(at, 4) for at in [0x0b0u64, 0x0b4, 0x0b8, 0x0bc]]
+        assert read.all { n => n == 0xffffffff }
+        let _ = port.write(0x0ac, 1)
+        assert port.read(0x0b0, 4) | port.read(0x0b4, 4) << 32 == window.len
+        assert port.read(0x0b8, 4) | port.read(0x0bc, 4) << 32 == window.at
+        let _ = port.write(0x0ac, 2)
+        assert port.read(0x0b8, 4) == 0xffffffff
+        port.release()
+    }
+}
+
+test "a file travels with a message, and only shared memory has a size to map" {
+    provide { Mac } {
+        let .Some(pair) = open_pair(SOCK_STREAM) else { assert false; return }
+        let board = new_board(64)?
+        tell(pair.theirs, b"take this", [board.fd], 1000000000)?
+        let text: [u8; 9] = [0; 9]
+        let file = hear(pair.ours, mut text, 1000000000)?
+        assert text == b"take this" && shared_size(file) == SHARED_PAGE
+        assert shared_size(pair.ours) == 0
+        assert (try hear(pair.ours, mut text, 1000000)) is .Err(e) && e.code == std.os.ETIMEDOUT
+        close_file(file)
+        close_board(board)
+    }
+}
+
+test "memory appears inside the window and in whole pieces" {
+    assert fits(4 * SHARED_PAGE, 2 * SHARED_PAGE, 2 * SHARED_PAGE)
+    for (at, size) in [(0u64, 0u64), (0, 100), (100, SHARED_PAGE), (3 * SHARED_PAGE, 2 * SHARED_PAGE), (std.u64.MAX - SHARED_PAGE + 1, SHARED_PAGE)] {
+        assert !fits(4 * SHARED_PAGE, at, size)
+    }
+}
