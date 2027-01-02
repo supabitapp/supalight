@@ -14,8 +14,10 @@ priv fn Disk.ask(d: Disk, mut g: Guest, mut q: Queue, request: std.bytes.Bytes, 
     let at = g.ask(request.view_of(), room + 1)
     let chain = Chain {}
     assert q.pop(mut chain)
-    let _ = d.answer(mut chain)
-    (g.get(at + room, 1)[0], g.get(at, room))
+    let written = d.answer(mut chain)
+    let status = g.get(at + room, 1)[0]
+    assert written == if status == 0 { room + 1 } else { 1 }
+    (status, g.get(at, room))
 }
 
 test "a disk reads what it wrote, and nothing beyond its end" {

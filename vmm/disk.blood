@@ -117,6 +117,7 @@ fn Disk.answer(d: Disk, mut chain: Chain) -> u64 needs { Mac } {
     let last = chain.writable[count - 1]
     let status = Span { at: last.at + last.len - 1, len: 1 }
     if last.len == 1 { chain.writable.truncate(count - 1) } else { chain.writable[count - 1].len -= 1 }
+    let room = total(chain.writable)
     let header = std.bytes.Bytes.new()
     let done = if take_front(mut chain.readable, mut header, 16) {
         d.carry_out(std.bytes.load_u32_le(header.view_of(), 0), std.bytes.load_u64_le(header.view_of(), 8), mut chain)
@@ -124,7 +125,7 @@ fn Disk.answer(d: Disk, mut chain: Chain) -> u64 needs { Mac } {
         Outcome.Failed
     }
     write_bytes(status, [match done { .Done => 0u8, .Failed => 1, .Unknown => 2 }])
-    total(chain.writable) + 1
+    if done == .Done { room + 1 } else { 1 }
 }
 
 @derive(Copy, Eq)

@@ -89,6 +89,27 @@ test "what a socket has no room for waits, and the guest may not send more than 
     }
 }
 
+test "a slow reader costs no more memory than the guest may send ahead" {
+    provide { Mac } {
+        let l = Line.new()?
+        let from = Packet { source_port: 50, target_port: 9, op: OP_REQUEST }
+        l.say(from, b"")
+        let .Some(_) = l.hear() else { assert false; return }
+        let fd = l.streams.arrived[0]
+        let (data, got): (Vec<u8>, [u8; 4000]) = (Vec.filled(4000, 1u8), [0; 4000])
+        while l.streams.all[0].backlog.len() < 200000 { l.say(Packet { op: OP_DATA, ..from }, data) }
+        let most: u64 = 0
+        for _ in 0..2000 {
+            assert bytes_moved(try Mac.read(fd, mut got)) is .Some(_)
+            l.streams.wake(News { token: key_of(9, 50), readable: false, writable: true, ended: false, value: 0 })
+            l.say(Packet { op: OP_DATA, ..from }, data)
+            while l.hear() is .Some((news, _)) { assert news.op != OP_RESET }
+            most = std.num.max(most, l.streams.all[0].backlog.len())
+        }
+        assert most < 3 * WINDOW.to_u64()
+    }
+}
+
 test "garbage from the guest ends a connection or nothing at all" {
     provide { Mac } {
         let l = Line.new()?

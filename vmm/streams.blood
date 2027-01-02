@@ -304,6 +304,10 @@ priv fn Streams.pass_on_to(mut s: Streams, i: u64) needs { Mac } {
         }
     }
     let left = total(s.bundle.spans)
+    if s.all[i].backlog_from >= WINDOW.to_u64() {
+        s.all[i].backlog.consume(s.all[i].backlog_from)
+        s.all[i].backlog_from = 0
+    }
     if left > 0 { let _ = take_front(mut s.bundle.spans, mut s.all[i].backlog, left) }
     s.report(i)
 }
