@@ -1,7 +1,10 @@
 import json
 import os
 import socket
+import struct
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from ipaddress import ip_network
 
 from network import IMAGE, docker
@@ -118,6 +121,48 @@ def bridge_listener():
         docker("network", "rm", network)
 
 
+@contextmanager
+def server(script):
+    container = docker("run", "-d", "--pull=never", "-p", "127.0.0.1::8080", IMAGE, "nc", "-ll", "-p", "8080", "-e", "sh", "-c", script)
+    try:
+        docker("exec", container, "sh", "-c", "until netstat -tln | grep -q ':8080 '; do sleep .05; done")
+        address = ("127.0.0.1", int(docker("port", container, "8080").rsplit(":", 1)[1]))
+        with socket.create_connection(address, timeout=10) as client:
+            yield container, client
+    finally:
+        docker("rm", "-f", container)
+
+
+def refused_upload():
+    with server("head -c 1 >/dev/null; echo refused") as (_, first):
+        for _ in range(50):
+            with socket.create_connection(first.getpeername(), timeout=10) as client:
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    client.sendall(bytes(8 * 1024 * 1024))
+                if client.recv(64) != b"refused\n":
+                    raise RuntimeError("a refused upload lost its answer")
+
+
+def slow_reader():
+    size = 6 * 1024 * 1024
+    with server(f"head -c {size} /dev/zero") as (_, client), client.makefile("rb") as reply:
+        time.sleep(1.5)
+        if len(reply.read()) != size:
+            raise RuntimeError("a slow reader lost the end of its answer")
+
+
+def vanished_client():
+    with server("sleep 600") as (container, client):
+        client.settimeout(0.5)
+        with suppress(TimeoutError):
+            while True:
+                client.sendall(bytes(65536))
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        client.close()
+        docker("exec", container, "timeout", "5", "sh", "-c",
+               "while netstat -tn | grep ':8080 ' | grep -q ESTABLISHED; do sleep .1; done")
+
+
 def main():
     if os.environ["DOCKER_HOST"] != f"unix://{os.environ['SUPALIGHT_HOME']}/docker.sock" or \
             docker("info", "--format", "{{.Name}}") != "supalight":
@@ -126,6 +171,9 @@ def main():
     early_listener()
     bridge_listener()
     client_address()
+    refused_upload()
+    slow_reader()
+    vanished_client()
     container = docker("run", "-d", "--pull=never", "-p", "127.0.0.1::8080", IMAGE,
                        "nc", "-ll", "-p", "8080", "-e", "/bin/cat")
     try:

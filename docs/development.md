@@ -32,7 +32,7 @@ The worker holds `ready.lock` while Docker answers, and the supervisor holds `sl
 
 `dockerd` starts with `--userland-proxy-path=/sbin/network`, so it runs our program for every published port (`guest/publish.blood`). That program asks the worker over port 2378 to bind the address and port on the Mac (`host/ports.m`). If the Mac refuses, the container start fails with the Mac's error.
 
-The worker connects each client through a virtio socket to that program, which connects to the container (`guest/proxy.blood`) and waits up to 200 ms for it to listen. The container sees the gateway of its network as the client's address. When the published port goes away, its connections are closed.
+The worker hands each client's socket to the hypervisor, like a Docker client's. The hypervisor connects it to that program, which connects to the container (`guest/proxy.blood`) and waits up to 200 ms for it to listen. The container sees the gateway of its network as the client's address. When the published port goes away, its connections are closed.
 
 UDP ports use `host/datagram.m` and `guest/datagram.blood`.
 

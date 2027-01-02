@@ -10,7 +10,7 @@
 
 extern int sl_dialer;
 void sl_dial(uint32_t port, void (^handler)(SLConnection *connection));
-void sl_relay(int client, int guest, dispatch_block_t finished);
+void sl_hand_over(int client, uint32_t port);
 void sl_ready(int fd, dispatch_source_type_t type, dispatch_block_t action);
 void sl_udp(int fd, SLConnection *lease);
 void sl_forward(int client, SLConnection *connection);

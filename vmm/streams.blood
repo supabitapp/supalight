@@ -146,9 +146,10 @@ priv fn Streams.make_busy(mut s: Streams, key: u64) {
 
 priv fn Stream.credit(st: Stream) -> u64 { st.window.saturating_sub(st.sent.wrapping_sub(st.consumed)).to_u64() }
 
-priv fn Stream.can_send(st: Stream) -> bool { st.phase == .Open && st.readable && !st.mac_ended && !st.guest_deaf && st.credit() > 0 }
+priv fn Stream.can_send(st: Stream) -> bool { st.phase == .Open && st.readable && !st.mac_ended && st.credit() > 0 }
 
 priv fn Streams.deliver(mut s: Streams, i: u64, mut to_guest: Queue) -> Next needs { Mac } {
+    if s.all[i].guest_deaf { return s.discard(i) }
     let filled: u64 = 0
     while filled < ROOMS_PER_TURN {
         if !s.all[i].can_send() {
@@ -190,6 +191,22 @@ priv fn Streams.deliver(mut s: Streams, i: u64, mut to_guest: Queue) -> Next nee
         for _ in used..s.slots.len() { to_guest.unpop() }
         filled += used
         s.all[i].batch = if count == room { std.num.min(s.all[i].batch * 2, BATCH_MAX) } else { std.num.max(used, 1) }
+    }
+    .Again
+}
+
+/// The Mac resets a TCP connection that gets data after it stopped reading, and an answer on its way is lost with it.
+priv fn Streams.discard(mut s: Streams, i: u64) -> Next needs { Mac } {
+    let scrap: [u8; 16384] = [0; 16384]
+    for _ in 0..ROOMS_PER_TURN {
+        if !s.all[i].readable || s.all[i].mac_ended { return .Wait }
+        match try Mac.read(s.all[i].fd, mut scrap) {
+            .Ok(count) => s.all[i].mac_ended = count == 0
+            .Err(e) => if would_block(e) { s.all[i].readable = false } else {
+                s.give_up(i)
+                return .Wait
+            }
+        }
     }
     .Again
 }
@@ -277,7 +294,7 @@ priv fn Streams.guest_shuts(mut s: Streams, i: u64, flags: u32) needs { Mac } {
         s.post(s.all[i].key, OP_RESET, 0)
         s.leave(i)
     } else {
-        if s.all[i].guest_deaf { let _ = Mac.shut(s.all[i].fd, SHUT_READ) }
+        if s.all[i].guest_deaf { s.make_busy(s.all[i].key) }
         if s.all[i].backlog.is_empty() { s.settle(i) }
     }
 }

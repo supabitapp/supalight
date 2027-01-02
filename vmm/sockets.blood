@@ -11,7 +11,6 @@ priv const SOL_SOCKET: i32 = 0xffff
 priv const SO_NOSIGPIPE: i32 = 0x1022
 priv const BUFFERS: [i32; 2] = [0x1001, 0x1002]
 priv const ROOM: i32 = 1048576
-const SHUT_READ: i32 = 0
 const SHUT_WRITE: i32 = 1
 priv const F_SETFD: i32 = 2
 priv const F_SETFL: i32 = 4

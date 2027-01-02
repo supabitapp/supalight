@@ -5,8 +5,6 @@ priv const PATIENCE: u64 = 200000000
 priv const LOOK_AGAIN: u64 = 1000000000
 priv const FIRST_DELAY: u64 = 2000000
 priv const LONGEST_DELAY: u64 = 32000000
-priv const READY: u8 = 1
-priv const CONFIRM: u8 = 2
 priv const GATEWAY: u32 = 0xc00002fe
 priv const LISTENERS: u64 = 0
 priv const STOP: u64 = 1
@@ -24,12 +22,12 @@ priv struct Side {
 }
 
 @derive(Copy, Eq)
-priv enum Stage { Open, Connecting, Waiting, Confirming }
+priv enum Stage { Open, Connecting, Waiting }
 
 @derive(Copy)
 priv struct Link { serial: u64 = 0, stage: Stage = .Open, deadline: u64 = 0, delay: u64 = 0, wake: u64 = 0, timed: bool = false }
 
-/// Carries each connection that it accepts on to `target`. With a `lease`, the Mac waits to hear whether the target listens.
+/// Carries each connection that it accepts on to `target`. While `lease` lasts, a client from the Mac waits for the target to listen.
 struct Proxy {
     poller: std.sys.Poller
     target: Address
@@ -51,6 +49,8 @@ priv fn quiet(fd: i32) -> bool needs { Linux } {
     let byte: [u8; 1] = [0]
     (try Linux.receive(fd, mut byte, PEEK | DONTWAIT)) is .Err(error) && error.code == std.os.EAGAIN
 }
+
+priv fn gone(fd: i32) -> bool needs { Linux } { (try Linux.send(fd, [], NO_SIGNAL)) is .Err(_) }
 
 priv fn Proxy.watch(mut s: Proxy, side: u64, wanted: u8) needs { std.sys.Poll } {
     let token = s.links[side >> 1].serial << 32 | side << 4 | SIDES
@@ -108,8 +108,12 @@ priv fn Proxy.look_again(mut s: Proxy, link: u64) needs { Linux, std.sys.Poll } 
     s.links[link].wake = 0
     let client = link << 1
     if !s.sides[client | TARGET].pending.is_empty() {
-        let pointless = if s.sides[client].shut { s.ends_whole } else { (try Linux.send(s.sides[client].fd, [], NO_SIGNAL)) is .Err(_) }
-        if pointless { return s.close(link) }
+        let pointless = if s.sides[client].shut { s.ends_whole } else { gone(s.sides[client].fd) }
+        if pointless {
+            // Without this, the end of the connection would wait behind data that the target never reads.
+            let _ = (try Linux.set(s.sides[client | TARGET].fd, SOCKET, LINGER, [1, 0, 0, 0, 0, 0, 0, 0], 8)).ok()
+            return s.close(link)
+        }
     }
     s.settle(link)
 }
@@ -161,7 +165,6 @@ priv fn Proxy.established(mut s: Proxy, link: u64) needs { Linux, std.sys.Poll }
     s.links[link].stage = .Open
     s.links[link].wake = 0
     s.sides[link << 1 | TARGET].ready = true
-    if (Linux.write(s.sides[link << 1].fd, [READY]) ?? 0) != 1 { return s.close(link) }
     s.settle(link)
 }
 
@@ -178,7 +181,7 @@ priv fn Proxy.refused(mut s: Proxy, link: u64, code: i32) needs { Linux, std.sys
 }
 
 priv fn Proxy.present(s: Proxy, link: u64) -> bool needs { Linux } {
-    s.now < s.links[link].deadline && quiet(s.lease) && quiet(s.sides[link << 1].fd)
+    s.now < s.links[link].deadline && quiet(s.lease) && !gone(s.sides[link << 1].fd)
 }
 
 priv fn Proxy.attempt(mut s: Proxy, link: u64) needs { Linux, std.sys.Poll } {
@@ -200,7 +203,6 @@ priv fn Proxy.attempt(mut s: Proxy, link: u64) needs { Linux, std.sys.Poll } {
 }
 
 priv fn Proxy.advance(mut s: Proxy, link: u64, expired: bool) needs { Linux, std.sys.Poll } {
-    let client = s.sides[link << 1].fd
     match s.links[link].stage {
         .Open => if expired { s.look_again(link) },
         .Connecting => {
@@ -212,19 +214,7 @@ priv fn Proxy.advance(mut s: Proxy, link: u64, expired: bool) needs { Linux, std
             let code = std.bytes.load_u32_le(status, 0).to_i32()
             if code == 0 { s.established(link) } else { s.refused(link, code) }
         },
-        .Waiting => {
-            if !expired { return }
-            if !s.present(link) || (Linux.write(client, [CONFIRM]) ?? 0) != 1 { return s.close(link) }
-            s.links[link].stage = .Confirming
-            s.watch(link << 1, READ)
-            s.wake(link, s.links[link].deadline)
-        },
-        .Confirming => {
-            let reply: [u8; 1] = [0]
-            if expired || (Linux.read(client, mut reply) ?? 0) != 1 || reply[0] != CONFIRM { return s.close(link) }
-            s.watch(link << 1, 0)
-            s.attempt(link)
-        },
+        .Waiting => if expired { s.attempt(link) },
     }
 }
 

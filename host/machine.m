@@ -34,16 +34,9 @@ void sl_vm_failed(struct sl_life *life);
                               DISPATCH_TIME_FOREVER, 100 * NSEC_PER_MSEC);
 }
 
-- (void)accept:(int)client {
-    sl_client_arrived(self.life);
-    if (sl_vmm_hand_over(sl_dialer, client, 2375)) return;
-    close(client);
-    sl_client_left(self.life, self);
-}
-
 - (void)listen {
     flock(self.ready, LOCK_EX);
-    self.listener = sl_listen(self.api, dispatch_get_main_queue(), ^(int client) { [self accept:client]; });
+    self.listener = sl_listen(self.api, dispatch_get_main_queue(), ^(int client) { sl_hand_over(client, 2375); });
 }
 
 - (void)part {
@@ -114,6 +107,13 @@ static Machine *machine;
 void sl_arrived(int fd) {
     SLConnection *guest = [[SLConnection alloc] initWithDescriptor:fd];
     dispatch_async(dispatch_get_main_queue(), ^{ [machine.network arrived:guest]; });
+}
+
+void sl_hand_over(int client, uint32_t port) {
+    sl_client_arrived(machine.life);
+    if (sl_vmm_hand_over(sl_dialer, client, port)) return;
+    close(client);
+    sl_client_left(machine.life, machine);
 }
 
 void sl_left(void) { dispatch_async(dispatch_get_main_queue(), ^{ sl_client_left(machine.life, machine); }); }

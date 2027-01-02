@@ -15,6 +15,9 @@ const SOCKET: i32 = 1
 const RECEIVE_TIMEOUT: i32 = 20
 const REUSE: i32 = 2
 const FAILURE: i32 = 4
+const LINGER: i32 = 13
+const AHEAD: i32 = 0
+const AHEAD_MOST: i32 = 2
 const KEEPALIVE: i32 = 9
 const ORIGINAL_TARGET: i32 = 80
 const PEEK: i32 = 2
@@ -100,6 +103,8 @@ fn vsock(cid: u32, port: u32) -> Address {
 
 fn service(port: u32, flags: i32) -> i32 needs { Linux } fails { std.os.Errno } {
     let fd = Linux.socket(VSOCK.to_i32(), STREAM | flags, 0)?
+    // Linux sends 256 KiB ahead by default, and then waits for the Mac to pass it on.
+    for option in [AHEAD_MOST, AHEAD] { let _ = Linux.set(fd, VSOCK.to_i32(), option, [0, 0, 16, 0, 0, 0, 0, 0], 8)? }
     let local = vsock(ANY, port)
     let _ = Linux.bind(fd, local.bytes, local.size)?
     let _ = Linux.listen(fd, 4096)?

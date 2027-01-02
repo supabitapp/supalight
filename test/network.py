@@ -209,6 +209,19 @@ def callback(server, *flags, allowed=True, host="host.docker.internal"):
             raise RuntimeError("callback response did not arrive")
 
 
+def refused_upload(server):
+    upload = f"nc host.docker.internal {server.getsockname()[1]} -e sh -c 'head -c 8388608 /dev/zero 2>/dev/null; cat >/answer'; cat /answer"
+    for _ in range(8):
+        with ThreadPoolExecutor(1) as pool:
+            answer = pool.submit(docker, "run", "--rm", "--pull=never", IMAGE, "sh", "-c", upload)
+            client, _ = server.accept()
+            with client:
+                client.recv(1)
+                client.sendall(b"refused\n")
+            if answer.result() != "refused":
+                raise RuntimeError("a container lost the answer to an upload that the Mac refused")
+
+
 if __name__ == "__main__":
     published()
     scoped()
@@ -224,6 +237,7 @@ if __name__ == "__main__":
     datagram(lan(), socket.AF_INET, "127.0.0.1::", reachable=False)
     datagram("127.0.0.1", socket.AF_INET, "127.0.0.1::")
     with listen() as server:
+        refused_upload(server)
         callback(server)
         callback(server, "--add-host=host.docker.internal:host-gateway")
         network = docker("network", "create", f"test-{server.getsockname()[1]}")

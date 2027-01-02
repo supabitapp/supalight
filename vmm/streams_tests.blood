@@ -72,6 +72,9 @@ test "a client hears no word of ours, and gets its answer after the guest stops 
         let .Some(pair) = open_pair(SOCK_STREAM) else { assert false; return }
         let .Some(reply) = l.answer_client(pair.ours) else { assert false; return }
         l.say(Packet { op: OP_SHUTDOWN, flags: WONT_RECEIVE, ..reply }, b"")
+        let _ = Mac.write(pair.theirs, b"unwanted")?
+        l.streams.wake(News { token: key_of(reply.target_port, 7), readable: true, writable: false, ended: false, value: 0 })
+        assert l.hear() is .None
         l.say(Packet { op: OP_DATA, ..reply }, b"refused")
         assert read_some(pair.theirs).view_of() == b"refused"
         assert l.streams.closed.is_empty()

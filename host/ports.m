@@ -3,8 +3,6 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
-#include <netinet/tcp_fsm.h>
-#include <poll.h>
 #include <unistd.h>
 
 static void connectLoopback(uint16_t port, SLConnection *guest) {
@@ -49,43 +47,6 @@ static int bindPort(struct sl_request request, int family, int type) {
     return fd;
 }
 
-static BOOL pending(int client, SLConnection *lease) {
-    struct pollfd watch = {.fd = lease.fileDescriptor, .events = POLLIN};
-    if (watch.fd < 0 || poll(&watch, 1, 0) != 0) return NO;
-    struct tcp_connection_info tcp;
-    socklen_t size = sizeof(tcp);
-    if (getsockopt(client, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcp, &size)) return NO;
-    return tcp.tcpi_state == TCPS_ESTABLISHED || tcp.tcpi_state == TCPS_CLOSE_WAIT;
-}
-
-static void waitForContainer(int client, SLConnection *guest, SLConnection *lease) {
-    int fd = guest.fileDescriptor;
-    dispatch_queue_t queue = dispatch_get_main_queue();
-    dispatch_source_t input = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, fd, 0, queue);
-    __block BOOL ready = NO;
-    dispatch_source_set_event_handler(input, ^{
-        uint8_t status;
-        ssize_t length = recv(fd, &status, 1, MSG_DONTWAIT);
-        if (length < 0 && (errno == EINTR || errno == EAGAIN)) return;
-        if (length == 1 && pending(client, lease)) {
-            if (status == SL_TCP_CHECK && send(fd, &status, 1, MSG_DONTWAIT) == 1) return;
-            ready = status == SL_TCP_READY;
-        }
-        dispatch_source_cancel(input);
-    });
-    dispatch_source_set_cancel_handler(input, ^{
-        if (ready && pending(client, lease)) sl_forward(client, guest);
-        else {
-            [guest close];
-            close(client);
-        }
-    });
-    dispatch_resume(input);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, SL_TCP_WAIT_MS * NSEC_PER_MSEC), queue, ^{
-        dispatch_source_cancel(input);
-    });
-}
-
 static void publish(struct sl_request request, SLConnection *lease) {
     BOOL udp = request.operation == SL_UDP4 || request.operation == SL_UDP6;
     int family = request.operation == SL_TCP4 || request.operation == SL_UDP4 ? AF_INET : AF_INET6;
@@ -99,23 +60,9 @@ static void publish(struct sl_request request, SLConnection *lease) {
         sl_udp(fd, lease);
         return;
     }
-    static dispatch_queue_t arrivals;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        arrivals = dispatch_queue_create("supalight.arrivals", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
-    });
-    void (^receive)(int) = ^(int client) {
+    dispatch_source_t source = sl_listen(fd, dispatch_get_main_queue(), ^(int client) {
         setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &(int){1}, sizeof(int));
-        sl_dial(ntohl(request.service), ^(SLConnection *guest) {
-            if (guest && pending(client, lease)) waitForContainer(client, guest, lease);
-            else {
-                [guest close];
-                close(client);
-            }
-        });
-    };
-    dispatch_source_t source = sl_listen(fd, arrivals, ^(int client) {
-        dispatch_async(dispatch_get_main_queue(), ^{ receive(client); });
+        sl_hand_over(client, ntohl(request.service));
     });
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
     sl_ready(lease.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{

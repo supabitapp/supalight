@@ -37,12 +37,6 @@ void sl_ready(int fd, dispatch_source_type_t type, dispatch_block_t action) {
     dispatch_resume(source);
 }
 
-static void finish(int input, int output, dispatch_group_t group, BOOL failed) {
-    if (failed) shutdown(input, SHUT_RDWR);
-    shutdown(output, failed ? SHUT_RDWR : SHUT_WR);
-    dispatch_group_leave(group);
-}
-
 static void pump(int input, int output, dispatch_group_t group, NSData *pending, size_t skip) {
     static _Thread_local char buffer[1024 * 1024];
     const char *bytes = pending ? (const char *)pending.bytes + skip : NULL;
@@ -53,7 +47,10 @@ static void pump(int input, int output, dispatch_group_t group, NSData *pending,
             bytes = buffer;
             do count = read(input, buffer, sizeof(buffer)); while (count < 0 && errno == EINTR);
             if (count < 0 && errno == EAGAIN) break;
-            if (count <= 0) return finish(input, output, group, count < 0);
+            if (count <= 0) {
+                shutdown(output, SHUT_WR);
+                return dispatch_group_leave(group);
+            }
         }
         while (count) {
             ssize_t sent = write(output, bytes, count);
@@ -64,7 +61,7 @@ static void pump(int input, int output, dispatch_group_t group, NSData *pending,
                 sl_ready(output, DISPATCH_SOURCE_TYPE_WRITE, ^{ pump(input, output, group, rest, offset); });
                 return;
             }
-            if (sent <= 0) return finish(input, output, group, YES);
+            if (sent <= 0) return dispatch_group_leave(group);
             bytes += sent;
             count -= sent;
         }
@@ -73,10 +70,7 @@ static void pump(int input, int output, dispatch_group_t group, NSData *pending,
 }
 
 void sl_forward(int client, SLConnection *connection) {
-    sl_relay(client, connection.fileDescriptor, ^{ [connection close]; });
-}
-
-void sl_relay(int client, int guest, dispatch_block_t finished) {
+    int guest = connection.fileDescriptor;
     dispatch_group_t group = dispatch_group_create();
     dispatch_group_enter(group);
     dispatch_group_enter(group);
@@ -85,7 +79,7 @@ void sl_relay(int client, int guest, dispatch_block_t finished) {
     pump(client, guest, group, nil, 0);
     pump(guest, client, group, nil, 0);
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-        finished();
+        [connection close];
         close(client);
     });
 }
