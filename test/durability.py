@@ -178,10 +178,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="slv-dur-", dir="/tmp") as state, \
             tempfile.TemporaryDirectory(prefix="durability-", dir=ROOT / ".build") as parent:
         engine = Engine(Path(state) / "vm", image)
-        engine.start()
-        subprocess.run([ROOT / "test/pull", "linux/arm64", image], env=engine.env, check=True)
-        faults(engine, parent)
-        crashes(engine, parent, rounds)
+        try:
+            engine.start()
+            subprocess.run([ROOT / "test/pull", "linux/arm64", image], env=engine.env, check=True)
+            faults(engine, parent)
+            crashes(engine, parent, rounds)
+        finally:
+            engine.stop()
 
 
 main()

@@ -52,7 +52,7 @@ insmod /lib/flow.ko || echo "Using standard TCP segmentation" >&2
 iptables -w -P FORWARD DROP
 echo 1 >/proc/sys/net/ipv4/ip_forward
 echo 1 >/proc/sys/net/ipv4/ip_nonlocal_bind
-echo "$((40000 + $(od -An -tu1 -N1 /dev/urandom) * 70)) 60999" >/proc/sys/net/ipv4/ip_local_port_range
+echo "40000 60999" >/proc/sys/net/ipv4/ip_local_port_range
 echo 1 >/proc/sys/net/ipv6/ip_nonlocal_bind
 echo 1048576 >/proc/sys/vm/max_map_count
 # Docker ignores dummy interfaces when it picks the address of a swarm.
