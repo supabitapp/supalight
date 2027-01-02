@@ -112,26 +112,17 @@ test "a replaced volume closes the browser" {
     }
 }
 
-test "an open file in a volume can be read and copied but not changed" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
-        let s = browsing_volume()
-        s.files.pane = .Text
-        s.files.doc = editing("one two").files.doc
-        let keys: [u32; 3] = ['a', 'c', 'x']
-        for ch in keys { update_files(mut s, .Input { input: .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }, view: FACE }) }
-        update_files(mut s, .Input { input: .Key { key: .Backspace, mods: ui.Mods {} }, view: FACE })
-        write(mut s, "x")
-        assert s.clipboard == .Some("one two") && s.files.doc.text.text == "one two"
-    }
+test "an open file in a volume cannot be changed" {
+    let s = browsing_volume()
+    s.files.pane = .Text
+    s.files.doc = editing("one two").files.doc
+    assert !edit_file(mut s, "changed") && s.files.doc.text == "one two" && !s.files.dirty()
 }
 
-test "the question must be answered before a volume is read, and only files download" {
+test "a volume says whether it may be read" {
     let s = browsing_volume()
     s.agreed = false
-    let asked = press(s, ["root", "content", "empty", "action"])
-    assert asked.len() == 1 && asked[0] is .FileAction { action: .Allow }
+    assert s.screen_view().files is .Some(f) && f.volume && !f.agreed
     s.agreed = true
-    assert activate(s, ["in-/etc", "rows", "item-nginx", "download"]).is_empty() && activate(s, ["bar", "upload"]).is_empty()
-    let saved = activate(s, ["in-/etc", "rows", "item-hosts", "download"])
-    assert saved.len() == 1 && saved[0] is .FileAction { action: .Download { path, .. } } && path == "/etc/hosts"
+    assert s.screen_view().files is .Some(f) && f.agreed
 }

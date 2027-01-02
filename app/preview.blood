@@ -24,8 +24,8 @@ priv const VOLUMES: str = r#"{"Volumes":[{"Name":"shop_db","CreatedAt":"2026-12-
 
 fn answer(body: str) -> Vec<u8> { std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\n$body") }
 
-fn sample(dark: bool) -> supalight.app.State {
-    let s = supalight.app.State { home: "", dark, now: 1800000000 }
+fn sample() -> supalight.app.State {
+    let s = supalight.app.State { home: "", now: 1800000000 }
     s.receive(.Containers, answer(CONTAINERS))
     s.receive(.Images, answer(IMAGES))
     s.receive(.Volumes, answer(VOLUMES))
@@ -65,7 +65,7 @@ priv fn resources(mut s: supalight.app.State, name: str) {
         }
     }
     if name == "settings" {
-        s.section = .Settings
+        s.preferences.open = true
         s.preferences.report = .Some(supalight.app.SettingsReport {
             chosen: supalight.app.ChosenSettings { cpus: 6, cpus_from: .Saved, memory: 8192, memory_from: .Default, sync: "fsync", sync_from: .Default }
             cores: 12, physical: 32768, pending: false
@@ -84,8 +84,8 @@ priv fn resources(mut s: supalight.app.State, name: str) {
     }
 }
 
-priv fn screen(name: str, dark: bool) -> supalight.app.State {
-    let s = sample(dark)
+priv fn scene(name: str) -> supalight.app.State {
+    let s = sample()
     resources(mut s, name)
     if name == "images" { s.section = .Images }
     if name == "volumes" { s.section = .Volumes }
@@ -144,19 +144,10 @@ priv fn screen(name: str, dark: bool) -> supalight.app.State {
     s
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
-        let name = std.sys.Env.arg(0) ?? "containers"
-        let dark = std.sys.Env.arg(1) != .Some("light")
-        let runner = ui.app.Runner.open<ui.app.Main, supalight.app.Msg>()
-        defer runner.close()
-        let state = screen(name, dark)
-        while runner.next(
-            mut state,
-            { s, mut shell => shell.window_with(ui.app.MAIN, "Supalight", ui.app.WindowSpec { kind: supalight.app.WINDOW, theme: s.theme() }) },
-            { _, s, mut v => supalight.app.draw(s, mut v) },
-            { mut _s, move _msg, mut _cmds => () },
-        ) { supalight.app.follow(mut runner, mut state) }
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let s = scene(std.sys.Env.arg(0) ?? "containers")
+        std.sys.Stdio.write_out("${s.screen()}\n${s.log_lines()}\n${s.file_rows()}\n${std.json.encode(s.files.doc.text)}\n")?
         0
     }
 }

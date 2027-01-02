@@ -10,7 +10,6 @@ struct TerminalGrid: Equatable {
 struct TerminalEffects {
     var replies: [UInt8] = []
     var bell = false
-    var clipboard: String?
 }
 
 struct TerminalScrollPosition: Equatable {
@@ -24,7 +23,6 @@ struct TerminalScrollPosition: Equatable {
 final class TerminalEngine {
     static let scrollbackLines = 10_000
     static let scrollbackBytes = 128 << 20
-    static let clipboardBytes = 4 << 20
     static let longestHold = Duration.seconds(1)
 
     let terminal: GhosttyTerminal?
@@ -221,13 +219,11 @@ final class TerminalEngine {
     private func configure() {
         var lines = Self.scrollbackLines
         var bytes = Self.scrollbackBytes
-        var clipboard = Self.clipboardBytes
         var images = UInt64(0)
         var blink = true
         var clusters = GhosttyTerminalModeConfig(mode: VtMode.graphemeClusters.packed, value: true)
         _ = ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, &lines)
         _ = ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, &bytes)
-        _ = ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES, &clipboard)
         _ = ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &images)
         _ = ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK, &blink)
         _ = ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_MODE_DEFAULT, &clusters)
@@ -253,20 +249,12 @@ final class TerminalEngine {
             out.pointee = theme.scheme
             return true
         }
-        let clipboard: GhosttyTerminalClipboardWriteFn = { _, context, write in
-            guard let engine = TerminalEngine.from(context), let write else { return }
-            var reply = GhosttyClipboardWriteReply()
-            reply.size = MemoryLayout<GhosttyClipboardWriteReply>.size
-            reply.result = engine.copy(write.pointee) ? GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS : GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED
-            write.pointee.reply?(write, &reply)
-        }
         _ = ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_USERDATA, Unmanaged.passUnretained(self).toOpaque())
         install(GHOSTTY_TERMINAL_OPT_WRITE_PTY, unsafeBitCast(reply, to: UnsafeRawPointer.self))
         install(GHOSTTY_TERMINAL_OPT_BELL, unsafeBitCast(bell, to: UnsafeRawPointer.self))
         install(GHOSTTY_TERMINAL_OPT_RENDER_HOLD, unsafeBitCast(hold, to: UnsafeRawPointer.self))
         install(GHOSTTY_TERMINAL_OPT_SIZE, unsafeBitCast(size, to: UnsafeRawPointer.self))
         install(GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, unsafeBitCast(scheme, to: UnsafeRawPointer.self))
-        install(GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, unsafeBitCast(clipboard, to: UnsafeRawPointer.self))
     }
 
     private func install(_ option: GhosttyTerminalOption, _ callback: UnsafeRawPointer) {
@@ -280,13 +268,5 @@ final class TerminalEngine {
     private func hold(_ held: Bool) {
         if held { frame.capture(terminal) }
         heldSince = held ? .now : nil
-    }
-
-    private func copy(_ write: GhosttyClipboardWrite) -> Bool {
-        guard write.location == GHOSTTY_CLIPBOARD_LOCATION_STANDARD else { return false }
-        let contents = UnsafeBufferPointer(start: write.contents, count: write.contents == nil ? 0 : write.contents_len)
-        guard let text = contents.first(where: { Vt.string($0.mime).hasPrefix("text/plain") }) else { return false }
-        effects.clipboard = Vt.string(text.data)
-        return true
     }
 }

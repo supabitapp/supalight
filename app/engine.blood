@@ -1,19 +1,5 @@
 namespace supalight.app
 
-priv extern service Updates {
-    fn start() = "sl_start_updates"
-}
-
-priv extern service Install {
-    fn move_to_applications() -> bool = "sl_install_move"
-    fn offer_links() = "sl_install_offer_links"
-}
-
-const WINDOW: ui.app.WindowKind = ui.app.WindowKind.Standard {
-    initial_size: ui.Size { w: 860.0, h: 560.0 }
-    min: .Some(ui.Size { w: 620.0, h: 360.0 })
-}
-
 fn resource(name: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.NotFound } {
     let bin = std.path.parent(std.sys.Process.self_path()?)?
     std.path.normalize(std.path.join(bin, "../Resources/$name"))
@@ -67,7 +53,7 @@ fn refresh(mut s: State) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
         .Images => { let _ = call(mut s, .Images) }
         .Volumes => { let _ = call(mut s, .Volumes) }
         .Networks => reload_resources(mut s)
-        .Storage | .Settings => {}
+        .Storage => {}
     }
 }
 
@@ -82,7 +68,7 @@ fn show(mut s: State, move open: Option<str>, tab: Tab) needs { std.os.Libc, std
     refresh(mut s)
 }
 
-priv fn ready(mut s: State, fd: i32) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
+fn ready(mut s: State, fd: i32) needs { std.os.Libc, std.sys.Net, std.sys.Clock } {
     let .Some(at) = std.slice.find_index(s.calls, { c => c.fd == fd }) else { return }
     let open = try {
         std.sys.read_fd_within(fd, "docker.sock", mut s.calls[at].reply, 0, false)? != 0
@@ -98,7 +84,7 @@ priv fn ready(mut s: State, fd: i32) needs { std.os.Libc, std.sys.Net, std.sys.C
             change(mut s, created.id, "POST", "/containers/${created.id}/start")
             if s.image is .Some(panel) && panel.page == .Run && panel.create() == purpose {
                 s.section = .Containers
-                s.listing.search = .None
+                s.search = .None
                 show(mut s, .None, .Logs)
             }
         } else { s.problem = "Docker did not return a container ID." }
@@ -171,22 +157,16 @@ priv fn settle(mut s: State, mut child: Option<std.sys.IoChild>) needs { std.os.
     s.engine = .Failed { reason: if reason == "" { "The engine did not start." } else { move reason } }
 }
 
-priv fn dark() -> bool needs { std.sys.Process } {
-    let query = std.sys.command("/usr/bin/defaults")
-    query.args = ["read", "-g", "AppleInterfaceStyle"]
-    let output: Option<std.sys.Output> = try std.sys.Process.run(query)
-    match output { .Some(o) => std.text.from_utf8_lossy(o.stdout).contains("Dark"), .None => false }
-}
-
 fn begin(mut s: State, mut child: Option<std.sys.IoChild>) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock } {
     s.engine = .Running
     refresh(mut s)
     if s.engine is .Stopped { power(mut s, mut child, true) }
 }
 
-pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
+pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock } {
     match move msg {
-        .SettingsAction { action } => update_settings(mut s, move action)
+        .Settings { action } => update_settings(mut s, move action)
+        .Filter { query } => s.search = .Some(ListSearch { section: s.section, query: move query })
         .BrowseVolume { name, made } => {
             cancel_detail(mut s)
             s.reset_detail(.None, .Files)
@@ -203,7 +183,7 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
         }
         .ImagePage { page } => if std.mem.replace(mut s.image, .None) is .Some(i) { s.image = .Some(ImagePanel { page, ..i }) }
         .Input { field: .Network, text } => s.network_name = move text
-        .ReloadResources => reload_resources(mut s)
+        .Reload => reload_resources(mut s)
         .AddNetwork => {
             if s.network_name != "" && s.network_issue() == "" {
                 let name = s.network_name.clone()
@@ -241,12 +221,9 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
         }
         .SelectTab { tab } => select_tab(mut s, tab)
         .OpenTab { id, tab } => show(mut s, .Some(move id), tab)
-        .Copy { text } => s.clipboard = .Some(move text)
-        .ListAction { action } => update_list(mut s, move action)
-        .LogAction { action } => update_logs(mut s, move action)
-        .InfoAction { action } => update_info(mut s, move action)
-        .TerminalAction { action } => update_terminal(mut s, move action)
-        .FileAction { action } => update_files(mut s, move action)
+        .Log { action } => update_logs(mut s, move action)
+        .Terminal { action } => update_terminal(mut s, move action)
+        .File { action } => update_files(mut s, move action)
         .Show { section } => {
             s.section = section
             s.asking = .None
@@ -289,43 +266,22 @@ pub fn update(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>) n
             s.asking = .None
             s.problem = ""
         }
-        .Visit { address } => ui.desktop.open_url("http://$address") catch { e => s.problem = "Cannot open $address: $e" }
         .Power => power(mut s, mut child, !(s.engine is .Running))
-        .Tick => {
-            settle(mut s, mut child)
-            if s.polls() { refresh(mut s) }
-        }
-        .Ready { fd } => ready(mut s, fd)
-        .Window { info } => {
-            let returned = info.focused && !s.focused
-            s.focused = info.focused
-            if returned {
-                s.dark = dark()
-                if s.engine is .Running | .Stopped { refresh(mut s) }
-            }
+        .Peek => if s.engine is .Running | .Stopped { refresh(mut s) }
+        .Focus { on } => {
+            let returned = on && !s.focused
+            s.focused = on
+            if returned && s.engine is .Running | .Stopped { refresh(mut s) }
         }
     }
 }
 
-fn dispatch(mut s: State, move msg: Msg, mut child: Option<std.sys.IoChild>, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } {
-    update(mut s, move msg, mut child)
-    if std.mem.replace(mut s.listing.focus, .None) is .Some(id) { cmds.focus(id) }
-    focus_terminal(mut s, mut cmds)
+fn tick(mut s: State, mut child: Option<std.sys.IoChild>) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    settle(mut s, mut child)
+    if s.polls() { refresh(mut s) }
 }
 
-priv fn declare(s: State, mut shell: ui.app.Shell<ui.app.Main, Msg>) {
-    shell.window_with(ui.app.MAIN, "Supalight", ui.app.WindowSpec { kind: WINDOW, theme: s.theme() })
-    shell.on_change { info => .Window { info } }
-    for c in s.calls { shell.fd(c.fd, .Ready { fd: c.fd }) }
-    watch_files(s, mut shell)
-    if s.waiting() {
-        shell.every("tick", std.time.millis(50), .Tick)
-    } else if s.polls() {
-        shell.every("tick", std.time.millis(1000), .Tick)
-    }
-}
-
-priv fn setup() -> str needs { std.sys.Process } {
+fn setup() -> str needs { std.sys.Process } {
     let script: Option<str> = try resource("setup")
     let .Some(path) = move script else { return "The app is incomplete. Install it again." }
     let command = std.sys.command(path)
@@ -336,45 +292,4 @@ priv fn setup() -> str needs { std.sys.Process } {
         if reason != "" { return reason }
     }
     "Could not install the command-line tools. Reopen Supalight to try again."
-}
-
-pub fn main() -> u8 fails { std.NotFound } {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, ui.WindowHost, ui.desktop.Host.Live, MenuBarSys } {
-        let home = std.sys.Env.var_non_empty("SUPALIGHT_HOME") ?? std.path.join(std.os.env("HOME")?, ".supalight")
-        let personal = std.sys.Env.var_non_empty("SUPALIGHT_HOME").is_none()
-        if personal && (provide { Install } { Install.move_to_applications() }) { return 0 }
-        let problem = if personal { setup() } else { "" }
-        let state = State { home, dark: dark() }
-        let child: Option<std.sys.IoChild> = .None
-        begin(mut state, mut child)
-        state.problem = move problem
-        provide { Updates } { Updates.start() }
-        if personal { provide { Install } { Install.offer_links() } }
-        let bar = MenuBar { fd: MenuBarSys.open() }
-        let terminals = Terminals.new(resource("bin/docker") ?? "", state.home)
-        defer close_terminals(move terminals)
-        let runner = ui.app.Runner.open<ui.app.Main, Msg>()
-        defer runner.close()
-        let jobs = FileJobs {}
-        defer close_files(move jobs)
-        while runner.next(
-            mut state,
-            { s, mut shell =>
-                declare(s, mut shell)
-                watch_terminals(terminals, mut shell)
-                watch_menubar(bar, mut shell)
-            },
-            { _, s, mut v => draw(s, mut v) },
-            { mut s, move msg, mut cmds => dispatch(mut s, move msg, mut child, mut cmds) },
-        ) {
-            if drive_files(mut state, mut jobs) { runner.invalidate(ui.app.MAIN) }
-            if drive_settings(mut state) { runner.invalidate(ui.app.MAIN) }
-            copy_pending(mut runner, mut state)
-            follow(mut runner, mut state)
-            drive_terminals(mut runner, mut state, mut terminals)
-            drive_menubar(mut runner, mut state, mut child, mut bar)
-        }
-        abandon(move child)
-        0
-    }
 }

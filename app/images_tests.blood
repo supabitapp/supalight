@@ -6,7 +6,7 @@ priv const IMAGE_TAG: str = "registry.example.com/team/platform/service-with-a-l
 priv const IMAGE_INFO: str = r#"{"RepoTags":["registry.example.com/team/platform/service-with-a-long-name:2026.12.30-rc1"],"Architecture":"arm64","Variant":"v8","Os":"linux","Config":{"Entrypoint":["/start.sh"],"Cmd":["nginx","-g","daemon off;"],"WorkingDir":"","User":"","Env":["PATH=/usr/bin","TOKEN=one=two"],"ExposedPorts":{"8125/udp":{},"80/tcp":{}},"Volumes":null},"RootFS":{"Layers":["sha256:e74975891812079bf71c870c65d949f23499399a9347ff0154c225fd8abdd498"]}}"#
 
 priv fn image_open(page: ImagePage) -> State {
-    let s = preview.sample(true)
+    let s = preview.sample()
     s.section = .Images
     s.images = [Image { id: IMAGE_ID, tags: .Some([IMAGE_TAG]), created: 1799740800, size: 53100000 }]
     s.image = .Some(ImagePanel { id: IMAGE_ID, title: IMAGE_TAG, size: 53100000, page })
@@ -25,25 +25,10 @@ priv fn image_filled(s: State, name: str, host: str, guest: str) -> State {
     filled
 }
 
-priv fn image_id(path: str) -> ui.Id {
-    let id = ui.key("window").child("root").child("content")
-    for part in path.split("/") { id = id.child(part) }
-    id
-}
-
 priv fn image_waiting(s: State, purpose: Purpose) -> State {
     let waiting = s.clone()
     waiting.calls.push(Call { fd: -1, purpose: purpose.clone(), reply: std.bytes.Bytes.new() })
     waiting
-}
-
-priv fn image_enter(s: State, field: str) -> Vec<Msg> {
-    let probe = Probe { s: s.clone(), sent: [] }
-    let scene = info_scene(s, 560.0)
-    scene.input_with(mut probe, .Focus { id: image_id("run/$field/value") }, paint, note)
-    scene.input_with(mut probe, .Key { key: .Enter }, paint, note)
-    let Probe { sent, .. } = move probe
-    sent
 }
 
 priv fn image_notes(s: State, name: str, host: str, guest: str) -> Vec<str> {
@@ -115,57 +100,10 @@ test "names and Mac ports that other containers use are refused before Docker is
     assert image_notes(s, "", "8080", "80").is_empty()
 }
 
-test "the button and Enter run the image only when the form is ready" {
-    let s = image_loaded(.Run)
-    let button = image_id("run/actions/start")
-    let ready = image_filled(s, "edge", "9000", "80")
-    let sent = info_press(ready, button)
-    assert sent.len() == 1 && sent[0] is .RunImage
-    for field in ["Container name", "Mac port", "Container port"] {
-        let entered = image_enter(ready, field)
-        assert entered.len() == 1 && entered[0] is .RunImage
-    }
-    let unready = image_filled(s, "edge", "9000", "0")
-    assert info_press(unready, button).is_empty() && image_enter(unready, "Mac port").is_empty()
-    assert info_press(image_waiting(ready, .CreateContainer { path: "", body: "" }), button).is_empty()
-}
-
-test "form fields are announced by their label" {
-    let spoken = info_scene(image_loaded(.Run), 560.0).a11y.speak(image_id("run/Mac port/value"))
-    assert spoken.contains("Mac port")
-}
-
 test "an image without a default command cannot be run" {
     let s = image_loaded(.Run, r#"{"Config":{"Entrypoint":null,"Cmd":null}}"#)
     assert s.image is .Some(i) && i.issue() != ""
-    assert info_scene(s, 560.0).rect_of(image_id("run/actions/start")).is_none()
-}
-
-test "a tag that moved to another image is not run from the old one" {
-    let s = image_loaded(.Run)
-    s.images[0].tags = .None
-    let sent = info_press(s, image_id("empty/action"))
-    assert sent.len() == 1 && sent[0] is .Back
-}
-
-test "a request that ended without an answer can be tried again" {
-    for (page, purpose) in [(ImagePage.Details, Purpose.ImageInfo { id: IMAGE_ID }), (ImagePage.History, Purpose.ImageHistory { id: IMAGE_ID })] {
-        let s = image_open(page)
-        assert info_press(image_waiting(s, purpose), image_id("empty/action")).is_empty()
-        let sent = info_press(s, image_id("empty/action"))
-        assert sent.len() == 1 && sent[0] is .Image { id, page: again } && id == IMAGE_ID && again == page
-    }
-}
-
-test "details show shortened values and copy whole ones" {
-    let s = image_loaded(.Details)
-    for (row, whole) in [("image/0", IMAGE_TAG), ("image/1", IMAGE_ID), ("starts/1", "nginx -g 'daemon off;'"), ("environment/1", "one=two"), ("layers/0", IMAGE_LAYER)] {
-        let sent = info_press(s, image_id("details/sections/$row/copy"))
-        assert sent.len() == 1 && sent[0] is .Copy { text } && text == whole
-    }
-    let scene = info_scene(s, 2000.0)
-    assert scene.a11y.speak(image_id("details/sections/image/2/value/text")).contains("linux/arm64/v8")
-    assert scene.a11y.speak(image_id("details/sections/environment/1/value/text")).contains("Hidden")
+    assert run_of(s) is .Some(run) && !run.ready && run.command == .Some("")
 }
 
 test "build steps read like the Dockerfile that made them" {
@@ -194,22 +132,37 @@ test "build steps read like the Dockerfile that made them" {
 test "a very long build step is cut for display but copied whole" {
     let command = "RUN echo é${"0123456789é".repeat(1000)}"
     let step = BuildStep { command: command.clone() }
-    assert step.text().body.len() < 5000 && step.text().body.ends_with("…")
     let s = image_open(.History)
     s.receive(.ImageHistory { id: IMAGE_ID }, preview.answer("[${std.json.encode(step)}]"))
-    let sent = info_press(s, image_id("history/0/about/copy"))
-    assert sent.len() == 1 && sent[0] is .Copy { text } && text == command
+    assert s.screen_view().image is .Some(i) && i.history == .Ready && i.steps[0].body.len() < 5000 && i.steps[0].body.ends_with("…") && i.steps[0].command == command
 }
 
-test "image pages fit the smallest window" {
+priv fn run_of(s: State) -> Option<RunView> { match s.screen_view().image { .Some(i) => .Some(i.run.clone()), .None => .None } }
+
+test "an image runs only while its form is complete and nothing is starting" {
     let s = image_loaded(.Run)
-    s.receive(.ImageHistory { id: IMAGE_ID }, preview.answer(r#"[{"CreatedBy":"RUN /bin/sh -c KEY=e09fa32f0a0eab2b879ccbbc4d0e4fb9751486eedda75e35fac65802cc9faa266425edf83e261137a2f4d16281ce2c1a5f4502930fe75154723da014214f0655","Size":43500000,"Created":1799740800}]"#))
-    for (page, last) in [(ImagePage.Details, "details/sections/image/0/copy"), (ImagePage.History, "history/0/about/copy"), (ImagePage.History, "history/0/command"), (ImagePage.Run, "run/Command/copy"), (ImagePage.Run, "run/Mac port/value")] {
-        if s.image is .Some(i) { s.image = .Some(ImagePanel { page, ..i.clone() }) }
-        let scene = info_scene(s, 360.0)
-        for path in ["top/size", last.clone()] {
-            let .Some(rect) = scene.rect_of(image_id(path)) else { fail std.NotFound {} }
-            assert rect.w > 0.0 && rect.x > SIDEBAR && rect.x + rect.w <= 620.0
-        }
-    }
+    let ready = image_filled(s, "edge", "9000", "80")
+    assert run_of(ready) is .Some(run) && run.ready && run.host.note.contains("127.0.0.1:9000 to port 80")
+    assert run_of(image_filled(s, "edge", "9000", "0")) is .Some(run) && !run.ready && run.guest.wrong && !run.host.wrong
+    assert run_of(image_waiting(ready, .CreateContainer { path: "", body: "" })) is .Some(run) && run.creating && !run.ready
+}
+
+test "a tag that moved to another image is not run from the old one" {
+    let s = image_loaded(.Run)
+    s.images[0].tags = .None
+    assert run_of(s) is .Some(run) && !run.tagged && !run.ready
+}
+
+test "a request that ended without an answer is told apart from a slow one" {
+    let s = image_open(.Details)
+    assert image_waiting(s, .ImageInfo { id: IMAGE_ID }).screen_view().image is .Some(i) && i.details.load == .Waiting && i.history == .Failed
+    assert image_waiting(s, .ImageHistory { id: IMAGE_ID }).screen_view().image is .Some(i) && i.details.load == .Failed && i.history == .Waiting
+}
+
+test "details show shortened values and keep whole ones to copy" {
+    let .Some(i) = image_loaded(.Details).screen_view().image else { assert false; return }
+    let rows = i.details.sections
+    assert rows[0].rows[0].copy == .Some(IMAGE_TAG) && rows[0].rows[1].copy == .Some(IMAGE_ID) && rows[0].rows[1].text.len() == 12
+    assert rows[0].rows[2].text == "linux/arm64/v8" && rows[1].rows[1].copy == .Some("nginx -g 'daemon off;'")
+    assert rows[2].rows[1].kind == .Secret && rows[2].rows[1].copy == .Some("one=two") && rows[3].rows[0].copy == .Some(IMAGE_LAYER)
 }

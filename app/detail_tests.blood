@@ -1,7 +1,7 @@
 namespace supalight.app
 
 test "only the visible container panel requests data" {
-    let s = preview.sample(false)
+    let s = preview.sample()
     assert s.detail_request().is_none()
     s.open = .Some("web")
     assert s.detail_request() == .Some(.Logs { id: "web" })
@@ -19,7 +19,7 @@ test "only the visible container panel requests data" {
 }
 
 test "switching tabs or containers ignores late detail responses" {
-    let s = preview.sample(true)
+    let s = preview.sample()
     s.open = .Some("web")
     s.tab = .Info
     assert !s.receive(.Logs { id: "web" }, preview.answer("late\n"))
@@ -30,7 +30,7 @@ test "switching tabs or containers ignores late detail responses" {
 }
 
 test "a removed container cannot keep polling or show logs for its replacement" {
-    let s = preview.sample(true)
+    let s = preview.sample()
     s.open = .Some("web")
     s.logs = ["old"]
     assert s.receive(.Containers, preview.answer(r#"[{"Id":"other","Names":["/shop-web-1"]}]"#))
@@ -40,7 +40,7 @@ test "a removed container cannot keep polling or show logs for its replacement" 
 }
 
 test "replacing a tag or volume name closes the old selection" {
-    let s = preview.sample(false)
+    let s = preview.sample()
     s.section = .Images
     s.image = .Some(ImagePanel { id: "sha256:node", title: "node:22-slim", size: 229000000 })
     assert s.receive(.Images, preview.answer(r#"[{"Id":"other","RepoTags":["node:22-slim"]}]"#))
@@ -53,7 +53,7 @@ test "replacing a tag or volume name closes the old selection" {
 }
 
 test "a late resource failure cannot replace the current screen or its error" {
-    let s = preview.sample(false)
+    let s = preview.sample()
     let refused = std.bytes.of_str("HTTP/1.0 404 Not Found\r\n\r\n{}")
     s.section = .Networks
     s.network_id = "current"
@@ -68,7 +68,7 @@ test "a late resource failure cannot replace the current screen or its error" {
 }
 
 test "a network gaining a member cancels a pending deletion" {
-    let s = preview.sample(false)
+    let s = preview.sample()
     s.section = .Networks
     s.receive(.Networks, preview.answer(r#"[{"Id":"test","Name":"test","Scope":"local","Driver":"bridge"}]"#))
     s.network_id = "test"

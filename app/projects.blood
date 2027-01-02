@@ -1,7 +1,6 @@
 namespace supalight.app
 
 priv const PROJECT_LINES: u64 = 1000
-priv const SOURCE_WIDEST: f32 = 160.0
 
 struct ProjectLine { at: i64, text: str }
 
@@ -18,7 +17,7 @@ pub struct Project { name: str, logs: bool = false, feeds: Vec<ProjectFeed> = []
 
 fn State.combined(s: State) -> bool { s.project is .Some(p) && p.logs }
 
-priv fn State.members(s: State, project: str) -> [Container] from { s } {
+fn State.members(s: State, project: str) -> [Container] from { s } {
     let start = std.slice.find_index(s.containers, { c => c.project() == project }) ?? s.containers.len()
     let end = start
     while end < s.containers.len() && s.containers[end].project() == project { end += 1 }
@@ -95,12 +94,6 @@ fn split_source(s: State, message: str) -> (str, str) {
     (message[1..end].clone(), message[end + 2..message.len()].clone())
 }
 
-fn source_width(s: State, mut v: ui.View<Msg>) -> f32 {
-    let widest: f32 = 0.0
-    if s.project is .Some(p) && p.logs { for f in p.feeds { widest = std.num.max(widest, v.measure_text(f.source, LOG_FONT)) } }
-    std.num.min(widest, SOURCE_WIDEST)
-}
-
 priv fn Project.trouble(p: Project) -> str {
     let reasons: Vec<str> = []
     for f in p.feeds { if f.trouble != "" && !reasons.contains(f.trouble) { reasons.push(f.trouble.clone()) } }
@@ -143,50 +136,4 @@ fn receive_project(mut s: State, project: str, id: str, reply: Reply) {
     let ready = p.stale && !std.slice.any(s.calls, { c => c.purpose is .ProjectLogs { .. } })
     s.project = .Some(move p)
     if ready { publish_project(mut s) }
-}
-
-priv fn project_action(s: State, l: Look, mut v: ui.View<Msg>, key: str, label: str, symbol: str, act: Act, move ids: Vec<str>) {
-    if ids.is_empty() { return }
-    if std.slice.any(ids, { id => s.busy(id) }) { return v.spacer(key, .Fixed { pt: ACTION }, .Fixed { pt: ACTION }) }
-    icon_button(l, mut v, key, label, symbol, .Do { act, ids: move ids })
-}
-
-priv fn project_top(s: State, l: Look, mut v: ui.View<Msg>, name: str, members: [Container]) {
-    let running = [c.id.clone() for c in members if c.running()]
-    let stopped = [c.id.clone() for c in members if !c.running()]
-    let busy = std.slice.any(members, { c => s.busy(c.id) })
-    let summary = if members.is_empty() { "" } else if busy { "Updating…" } else { "${running.len()} of ${members.len()} running" }
-    let some = !running.is_empty() && !stopped.is_empty()
-    v.row("project-top", ui.Box { h: .Fixed { pt: 60.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        icon_button(l, mut v, "back", "Back to containers", "chevron.left", .Back)
-        line(mut v, "project", name, 15.0, ui.FACE_SEMIBOLD, l.t.text)
-        v.describe_heading()
-        if summary != "" {
-            words(mut v, "summary", summary, 12.0, ui.FACE_REGULAR, l.t.muted, .Hug)
-            v.describe_live_polite()
-        }
-        if members.is_empty() { return }
-        v.row("actions", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-            project_action(s, l, mut v, "start", if some { "Start stopped containers in $name" } else { "Start $name" }, "play.fill", .Start, stopped.clone())
-            project_action(s, l, mut v, "restart", if some { "Restart running containers in $name" } else { "Restart $name" }, "arrow.clockwise", .Restart, running.clone())
-            project_action(s, l, mut v, "stop", "Stop $name", "stop.fill", .Stop, running.clone())
-            icon_button(l, mut v, "delete", "Delete $name", "trash", .Ask { target: .Containers { ids: [c.id.clone() for c in members], name: name.clone() } })
-        }
-    }
-}
-
-fn project_view(s: State, l: Look, mut v: ui.View<Msg>, p: Project) {
-    let members = s.members(p.name)
-    project_top(s, l, mut v, p.name, members)
-    let stay: Msg = .ListAction { action: .CloseMenu }
-    v.row("project-tabs", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, bottom: 7.0 } }) { mut v =>
-        panel_button(l, mut v, "Services", !p.logs, if p.logs { .Project { name: p.name.clone(), logs: false } } else { stay.clone() })
-        panel_button(l, mut v, "Combined logs", p.logs, if p.logs { stay.clone() } else { .Project { name: p.name.clone(), logs: true } })
-    }
-    ui.kit.divider_h(mut v, "rule", l.theme)
-    if members.is_empty() { return empty(l, mut v, "No containers in this project", "Run docker compose up in its folder to bring the services back.", "") }
-    if p.logs { return logs(s, l, mut v) }
-    v.scroll("services", ui.Box { pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 12.0 }, ..ui.Box.fill() }) { mut v =>
-        for c in members { container_row(s, l, mut v, c) }
-    }
 }

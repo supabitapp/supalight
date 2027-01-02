@@ -123,7 +123,6 @@ import GhosttyVt
 
     private func perform(_ effects: TerminalEffects) {
         transmit(effects.replies)
-        if let text = effects.clipboard { write(text) }
         if effects.bell { ring() }
     }
 

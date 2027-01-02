@@ -5,7 +5,7 @@ priv const INSPECT_RUNNING: str = r#"{"Id":"8f3b1c2d4e5f60718293a4b5c6d7e8f90123
 priv const INSPECT_STOPPED: str = r#"{"Id":"one-off","Name":"/one-off","Image":"sha256:alpine","Path":"sh","Args":[],"RestartCount":0,"State":{"Status":"exited","OOMKilled":true,"ExitCode":137,"Error":"failed to start: exec: \"nope\": not found","Health":{"Status":"unhealthy","FailingStreak":1,"Log":null}},"Config":{"Image":"alpine:3.23","Env":null},"HostConfig":{"PortBindings":{"80/tcp":[{"HostIp":"","HostPort":"8080"}],"443/tcp":[{"HostIp":"","HostPort":""}]}},"NetworkSettings":{"Ports":{},"Networks":{"bridge":{"IPAddress":"","GlobalIPv6Address":""}}},"Mounts":[]}"#
 
 priv fn inspecting(id: str, body: str) -> State {
-    let s = preview.sample(true)
+    let s = preview.sample()
     s.open = .Some(id.clone())
     s.tab = .Info
     s.receive(.Inspect { id: id.clone() }, preview.answer(body))
@@ -14,7 +14,7 @@ priv fn inspecting(id: str, body: str) -> State {
 
 priv fn info_lines(s: State, key: str) -> Vec<str> {
     let lines: Vec<str> = []
-    if s.info.view is .Ready { sections } {
+    if s.info is .Ready { sections } {
         for section in sections {
             if section.key == key { for row in section.rows { lines.push("${row.label}: ${info_words(row.value)}") } }
         }
@@ -83,80 +83,23 @@ test "an unhealthy container shows the output of its last check" {
     assert info_lines(s, "status")[1..3] == ["Health: Unhealthy  ·  3 failed checks", "Last check: accepting connections"]
 }
 
-priv fn info_id(section: str, row: str, control: str) -> ui.Id {
-    ui.key("window").child("root").child("content").child("info").child("sections").child(section).child(row).child(control)
-}
-
-priv fn info_scene(s: State, height: f32) -> ui.Scene<Msg> {
-    let scene = ui.Scene.open<Msg>(1024, 620.0, height)
-    let shell = ui.FakeShell {}
-    let _ = scene.step_with(Probe { s: s.clone(), sent: [] }, mut shell, ui.OutlineText {}, paint)
-    scene
-}
-
-priv fn info_press(s: State, id: ui.Id) -> Vec<Msg> {
-    let probe = Probe { s: s.clone(), sent: [] }
-    let scene = info_scene(s, 2000.0)
-    scene.input_with(mut probe, .Activate { id }, paint, note)
-    let Probe { sent, .. } = move probe
-    sent
-}
-
-test "copying sends the whole value even while it is hidden or shortened" {
-    let s = inspecting("db", INSPECT_RUNNING)
-    assert info_press(s, info_id("container", "1", "copy"))[0] is .Copy { text } && text == "8f3b1c2d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef"
-    assert info_press(s, info_id("environment", "0", "copy"))[0] is .Copy { text } && text == "s3cret=with=equals"
-    assert info_press(s, info_id("environment", "2", "copy"))[0] is .Copy { text } && text == "one\ntwo"
-    assert info_press(s, info_id("environment", "3", "copy")).is_empty()
-    assert info_press(s, info_id("ports", "1", "value").child("link"))[0] is .Visit { address } && address == "localhost:8080"
-}
-
-priv fn info_apply(mut s: State, move sent: Vec<Msg>) {
-    for msg in move sent { if move msg is .InfoAction { action } { update_info(mut s, move action) } }
-}
-
-priv fn info_spoken(s: State, row: str) -> str { info_scene(s, 2000.0).a11y.speak(info_id("environment", row, "value").child("text")) }
-
-test "environment values stay hidden until asked for" {
-    let s = inspecting("db", INSPECT_RUNNING)
-    assert info_lines(s, "environment") == ["POSTGRES_PASSWORD: secret", "PGDATA: secret", "MULTI: secret", "EMPTY: Empty", "BARE: Empty"]
-    assert s.info.revealed.is_empty() && info_spoken(s, "1").contains("Hidden")
-    info_apply(mut s, info_press(s, info_id("environment", "1", "reveal")))
-    assert s.info.revealed == [1] && info_spoken(s, "0").contains("Hidden") && info_spoken(s, "1").contains("/var/lib/postgresql/data")
-    s.receive(.Inspect { id: "db" }, preview.answer(INSPECT_RUNNING))
-    assert s.info.revealed == [1]
-    info_apply(mut s, info_press(s, info_id("environment", "heading", "reveal")))
-    assert s.info.revealed == [0, 1, 2]
-    info_apply(mut s, info_press(s, info_id("environment", "0", "reveal")))
-    assert s.info.revealed == [1, 2]
-    info_apply(mut s, info_press(s, info_id("environment", "heading", "reveal")))
-    info_apply(mut s, info_press(s, info_id("environment", "heading", "reveal")))
-    assert s.info.revealed.is_empty()
-}
-
 test "an answer that fails or makes no sense says so and the next one recovers" {
     let s = inspecting("db", "[]")
-    assert s.info.view is .Failed { reason } && reason != ""
+    assert s.info is .Failed { reason } && reason != ""
     assert !s.receive(.Inspect { id: "db" }, std.bytes.of_str("HTTP/1.0 404 Not Found\r\n\r\n{\"message\":\"No such container: db\"}"))
-    assert s.info.view is .Failed { reason } && reason == "No such container: db"
+    assert s.info is .Failed { reason } && reason == "No such container: db"
     assert s.problem == ""
     assert s.receive(.Inspect { id: "db" }, preview.answer(INSPECT_RUNNING))
-    assert s.info.view is .Ready { .. }
+    assert s.info is .Ready { .. }
 }
 
-test "every row fits the smallest window" {
+test "environment values are marked secret and every value copies whole" {
     let s = inspecting("db", INSPECT_RUNNING)
-    s.info.revealed = [0, 1, 2]
-    let scene = info_scene(s, 360.0)
-    assert scene.scroll_range_of(ui.key("window").child("root").child("content").child("info")) is .Some(range) && range.most > 0.0
-    if s.info.view is .Ready { sections } {
-        for section in sections {
-            for n in 0..section.rows.len() {
-                if section.rows[n].copy.is_none() { continue }
-                let .Some(value) = scene.rect_of(info_id(section.key, "$n", "value")) else { fail std.NotFound {} }
-                let .Some(copy) = scene.rect_of(info_id(section.key, "$n", "copy")) else { fail std.NotFound {} }
-                assert copy.x + copy.w <= 620.0 && value.x + value.w <= copy.x && value.h <= ACTION
-            }
-        }
-    }
+    assert info_lines(s, "environment") == ["POSTGRES_PASSWORD: secret", "PGDATA: secret", "MULTI: secret", "EMPTY: Empty", "BARE: Empty"]
+    let panel = s.screen_view().info
+    assert panel.load == .Ready && panel.sections[1].rows[1].copy == .Some("8f3b1c2d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef")
+    let environment = panel.sections[5].rows.clone()
+    assert environment[0].kind == .Secret && environment[0].copy == .Some("s3cret=with=equals")
+    assert environment[2].copy == .Some("one\ntwo") && environment[3].copy.is_none()
+    assert panel.sections[2].rows[1].kind == .Link && panel.sections[2].rows[1].text == "localhost:8080"
 }

@@ -1,0 +1,36 @@
+namespace supalight.app
+
+test "containers match on names, projects, images, ports and IDs" {
+    let web = Container {
+        id: "abcd1234", names: ["/shop-web-1"], image: "Nginx:alpine", ports: [Port { public: 8080, kind: "tcp" }]
+        labels: .Some(Labels { project: "shop", service: "web" })
+    }
+    for query in ["", "  ", "SHOP", "web-1", "nginx", "808", "localhost:8080", "abcd", "alpine shop"] { assert web.matches(list_terms(query)) }
+    for query in ["abc1", "cd12", "abc", "localhost", "shop redis"] { assert !web.matches(list_terms(query)) }
+}
+
+test "images match on every tag and volumes on their name" {
+    let image = Image { id: "sha256:77aa0123", tags: .Some(["app:1", "registry.example.com/app:latest"]) }
+    assert image.matches(list_terms("LATEST")) && image.matches(list_terms("77aa")) && image.matches(list_terms("sha256:77")) && !image.matches(list_terms("postgres"))
+    assert Volume { name: "shop_db" }.matches(list_terms("SHOP")) && !Volume { name: "shop_db" }.matches(list_terms("wiki"))
+}
+
+test "each screen searches only its own list" {
+    let s = preview.sample()
+    s.search = .Some(ListSearch { section: .Containers, query: "WeB" })
+    assert [c.id.clone() for c in s.screen_view().containers if c.shown] == ["web"] && s.screen_view().summary == "1 of 7"
+    s.section = .Images
+    assert s.screen_view().query == "" && std.slice.all(s.screen_view().images, { i => i.shown })
+    s.search = .Some(ListSearch { section: .Images, query: "redis" })
+    assert [i.id.clone() for i in s.screen_view().images if i.shown] == ["sha256:redis"]
+}
+
+test "a list row carries what its actions need" {
+    let s = preview.sample()
+    s.calls.push(waiting_on(.Change { id: "db", method: "POST", path: "/containers/db/restart" }))
+    let rows = s.screen_view().containers
+    let .Some(db) = std.slice.find_index(rows, { c => c.id == "db" }) else { assert false; return }
+    assert rows[db].busy && rows[db].running && rows[db].title == "db" && rows[db].name == "shop-db-1" && rows[db].ports == ["127.0.0.1:5432"]
+    assert std.slice.any(s.screen_view().images, { i => i.id == "sha256:77aa0123456789ab" && !i.tagged && i.name == "77aa01234567" })
+    assert std.slice.any(s.screen_view().volumes, { v => v.name == "scratch" && v.made == "2026-12-30T22:41:00Z" && !v.used })
+}

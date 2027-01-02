@@ -1,107 +1,13 @@
 namespace supalight.app
 
+priv const WIDE: Grid = Grid { rows: 24, cols: 400 }
+
 priv fn terminal_state() -> State {
-    let s = preview.sample(true)
+    let s = preview.sample()
     s.open = .Some("web")
     s.tab = .Terminal
-    s.terminal.sessions.push(Session.new("web", true, ui.Size { w: 640.0, h: 400.0 }, ui.terminal.CellMetrics.default_mono(), [ui.FACE_MONO; 4]))
+    s.terminal.grid = .Some(WIDE)
     s
-}
-
-priv fn use_terminal(mut s: State, inputs: [ui.Input]) -> Vec<Msg> {
-    let probe = Probe { s: s.clone(), sent: [] }
-    let scene = ui.Scene.open<Msg>(4096, 860.0, 560.0)
-    let shell = ui.FakeShell {}
-    let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
-    scene.input_with(mut probe, .Focus { id: terminal_node() }, paint, note)
-    let others: Vec<Msg> = []
-    for input in inputs {
-        scene.input_with(mut probe, input, paint, note)
-        for msg in move std.mem.replace(mut probe.sent, []) {
-            match move msg {
-                .TerminalAction { action } => provide { ui.desktop.Host.Memory } { update_terminal(mut probe.s, move action) }
-                other => others.push(move other)
-            }
-        }
-    }
-    let Probe { s: after, .. } = move probe
-    s = move after
-    others
-}
-
-priv fn sent(s: State) -> str { std.text.from_utf8_lossy(s.terminal.sessions[0].out.view_of()) }
-
-test "typing reaches the shell as a terminal would send it" {
-    let s = terminal_state()
-    let others = use_terminal(mut s, [
-        .Commit { text: "l" }, .Commit { text: "s" }, .Key { key: .Space }, .Key { key: .Tab }, .Key { key: .Enter }
-        .Key { key: .Char { ch: 'c' }, mods: ui.Mods { ctrl: true } }, .Key { key: .Up }, .Key { key: .Escape }, .Key { key: .Backspace }
-    ])
-    assert others.is_empty()
-    assert sent(s) == "ls \t\r\u{3}\u{1b}[A\u{1b}\u{7f}"
-}
-
-test "composed text is sent once it is committed" {
-    let s = terminal_state()
-    use_terminal(mut s, [.Preedit { text: "に", cursor_start: 3, cursor_end: 3 }])
-    assert sent(s) == "" && s.terminal.sessions[0].pane.ime is .Preedit { text, .. } && text == "に"
-    use_terminal(mut s, [.Preedit { text: "" }, .Commit { text: "日本", composed: true }])
-    assert sent(s) == "日本" && s.terminal.sessions[0].pane.ime is .Inactive
-}
-
-test "app shortcuts still work while the terminal has the keyboard" {
-    let s = terminal_state()
-    let others = use_terminal(mut s, [.Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } }])
-    assert sent(s) == "" && others.len() == 1 && others[0] is .Show { section } && section == .Images
-}
-
-test "the wheel scrolls back and typing returns to the prompt" {
-    let s = terminal_state()
-    let lines = ""
-    for i in 0..200u64 { lines.push("line $i\r\n") }
-    s.terminal.sessions[0].hear(std.bytes.of_str(lines), 1)
-    use_terminal(mut s, [.Move { x: 500.0, y: 300.0 }, .Wheel { x: 500.0, y: 300.0, dy: -200.0, precise: true }])
-    assert s.terminal.sessions[0].pane.term.viewport_offset() > 5
-    use_terminal(mut s, [.Commit { text: "x" }])
-    assert s.terminal.sessions[0].pane.term.viewport_offset() == 0 && sent(s) == "x"
-}
-
-test "copy takes the selection and paste of several lines asks first" {
-    let s = terminal_state()
-    s.terminal.sessions[0].hear(std.bytes.of_str("hello world"), 1)
-    use_terminal(mut s, [
-        .Down { x: 200.0, y: 111.0 }, .Move { x: 840.0, y: 111.0 }, .Up { x: 840.0, y: 111.0 }
-        .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }
-    ])
-    assert s.clipboard is .Some(text) && text == "hello world" && sent(s) == ""
-    use_terminal(mut s, [.Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true } }])
-    assert s.terminal.sessions[0].pasting
-    s.terminal.sessions[0].tell(.Paste("one"), 2)
-    assert sent(s) == "one"
-    s.terminal.sessions[0].tell(.Paste("two\nthree\n"), 3)
-    assert sent(s) == "one" && s.terminal.sessions[0].pane.overlay is .SafePaste(_)
-}
-
-test "an ended session keeps its output and Return opens another" {
-    let s = terminal_state()
-    s.terminal.sessions[0].phase = .Ended { note: "The shell ended." }
-    use_terminal(mut s, [.Commit { text: "x" }])
-    assert sent(s) == ""
-    use_terminal(mut s, [.Key { key: .Enter }])
-    assert s.terminal.sessions[0].phase is .Replaced
-}
-
-test "a terminal opens only for a running container" {
-    let s = terminal_state()
-    s.terminal.sessions.clear()
-    let scene = ui.Scene.open<Msg>(1024, 860.0, 560.0)
-    let shell = ui.FakeShell {}
-    let _ = scene.step_with(Probe { s: s.clone(), sent: [] }, mut shell, ui.OutlineText {}, paint)
-    assert scene.rect_of(terminal_node()).is_some()
-    s.open = .Some("one-off")
-    scene.invalidate()
-    let _ = scene.step_with(Probe { s, sent: [] }, mut shell, ui.OutlineText {}, paint)
-    assert scene.rect_of(terminal_node()).is_none()
 }
 
 priv fn shell_out(line: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
@@ -110,25 +16,48 @@ priv fn shell_out(line: str) -> str needs { std.sys.Process } fails { std.sys.Io
     std.text.from_utf8_lossy(std.sys.Process.run(command)?.stdout).trim()
 }
 
-priv fn attach(mut s: State, dir: str, script: str) -> Terminals needs { std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys } fails { std.sys.IoError, std.sys.Nonzero } {
+priv fn docker_running(dir: str, script: str) -> Terminals needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let _ = shell_out("cat >$dir/docker <<'END'\n#!/bin/sh\n$script\nEND\nchmod +x $dir/docker")?
-    let terminals = Terminals.new("$dir/docker", "/tmp/engine")
-    terminals.connect(mut s.terminal.sessions[0])
-    terminals
+    Terminals.new("$dir/docker", "/tmp/engine")
 }
 
-priv fn shown(s: State) -> str { vt.format_terminal_plain(s.terminal.sessions[0].pane.term, 100) }
+priv fn heard(s: State) -> str { if s.terminal.sessions.is_empty() { "" } else { std.text.from_utf8_lossy(s.terminal.sessions[0].heard.view_of()) } }
 
-priv fn converse(mut terminals: Terminals, mut s: State, input: str, met: |State| -> bool) needs { std.sys.Clock, std.os.Libc, pty.PtySys } {
+priv fn ended(s: State) -> bool { !s.terminal.sessions.is_empty() && !(s.terminal.sessions[0].phase is .Open) }
+
+priv fn converse(mut t: Terminals, mut s: State, input: str, met: |State| -> bool) needs { std.sys.Clock, std.os.Libc, pty.PtySys } {
     let started = std.sys.Clock.now()
     let told = false
     while !met(s) && std.sys.Clock.now() - started < 5000000000 {
-        let _ = terminals.exchange(mut s, std.sys.Clock.now())
-        if !told && shown(s).contains("ready") {
+        t.exchange(mut s)
+        if !told && heard(s).contains("ready") {
             told = true
-            s.terminal.sessions[0].out.push_str(input)
+            let _ = t.type_bytes(s.terminal.sessions[0].key, std.bytes.of_str(input))
         }
         std.time.sleep(std.time.millis(1))
+    }
+}
+
+test "a terminal opens once its size is known and only for a running container" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let t = docker_running(dir.path(), "exec sleep 100")?
+        let s = terminal_state()
+        s.terminal.grid = .None
+        t.exchange(mut s)
+        let unsized = s.terminal.sessions.len()
+        s.open = .Some("one-off")
+        update_terminal(mut s, .Size { rows: 24, cols: 80 })
+        t.exchange(mut s)
+        let stopped = s.terminal.sessions.len()
+        s.open = .Some("web")
+        update_terminal(mut s, .Size { rows: 24, cols: 80 })
+        t.exchange(mut s)
+        t.exchange(mut s)
+        let opened = s.terminal.sessions.len()
+        close_terminals(move t)
+        assert unsized == 0 && stopped == 0 && opened == 1
     }
 }
 
@@ -137,32 +66,28 @@ test "a session runs docker exec on this engine and reports how the shell ended"
         let dir = std.r#test.TempDir.new()?
         defer dir.close()?
         let s = terminal_state()
-        let terminals = attach(mut s, dir.path(), "echo \"$$@\"; echo ready; read x; echo got $$x; exit 5")?
-        converse(mut terminals, mut s, "hello\r") { s => !(s.terminal.sessions[0].phase is .Open) }
-        close_terminals(move terminals)
-        let text = std.text.replace(shown(s), "\n", "")
-        assert text.contains("--host unix:///tmp/engine/docker.sock exec -it") && text.contains(" web sh -c ") && text.contains("got hello")
-        assert s.terminal.sessions[0].phase is .Ended { note } && note == "The shell ended with status 5."
+        let t = docker_running(dir.path(), "echo \"$$@\"; echo ready; read x; echo got $$x; exit 5")?
+        converse(mut t, mut s, "hello\r") { s => ended(s) }
+        close_terminals(move t)
+        let text = heard(s)
+        assert text.contains("--host unix:///tmp/engine/docker.sock exec -it") && text.contains(" web sh -c ") && text.contains("got hello") && text.ends_with(REST)
+        assert s.screen_view().terminals[0].note == "The shell ended with status 5."
+        update_terminal(mut s, .Again)
+        assert s.terminal.sessions.is_empty()
     }
 }
 
-priv fn watched(terminals: Terminals) -> u64 {
-    let shell = ui.app.Shell.new<ui.app.Main, Msg>()
-    watch_terminals(terminals, mut shell)
-    shell.fd_len()
-}
-
-test "a new shell is watched a turn late so a reused descriptor drops its old watch" {
+test "the shell learns its window size and every change to it" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close()?
         let s = terminal_state()
-        let terminals = attach(mut s, dir.path(), "exec sleep 100")?
-        let first = watched(terminals)
-        let _ = terminals.exchange(mut s, std.sys.Clock.now())
-        let second = watched(terminals)
-        close_terminals(move terminals)
-        assert first == 0 && second == 1
+        let t = docker_running(dir.path(), "stty size; echo ready; read x; stty size; exit 0")?
+        converse(mut t, mut s, "") { s => heard(s).contains("ready") }
+        update_terminal(mut s, .Size { rows: 31, cols: 97 })
+        converse(mut t, mut s, "\r") { s => ended(s) }
+        close_terminals(move t)
+        assert heard(s).contains("24 400") && heard(s).contains("31 97")
     }
 }
 
@@ -171,15 +96,15 @@ test "only a shell that never started counts as missing" {
         let dir = std.r#test.TempDir.new()?
         defer dir.close()?
         let absent = terminal_state()
-        let terminals = attach(mut absent, dir.path(), "echo exec failed; exit 127")?
-        converse(mut terminals, mut absent, "") { s => !(s.terminal.sessions[0].phase is .Open) }
-        close_terminals(move terminals)
-        assert absent.terminal.sessions[0].phase is .Shellless
+        let t = docker_running(dir.path(), "echo exec failed; exit 127")?
+        converse(mut t, mut absent, "") { s => ended(s) }
+        close_terminals(move t)
+        assert absent.screen_view().terminals[0].missing
         let used = terminal_state()
-        let again = attach(mut used, dir.path(), "echo ready; read x; exit 127")?
-        converse(mut again, mut used, "typo\r") { s => !(s.terminal.sessions[0].phase is .Open) }
+        let again = docker_running(dir.path(), "echo ready; read x; exit 127")?
+        converse(mut again, mut used, "typo\r") { s => ended(s) }
         close_terminals(move again)
-        assert used.terminal.sessions[0].phase is .Ended { .. }
+        assert !used.screen_view().terminals[0].missing && used.screen_view().terminals[0].note != ""
     }
 }
 
@@ -188,14 +113,37 @@ test "the docker client dies when its container is gone" {
         let dir = std.r#test.TempDir.new()?
         defer dir.close()?
         let s = terminal_state()
-        let terminals = attach(mut s, dir.path(), "echo $$$$ >${dir.path()}/pid; echo ready; exec sleep 100")?
-        converse(mut terminals, mut s, "") { s => shown(s).contains("ready") }
+        let t = docker_running(dir.path(), "echo $$$$ >${dir.path()}/pid; echo ready; exec sleep 100")?
+        converse(mut t, mut s, "") { s => heard(s).contains("ready") }
         let alive = "kill -0 $$(cat ${dir.path()}/pid) 2>/dev/null && echo yes || echo no"
         let before = shell_out(alive) ?? ""
         s.containers.clear()
-        let _ = terminals.exchange(mut s, std.sys.Clock.now())
+        t.exchange(mut s)
         let after = shell_out(alive) ?? ""
-        close_terminals(move terminals)
-        assert before == "yes" && after == "no"
+        close_terminals(move t)
+        assert before == "yes" && after == "no" && s.terminal.sessions.is_empty()
     }
+}
+
+test "a large paste reaches a slow reader whole" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let s = terminal_state()
+        let t = docker_running(dir.path(), "stty raw -echo; echo ready; sleep .2; dd bs=1000 count=300 iflag=fullblock 2>/dev/null | wc -c; exit 0")?
+        converse(mut t, mut s, "x".repeat(300000)) { s => ended(s) }
+        close_terminals(move t)
+        assert heard(s).contains("300000")
+    }
+}
+
+test "output is handed over in pieces without losing any" {
+    let t = TerminalState {}
+    let session = Session { key: 4, id: "web" }
+    session.heard.push_str("hello world")
+    t.sessions.push(move session)
+    let out: [u8; 8] = [0; 8]
+    assert t.take(4, mut out) == 8 && std.text.from_utf8_lossy(out) == "hello wo"
+    assert t.take(4, mut out) == 3 && std.text.from_utf8_lossy(out[0..3]) == "rld"
+    assert t.take(4, mut out) == 0 && t.take(5, mut out) == 0
 }

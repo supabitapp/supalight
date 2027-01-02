@@ -11,7 +11,7 @@ priv fn disk_with(image: str, rest: str = "") -> State {
 }
 
 priv fn disk_state(body: str) -> State {
-    let s = preview.sample(true)
+    let s = preview.sample()
     s.section = .Storage
     s.receive(.Disk, preview.answer(body))
     s
@@ -31,65 +31,41 @@ test "a failed measurement keeps the last one with its age" {
     s.receive(.Disk, preview.answer("{}"))
     s.receive(.Disk, preview.answer("not json"))
     assert s.problem.contains("disk usage") && s.disk is .Some(d) && d.images.size == 23513570
-    assert resource_desk(s).says("heading/note").contains("5 minutes ago")
+    assert s.screen_view().disk.note.contains("5 minutes ago")
     s.calls.push(waiting_on(.Disk))
-    assert resource_desk(s).says("heading/note").contains("Measuring again")
+    assert s.screen_view().disk.note.contains("Measuring again")
 }
 
-test "without a measurement the screen says so and can measure again" {
+test "without a measurement the screen tells failure and measuring apart" {
     let s = disk_state("not json")
-    let failed = resource_desk(s)
-    assert failed.says("empty/title").contains("not available")
-    let sent = resource_press(s, "empty/action")
-    assert sent.len() == 1 && sent[0] is .ReloadResources
+    assert !s.screen_view().disk.measured && !s.screen_view().disk.measuring
     s.calls.push(waiting_on(.Disk))
-    let loading = resource_desk(s)
-    assert loading.says("empty/title").contains("Measuring") && loading.place("empty/action").is_none()
+    assert !s.screen_view().disk.measured && s.screen_view().disk.measuring
 }
 
-test "every used part has a visible segment inside the smallest window" {
-    let s = disk_with("\"TotalSize\":900000000000", "\"TotalSize\":1")
-    let desk = resource_desk(s, 620.0, 360.0)
-    let .Some(bar) = desk.place("disk/summary/bar") else { assert false; return }
-    let edge = bar.x
-    for label in ["Images", "Containers", "Build cache"] {
-        let .Some(part) = desk.place("disk/summary/bar/$label") else { assert false; return }
-        assert part.w >= 3.0 && part.x >= edge
-        edge = part.x + part.w
-    }
-    assert edge <= bar.x + bar.w + 0.5 && bar.x + bar.w <= 620.0
-    assert desk.place("disk/summary/bar/Volumes").is_none()
-    assert desk.says("disk/summary/bar").contains("Containers <1%")
-    assert resource_desk(disk_with("")).says("disk/summary/bar").contains("No disk space used")
-}
-
-test "cleanup always asks first and is off when there is nothing to clean" {
+test "cleanup is off while one runs and when there is nothing to clean" {
     let s = disk_state(ENGINE_DISK)
-    for cache in [false, true] {
-        let sent = resource_press(s, if cache { "disk/cleanup/cache/clean" } else { "disk/cleanup/images/clean" })
-        assert sent.len() == 1 && sent[0] is .Ask { target } && target is .Prune { cache: asked } && asked == cache
-    }
-    let running = s.clone()
-    running.calls.push(waiting_on(.Prune { cache: true }))
-    let clean = disk_with("\"TotalSize\":10", "\"TotalSize\":10")
-    for quiet in [running, clean] {
-        for row in ["images", "cache"] { assert resource_press(quiet, "disk/cleanup/$row/clean").is_empty() }
-    }
+    assert s.screen_view().disk.images.ready && s.screen_view().disk.cache.ready
+    s.calls.push(waiting_on(.Prune { cache: true }))
+    let running = s.screen_view().disk
+    assert !running.images.ready && !running.cache.ready && running.cache.running && !running.images.running
+    let clean = disk_with("\"TotalSize\":10", "\"TotalSize\":10").screen_view().disk
+    assert !clean.images.ready && !clean.cache.ready
 }
 
 test "a cleanup reports what it reclaimed" {
     let s = disk_state(ENGINE_DISK)
     s.receive(.Prune { cache: true }, preview.answer(r#"{"CachesDeleted":["a"],"SpaceReclaimed":16035087}"#))
-    assert resource_desk(s).says("disk/cleanup/heading/result").contains("16 MB from the build cache")
+    assert s.screen_view().disk.result.contains("16 MB from the build cache")
     for nothing in [r#"{"ImagesDeleted":null,"SpaceReclaimed":0}"#, r#"{"SpaceReclaimed":-4}"#] {
         s.receive(.Prune { cache: false }, preview.answer(nothing))
         assert s.cleanup.contains("No space")
     }
 }
 
-test "a part opens the list it measures" {
-    let s = disk_state(ENGINE_DISK)
-    let sent = resource_press(s, "disk/parts/Volumes")
-    assert sent.len() == 1 && sent[0] is .Show { section } && section == .Volumes
-    assert resource_press(s, "disk/parts/Build cache").is_empty()
+test "every part says its share and which list it measures" {
+    let parts = disk_with("\"TotalSize\":900000000000", "\"TotalSize\":1").screen_view().disk.parts
+    assert [p.label.clone() for p in parts] == ["Images", "Containers", "Volumes", "Build cache"]
+    assert parts[1].share == "<1%" && parts[1].size > 0 && parts[2].size == 0 && parts[2].share == ""
+    assert parts[2].section == .Some(Section.Volumes) && parts[3].section.is_none()
 }

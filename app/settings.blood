@@ -19,6 +19,7 @@ pub struct DataDisk { used: i64, limit: i64 }
 pub struct SettingsReport { chosen: ChosenSettings, cores: u64, physical: u64, disk: Option<DataDisk> = .None, saved: bool = false, pending: bool }
 
 pub struct Preferences {
+    open: bool = false
     report: Option<SettingsReport> = .None
     cpus: Option<u64> = .None
     memory: Option<u64> = .None
@@ -28,7 +29,9 @@ pub struct Preferences {
     seen: Option<(bool, bool)> = .None
 }
 
-@derive(Eq) pub enum SettingsMsg {
+@derive(Eq, std.Json) @std.Json(rename_all: "camelCase")
+pub enum SettingsMsg {
+    Show { on: bool }
     Cpus { count: u64 }
     Memory { mib: u64 }
     Sync { mode: str }
@@ -51,6 +54,7 @@ fn Preferences.resettable(p: Preferences) -> bool {
 
 fn update_settings(mut s: State, move action: SettingsMsg) {
     match move action {
+        .Show { on } => s.preferences.open = on
         .Cpus { count } => s.preferences.cpus = if s.preferences.report is .Some(r) && r.chosen.cpus == count { .None } else { .Some(count) }
         .Memory { mib } => s.preferences.memory = if s.preferences.report is .Some(r) && r.chosen.memory == mib { .None } else { .Some(mib) }
         .Sync { mode } => s.preferences.sync = if s.preferences.report is .Some(r) && r.chosen.sync == mode { .None } else { .Some(move mode) }
@@ -94,7 +98,7 @@ fn accept_settings(mut p: Preferences, saved: bool, answer: Result<str, str>) {
 }
 
 fn drive_settings(mut s: State) -> bool needs { std.sys.Process } {
-    let shown = s.section == .Settings && s.focused
+    let shown = s.preferences.open && s.focused
     let phase = (s.engine is .Running, s.waiting())
     if !shown { s.preferences.seen = .None }
     let order = std.mem.replace(mut s.preferences.order, .None)

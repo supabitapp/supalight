@@ -1,14 +1,6 @@
 namespace supalight.app
 
-priv const INFO_RIGHT: f32 = 12.0
-priv const INFO_WIDEST: f32 = 720.0
-priv const INFO_GAP: f32 = 6.0
 priv const INFO_LONGEST: u64 = 600
-priv const INFO_CODE: ui.Font = ui.Font.sized(11.5, ui.FACE_MONO)
-priv const INFO_PROSE: ui.Font = ui.Font.sized(12.0, ui.FACE_REGULAR)
-
-pub struct InfoState { view: InfoView = .Waiting, revealed: Vec<u64> = [] }
-
 pub enum InfoView { Waiting, Failed { reason: str }, Ready { sections: Vec<InfoSection> } }
 
 pub struct InfoSection { key: str, title: str, none: str, rows: Vec<InfoRow> }
@@ -24,8 +16,6 @@ pub enum InfoValue {
     Link { address: str }
     Secret { text: str }
 }
-
-pub enum InfoMsg { Reveal { rows: Vec<u64> } }
 
 @derive(std.Json)
 priv struct InspectBinding {
@@ -106,11 +96,7 @@ priv struct Inspect {
 fn info_request(id: str) -> str { request("GET", "/containers/$id/json") }
 
 fn receive_info(mut s: State, reply: Reply) {
-    s.info.view = if reply.status >= 400 { .Failed { reason: problem(reply) } } else { info_parsed(reply.body) }
-}
-
-fn update_info(mut s: State, move action: InfoMsg) {
-    match move action { .Reveal { rows } => s.info.revealed = move rows }
+    s.info = if reply.status >= 400 { .Failed { reason: problem(reply) } } else { info_parsed(reply.body) }
 }
 
 priv fn info_parsed(body: [u8]) -> InfoView {
@@ -270,123 +256,4 @@ fn environment_rows(env: Option<Vec<str>>) -> Vec<InfoRow> {
         })
     }
     rows
-}
-
-fn info_panel(s: State, l: Look, mut v: ui.View<Msg>) {
-    match s.info.view {
-        .Waiting => empty(l, mut v, "Loading details…", "", "")
-        .Failed { reason } => empty(l, mut v, "Details are not available", reason, "")
-        .Ready { sections } => {
-            v.scroll("info", ui.Box { pad: ui.Insets { left: PAD, top: 4.0, right: INFO_RIGHT, bottom: 16.0 }, ..ui.Box.fill() }) { mut v =>
-                v.col("sections", ui.Box { max_w: INFO_WIDEST }) { mut v =>
-                    for section in sections { info_section(s, l, mut v, section) }
-                }
-            }
-        }
-    }
-}
-
-priv fn InfoSection.secrets(section: InfoSection) -> Vec<u64> {
-    [n for n in 0..section.rows.len() if section.rows[n].value is .Secret { .. }]
-}
-
-priv fn info_section(s: State, l: Look, mut v: ui.View<Msg>, section: InfoSection) {
-    let secrets = section.secrets()
-    v.col(section.key, ui.Box { pad: ui.Insets { bottom: 8.0 } }) { mut v =>
-        v.row("heading", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
-            words(mut v, "title", section.title, 13.0, ui.FACE_SEMIBOLD, l.t.text, .Fill)
-            v.describe_heading()
-            if !secrets.is_empty() {
-                let all = std.slice.all(secrets, { n => s.info.revealed.contains(n) })
-                let st = v.style(ui.Style {
-                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-                    radius: 6.0
-                    pad: ui.Insets.xy(8.0, 5.0)
-                    color: .Some(l.t.muted)
-                    hover_color: .Some(l.t.text)
-                    bg: .Some(ui.Color.clear())
-                    hover_bg: .Some(l.t.text.with_alpha(0.08))
-                })
-                v.button_styled("reveal", if all { "Hide all" } else { "Show all" }, st, .InfoAction { action: .Reveal { rows: if all { [] } else { secrets.clone() } } })
-            }
-        }
-        if section.rows.is_empty() { words(mut v, "none", section.none, 12.0, ui.FACE_REGULAR, l.t.muted, .Fill) }
-        for n in 0..section.rows.len() { info_row(s, l, mut v, section.rows[n], n) }
-    }
-}
-
-priv fn info_row(s: State, l: Look, mut v: ui.View<Msg>, row: InfoRow, n: u64) {
-    let secret = row.value is .Secret { .. }
-    let shown = s.info.revealed.contains(n)
-    let buttons = if secret { ACTION * 2.0 } else if row.copy.is_some() { ACTION } else { 0.0 }
-    let whole = std.num.min(v.width() - SIDEBAR - 1.0 - PAD - INFO_RIGHT, INFO_WIDEST)
-    let side = std.num.clamp(whole * 0.32, 120.0, 200.0)
-    let room = whole - side - buttons - INFO_GAP * 3.0
-    if row.apart { v.spacer("apart-$n", .Fill, .Fixed { pt: 8.0 }) }
-    v.row("$n", ui.Box { min_h: ACTION, align: .Start }) { mut v =>
-        let label = info_fitted(mut v, row.label, INFO_PROSE, side - INFO_GAP)
-        let line = v.style(ui.Style { font: INFO_PROSE, color: .Some(l.t.muted), pad: ui.Insets.xy(0.0, 6.0) })
-        v.text_box("label", label, .Fixed { pt: side }, .Hug, line)
-        if label != row.label { v.describe_label(row.label) }
-        v.row("value", ui.Box {}) { mut v =>
-            match row.value {
-                .Text { text } => info_text(mut v, text, INFO_PROSE, l.t.text, room)
-                .Quiet { text } => info_text(mut v, text, INFO_PROSE, l.t.muted, room)
-                .Bad { text } => info_text(mut v, text, INFO_PROSE, l.danger, room)
-                .Code { text } => info_text(mut v, text, INFO_CODE, l.t.text, room)
-                .Secret { text } if shown => info_text(mut v, text, INFO_CODE, l.t.text, room)
-                .Secret { .. } => {
-                    info_text(mut v, "••••••••", INFO_CODE, l.t.muted, room)
-                    v.describe_label("Hidden")
-                }
-                .Note { text } => {
-                    let st = v.style(ui.Style { font: INFO_PROSE, color: .Some(l.t.text), pad: ui.Insets.xy(INFO_GAP, 6.0) })
-                    v.text_box("text", text, .Fill, .Hug, st)
-                }
-                .Link { address } => {
-                    let st = v.style(ui.Style {
-                        font: INFO_PROSE
-                        radius: 5.0
-                        pad: ui.Insets.xy(INFO_GAP, 6.0)
-                        color: .Some(ui.Color.from_rgb(l.theme.ink(.Link).rgb, 1.0))
-                        bg: .Some(ui.Color.clear())
-                        hover_bg: .Some(l.t.text.with_alpha(0.08))
-                    })
-                    v.button_styled("link", info_fitted(mut v, address, INFO_PROSE, room), st, .Visit { address: address.clone() })
-                    v.describe_label("Open $address")
-                }
-            }
-        }
-        if secret {
-            let rows = if shown { [r for r in s.info.revealed if r != n] } else { s.info.revealed.clone() }
-            if !shown { rows.push(n) }
-            icon_button(l, mut v, "reveal", if shown { "Hide ${row.label}" } else { "Show ${row.label}" }, if shown { "eye.slash" } else { "eye" }, .InfoAction { action: .Reveal { rows } })
-        }
-        if row.copy is .Some(text) { icon_button(l, mut v, "copy", "Copy ${row.label}", "doc.on.doc", .Copy { text: text.clone() }) }
-    }
-}
-
-priv fn info_text(mut v: ui.View<Msg>, text: str, font: ui.Font, color: ui.Color, room: f32) {
-    let shown = info_fitted(mut v, text, font, room)
-    let st = v.style(ui.Style { font, color: .Some(color), pad: ui.Insets.xy(INFO_GAP, 6.0) })
-    v.text_box("text", shown, .Fill, .Hug, st)
-    if shown != text { v.describe_label(text) }
-}
-
-priv fn info_middle(text: str, keep: u64) -> str {
-    let head = text.floor_char_boundary(keep - keep / 2)
-    let tail = text.len() - keep / 2
-    while tail < text.len() && text.floor_char_boundary(tail) != tail { tail += 1 }
-    "${text[0..head]}…${text[tail..text.len()]}"
-}
-
-priv fn info_fitted(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
-    if text.len() <= INFO_LONGEST && v.measure_text(text, font) <= room { return text.clone() }
-    let low: u64 = 0
-    let high = std.num.min(text.len(), INFO_LONGEST)
-    while low + 1 < high {
-        let keep = (low + high) / 2
-        if v.measure_text(info_middle(text, keep), font) <= room { low = keep } else { high = keep }
-    }
-    info_middle(text, low)
 }

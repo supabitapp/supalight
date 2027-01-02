@@ -1,9 +1,7 @@
 namespace supalight.app
 
-priv const FACE: FileView = FileView { w: 420.0, h: 200.0, cell: 7.0, gutter: 42.0 }
-
 priv fn browsing() -> State {
-    let s = preview.sample(true)
+    let s = preview.sample()
     s.open = .Some("web")
     s.tab = .Files
     s.files = FileState { id: "web", name: "shop-web-1", path: "/etc", listed: true, entries: [
@@ -19,13 +17,13 @@ priv fn editing(text: str) -> State {
     s
 }
 
+priv fn write(mut s: State, text: str) { let _ = edit_file(mut s, text.clone()) }
+
 priv fn result(route: FileRoute, move work: FileWork, code: u8, out: str, reason: str) -> FileResult {
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(out)
     FileResult { id: "web", name: "shop-web-1", route: route.clone(), work: move work, out: move bytes, heads: [], code: .Some(code), reason: reason.clone(), spilled: false }
 }
-
-priv fn write(mut s: State, text: str) needs { std.os.Libc, std.sys.Net, std.sys.Process, std.sys.Clock, ui.desktop.Host } { update_files(mut s, .Input { input: .Text { text: text.clone() }, view: FACE }) }
 
 test "paths join and climb without leaving the root" {
     assert file_join("/", "a") == "/a" && file_join("/a", "b c") == "/a/b c"
@@ -41,26 +39,16 @@ test "a listing keeps odd names and pairs them with their sizes" {
     assert list[2].size.is_none() && list[3].kind == .FileLink && list[3].modified == 40 && list[4].kind == .Other
 }
 
+test "a container cannot claim a size or date that the app cannot hold" {
+    let list = file_entries(std.bytes.of_str("fa\u{0}fb\u{0}\u{0}18446744073709551615 18446744073709551615 a\n9223372036854775807 9223372036854775807 b\n"))
+    assert list[0].size.is_none() && list[0].modified == 0
+    assert list[1].size == .Some(9223372036854775807) && list[1].modified == 9223372036854775807
+}
+
 test "folders come first and case does not split names" {
     let names: [(str, FileKind); 5] = [("b", .File), ("Zed", .FolderLink), ("A", .File), ("a", .File), ("ab", .File)]
     let list = file_sorted([FileEntry { name: name.clone(), kind } for (name, kind) in names])
     assert [e.name.clone() for e in list] == ["Zed", "A", "a", "ab", "b"]
-}
-
-test "a very large folder shows its items in steps" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
-        let probe = Probe { s: browsing(), sent: [] }
-        probe.s.files.entries = [FileEntry { name: "f$i", kind: .File } for i in 0..FILE_ROWS + 5]
-        let last = ui.key("window").child("root").child("content").child("files").child("in-/etc").child("rows").child("item-f${FILE_ROWS + 4}")
-        let shell = ui.FakeShell {}
-        let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
-        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
-        assert scene.rect_of(last).is_none()
-        update_files(mut probe.s, .More)
-        scene.invalidate()
-        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
-        assert scene.rect_of(last).is_some()
-    }
 }
 
 test "an archive listing keeps only direct children" {
@@ -77,15 +65,15 @@ test "user paths stay separate arguments" {
 
 test "line endings and a byte order mark survive an edit" {
     let .Some(d) = file_decode("/a", false, std.bytes.of_str("\u{feff}a\r\nb\r\n")) else { fail std.NotFound {} }
-    assert d.text.text == "a\nb\n" && !d.dirty()
+    assert d.text == "a\nb\n" && !d.dirty()
     assert d.encode("a\nc\n") == std.bytes.of_str("\u{feff}a\r\nc\r\n")
     let .Some(mixed) = file_decode("/a", false, std.bytes.of_str("a\r\nb\n")) else { fail std.NotFound {} }
-    assert mixed.encode(mixed.text.text) == std.bytes.of_str("a\r\nb\n")
+    assert mixed.encode(mixed.text) == std.bytes.of_str("a\r\nb\n")
     assert file_decode("/a", false, [1, 0, 2]).is_none() && file_decode("/a", false, [255, 254]).is_none()
 }
 
 test "leaving an edited file asks first and discarding returns to the folder" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+    provide { std.sys.Host, std.os.Libc } {
         let s = editing("one")
         write(mut s, "x")
         assert s.files.dirty()
@@ -102,34 +90,14 @@ test "leaving an edited file asks first and discarding returns to the folder" {
     }
 }
 
-test "undoing back to the saved text needs no save" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
-        let s = editing("one")
-        write(mut s, "x")
-        update_files(mut s, .Input { input: .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, view: FACE })
-        assert !s.files.dirty()
-        update_files(mut s, .Save { leave: false, force: false })
-        assert s.files.order.is_none()
-    }
-}
-
 test "reloading an edited file asks once" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+    provide { std.sys.Host, std.os.Libc } {
         let s = editing("one")
         write(mut s, "x")
         update_files(mut s, .Reload)
         assert s.files.notice is .Reload && s.files.next.is_none()
         update_files(mut s, .Reload)
         assert s.files.next is .Some(.Read { path, .. }) && path == "/etc/hosts"
-    }
-}
-
-test "copying uses the selection and cutting removes it" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
-        let s = editing("one two")
-        update_files(mut s, .Input { input: .Point { row: 0, col: 5.0, clicks: 2, extend: false }, view: FACE })
-        update_files(mut s, .Input { input: .Key { key: .Char { ch: 'x' }, mods: ui.Mods { cmd: true } }, view: FACE })
-        assert s.clipboard == .Some("two") && s.files.doc.text.text == "one "
     }
 }
 
@@ -147,7 +115,7 @@ test "a save that finds other contents writes nothing" {
 }
 
 test "an answer for another container or an older request changes nothing" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+    provide { std.sys.Host, std.os.Libc } {
         let s = browsing()
         let jobs = FileJobs {}
         defer close_files(move jobs)
@@ -163,7 +131,7 @@ test "an answer for another container or an older request changes nothing" {
 }
 
 test "a container without a shell is read as an archive" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+    provide { std.sys.Host, std.os.Libc } {
         let s = browsing()
         let jobs = FileJobs {}
         defer close_files(move jobs)
@@ -173,7 +141,7 @@ test "a container without a shell is read as an archive" {
 }
 
 test "unsaved edits outlive the panel and return with the container" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+    provide { std.sys.Host, std.os.Libc } {
         let s = editing("one")
         let jobs = FileJobs {}
         defer close_files(move jobs)
@@ -184,31 +152,15 @@ test "unsaved edits outlive the panel and return with the container" {
         file_keep(mut s, mut jobs)
         assert s.files.unsaved == "hosts" && s.files.keeper == "web"
         s.open = .Some("web")
-        assert file_adopt(mut s, jobs) && s.files.dirty() && s.files.doc.text.text == "xone" && s.files.path == "/etc"
+        assert file_adopt(mut s, jobs) && s.files.dirty() && s.files.doc.text == "x" && s.files.path == "/etc"
         update_files(mut s, .Discard)
         file_keep(mut s, mut jobs)
         assert s.files.unsaved == "" && jobs.drafts.is_empty()
     }
 }
 
-test "quitting with unsaved edits warns once and shows them" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
-        let s = editing("one")
-        let jobs = FileJobs {}
-        defer close_files(move jobs)
-        write(mut s, "x")
-        file_keep(mut s, mut jobs)
-        update_files(mut s, .Quit)
-        file_keep(mut s, mut jobs)
-        assert s.files.leaving && s.problem.contains("hosts")
-        s.problem = ""
-        file_keep(mut s, mut jobs)
-        assert !s.files.leaving && s.files.unsaved == "hosts"
-    }
-}
-
 test "uploading over a file asks and never replaces a folder" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+    provide { std.sys.Host, std.os.Libc } {
         let s = browsing()
         file_upload(mut s, ["/Users/me/hosts"], false)
         assert s.files.notice is .Replace && s.files.order.is_none()
@@ -220,20 +172,6 @@ test "uploading over a file asks and never replaces a folder" {
     }
 }
 
-test "native dialogs start transfers and cancelling them does nothing" {
-    let s = browsing()
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
-        update_files(mut s, .Upload)
-        update_files(mut s, .Download { path: "/etc/nginx", pack: true })
-        assert s.files.order.is_none()
-        let asked = ui.desktop.MemoryDesktopCtrl.save_calls()
-        assert asked[0].default_name == .Some("nginx.tar")
-        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/Users/me/hosts"))
-        update_files(mut s, .Download { path: "/etc/hosts", pack: false })
-        assert s.files.order is .Some(.Download { path, pack, to }) && path == "/etc/hosts" && !pack && to == "/Users/me/hosts"
-    }
-}
-
 test "errors read as sentences without shell noise" {
     assert file_reason("sh: line 1: can't create /x: Read-only file system\n") == "Read-only file system"
     assert file_reason("Error response from daemon: Could not find the file /x in container abc\n") == "Could not find the file /x"
@@ -241,61 +179,8 @@ test "errors read as sentences without shell noise" {
     assert file_sentence("Could not save x", "read-only file system") == "Could not save x. Read-only file system."
 }
 
-fn activate(s: State, path: [str]) -> Vec<Msg> {
-    let full: Vec<str> = ["root", "content", "files"]
-    for part in path { full.push(part.clone()) }
-    press(s, full)
-}
-
-test "rows open folders and files and offer downloads" {
-    let s = browsing()
-    let folder = activate(s, ["in-/etc", "rows", "item-nginx"])
-    assert folder.len() == 1 && folder[0] is .FileAction { action: .Go { path } } && path == "/etc/nginx"
-    let file = activate(s, ["in-/etc", "rows", "item-hosts"])
-    assert file.len() == 1 && file[0] is .FileAction { action: .Open { path, link } } && path == "/etc/hosts" && !link
-    assert activate(s, ["in-/etc", "rows", "item-socket"]).is_empty()
-    let archive = activate(s, ["in-/etc", "rows", "item-nginx", "download"])
-    assert archive.len() == 1 && archive[0] is .FileAction { action: .Download { path, pack } } && path == "/etc/nginx" && pack
-}
-
-test "typing in the editor reaches the document" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
-        let probe = Probe { s: editing("one\ntwo"), sent: [] }
-        let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
-        let shell = ui.FakeShell {}
-        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
-        let id = ui.key("window").child("root").child("content").child("files").child("text")
-        let .Some(area) = scene.rect_of(id) else { fail std.NotFound {} }
-        assert area.x + area.w <= 620.5 && area.y + area.h <= 360.5 && area.h > 180.0
-        scene.input_with(mut probe, .Down { x: area.x + 60.0, y: area.y + FILE_PAD + FILE_LINE * 1.5 }, paint, note)
-        assert !probe.sent.is_empty()
-        for msg in probe.sent { if msg is .FileAction { action } { update_files(mut probe.s, action.clone()) } }
-        assert probe.s.files.doc.text.line_of(probe.s.files.doc.text.caret) == 1
-        probe.sent.clear()
-        scene.input_with(mut probe, .Key { key: .Backspace, mods: ui.Mods {} }, paint, note)
-        assert probe.sent.len() == 1 && probe.sent[0] is .FileAction { action: .Input { input: .Key { key, .. }, .. } } && key == .Backspace
-    }
-}
-
-test "the wheel scrolls within the text and typing brings the caret back" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
-        let text = ""
-        for i in 0..100u64 { text.push("line $i\n") }
-        let probe = Probe { s: editing(text), sent: [] }
-        let scene = ui.Scene.open<Msg>(512, 620.0, 360.0)
-        let shell = ui.FakeShell {}
-        let _ = scene.step_with(probe, mut shell, ui.OutlineText {}, paint)
-        scene.input_with(mut probe, .Wheel { x: 400.0, y: 250.0, dy: 99999.0 }, paint, note)
-        for msg in probe.sent { if msg is .FileAction { action } { update_files(mut probe.s, action.clone()) } }
-        let bottom = probe.s.files.doc.down
-        assert bottom > 1000.0 && bottom < 101.0 * FILE_LINE
-        write(mut probe.s, "x")
-        assert probe.s.files.doc.down == 0.0
-    }
-}
-
 test "a replacement container cannot inherit a draft from a previous container with the same name" {
-    provide { std.sys.Host, std.os.Libc, ui.desktop.Host.Memory } {
+    provide { std.sys.Host, std.os.Libc } {
         let s = editing("original")
         let jobs = FileJobs {}
         defer close_files(move jobs)
@@ -309,4 +194,60 @@ test "a replacement container cannot inherit a draft from a previous container w
         file_keep(mut s, mut jobs)
         assert s.files.keeper == "" && jobs.drafts.len() == 1
     }
+}
+
+test "editing back to the saved text needs no save" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = editing("one")
+        write(mut s, "one more")
+        assert s.screen_view().files is .Some(f) && f.dirty && f.status == "Edited"
+        write(mut s, "one")
+        update_files(mut s, .Save { leave: false, force: false })
+        assert !s.files.dirty() && s.files.order.is_none()
+    }
+}
+
+test "text past the limit is refused and the last text is kept" {
+    let s = editing("one")
+    assert !edit_file(mut s, "x".repeat(FILE_LIMIT + 1)) && s.files.doc.text == "one" && s.files.notice is .Failed
+    assert edit_file(mut s, "x".repeat(FILE_LIMIT))
+}
+
+test "reviewing unsaved edits opens the container that has them" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = editing("one")
+        let jobs = FileJobs {}
+        defer close_files(move jobs)
+        write(mut s, "changed")
+        file_keep(mut s, mut jobs)
+        s.section = .Images
+        s.reset_detail(.None, .Logs)
+        file_keep(mut s, mut jobs)
+        assert s.screen_view().leaving.unsaved == "hosts" && s.screen_view().leaving.reachable
+        update_files(mut s, .Review)
+        assert s.section == .Containers && s.open == .Some("web") && s.tab == .Files
+        assert file_adopt(mut s, jobs) && s.files.doc.text == "changed"
+    }
+}
+
+test "transfers wait for the one in progress" {
+    provide { std.sys.Host, std.os.Libc } {
+        let s = browsing()
+        update_files(mut s, .Upload { files: [] })
+        assert s.files.order.is_none()
+        update_files(mut s, .Download { path: "/etc/hosts", pack: false, to: "/Users/me/hosts" })
+        assert s.files.order is .Some(.Download { path, pack, to }) && path == "/etc/hosts" && !pack && to == "/Users/me/hosts"
+        update_files(mut s, .Upload { files: ["/Users/me/other"] })
+        assert s.files.order is .Some(.Download { .. })
+    }
+}
+
+test "a listing gives every item its path and kind" {
+    let .Ok(rows) = try std.json.decode<Vec<EntryView>>(browsing().file_rows()) else { assert false; return }
+    assert [r.path.clone() for r in rows] == ["/etc/nginx", "/etc/hosts", "/etc/socket"] && [r.kind for r in rows] == [EntryKind.Folder, .File, .Other]
+    assert rows[1].size == .Some(9) && rows[0].size.is_none()
+    let s = browsing()
+    s.files.entries = file_entries([111, 97, 255, 0, 111, 97, 254, 0, 0])
+    let .Ok(lossy) = try std.json.decode<Vec<EntryView>>(s.file_rows()) else { assert false; return }
+    assert lossy.len() == 2 && lossy[0].name == lossy[1].name && lossy[0].id != lossy[1].id
 }

@@ -23,14 +23,12 @@ priv struct NewContainer {
 
 pub struct FormNote { field: InputField, text: str, wrong: bool = false }
 
-priv struct FormRow { field: InputField, label: str, value: str, hint: str, help: str = "" }
-
 priv fn port_number(text: str) -> u32 {
     let n = std.num.parse_u32(text) ?? 0
     if n <= 65535 && "$n" == text { n } else { 0 }
 }
 
-priv fn ImagePanel.command(i: ImagePanel) -> Option<str> {
+fn ImagePanel.command(i: ImagePanel) -> Option<str> {
     let .Some(info) = i.info else { return .None }
     let cfg = info.config.clone() ?? ImageConfig {}
     let args = cfg.entry.clone() ?? []
@@ -38,7 +36,7 @@ priv fn ImagePanel.command(i: ImagePanel) -> Option<str> {
     .Some(quoted_words(args))
 }
 
-priv fn ImagePanel.exposed(i: ImagePanel) -> Vec<u64> {
+fn ImagePanel.exposed(i: ImagePanel) -> Vec<u64> {
     let .Some(info) = i.info else { return [] }
     let .Some(cfg) = info.config else { return [] }
     let ports = [info_number(name.split("/")[0]) for name in (cfg.ports.clone() ?? Map.new()).keys() if name.ends_with("/tcp")]
@@ -47,7 +45,7 @@ priv fn ImagePanel.exposed(i: ImagePanel) -> Vec<u64> {
     ports
 }
 
-priv fn ImagePanel.inner(i: ImagePanel) -> str {
+fn ImagePanel.inner(i: ImagePanel) -> str {
     let exposed = i.exposed()
     if i.guest == "" && i.host != "" && exposed.len() == 1 { "${exposed[0]}" } else { i.guest.clone() }
 }
@@ -118,40 +116,4 @@ fn State.run_notes(s: State, i: ImagePanel) -> Vec<FormNote> {
         }
     }
     notes
-}
-
-priv fn form_field(l: Look, mut v: ui.View<Msg>, notes: [FormNote], row: FormRow) {
-    let at = std.slice.find_index(notes, { n => n.field == row.field })
-    let note = match at { .Some(n) => notes[n].clone(), .None => FormNote { field: row.field, text: row.help.clone() } }
-    resource_field(l, mut v, row.field, row.label, row.value, row.hint, if note.wrong { .Wrong } else if notes.is_empty() { .Ready } else { .Blocked })
-    v.row("${row.label} note", ui.Box { min_h: 28.0, max_w: FORM_WIDEST, pad: ui.Insets { left: FORM_LABEL + FORM_GAP, top: 5.0, bottom: 8.0 } }) { mut v =>
-        words(mut v, "text", note.text, 12.0, ui.FACE_REGULAR, if note.wrong { l.danger } else { l.t.muted }, .Fill)
-        if at.is_some() { v.describe_live_polite() }
-    }
-}
-
-fn image_run(s: State, l: Look, mut v: ui.View<Msg>, i: ImagePanel) {
-    if !s.still_tagged(i) { return empty(l, mut v, "This image lost its tag", "Another build or pull may have replaced it. Open the current one from the list.", "Back to images", .Back) }
-    let command = i.command()
-    if command == .Some("") { return empty(l, mut v, "This image has no default command", "Run it from Terminal and name the command to start.", "") }
-    let notes = s.run_notes(i)
-    let exposed = i.exposed()
-    let listed = std.text.join(["$port" for port in exposed], ", ")
-    let inner = i.inner()
-    v.scroll("run", ui.Box { pad: ui.Insets.all(PAD), ..ui.Box.fill() }) { mut v =>
-        form_field(l, mut v, notes, FormRow { field: .Name, label: "Container name", value: i.name.clone(), hint: "Automatic" })
-        form_field(l, mut v, notes, FormRow {
-            field: .Host, label: "Mac port", value: i.host.clone(), hint: "Optional"
-            help: if i.host == "" { "Only this Mac can connect to it." } else { "Forwards 127.0.0.1:${i.host} to port $inner in the container." }
-        })
-        form_field(l, mut v, notes, FormRow {
-            field: .Guest, label: "Container port", value: i.guest.clone(), hint: if exposed.len() == 1 { listed.clone() } else { "Optional" }
-            help: if exposed.is_empty() { "" } else if exposed.len() == 1 { "The image exposes port $listed." } else { "The image exposes ports $listed." }
-        })
-        if command is .Some(text) { resource_line(l, mut v, "Command", text) } else { v.spacer("command", .Fill, .Fixed { pt: ACTION }) }
-        v.row("actions", ui.Box { pad: ui.Insets { left: FORM_LABEL + FORM_GAP, top: 16.0 } }) { mut v =>
-            let busy = s.creating()
-            ui.kit.button(mut v, "start", if busy { "Starting container…" } else { "Run container" }, ui.kit.ButtonStyle { disabled: busy || !notes.is_empty() }, l.theme, .RunImage)
-        }
-    }
 }

@@ -29,7 +29,7 @@ priv fn recorded(readings: Vec<Reading>) -> StatsState {
 priv fn near(value: Option<f64>, wanted: f64) -> bool { value is .Some(n) && std.f64.max(n - wanted, wanted - n) < 0.001 }
 
 priv fn stats_probe(body: str) -> State {
-    let s = preview.sample(true)
+    let s = preview.sample()
     s.open = .Some("web")
     s.tab = .Stats
     s.receive(.Stats { id: "web" }, preview.answer(body))
@@ -106,17 +106,13 @@ test "graph scales use round numbers above the peak" {
     assert Metric.Cpu.show(0.04) == "0.0%" && Metric.Cpu.show(12.34) == "12.3%" && Metric.Cpu.show(182.6) == "183%"
 }
 
-test "all four graphs fit the smallest window" {
-    let s = stats_probe(UNIFIED)
-    let scene = ui.Scene.open<Msg>(256, 620.0, 360.0)
-    let shell = ui.FakeShell {}
-    let _ = scene.step_with(Probe { s, sent: [] }, mut shell, ui.OutlineText {}, paint)
-    let pane = ui.key("window").child("root").child("content").child("stats")
-    let .Some(room) = scene.rect_of(pane) else { assert false; return }
-    for title in ["CPU", "Memory", "Network", "Disk"] {
-        let .Some(row) = scene.rect_of(pane.child(title)) else { assert false; return }
-        let .Some(plot) = scene.rect_of(pane.child(title).child("plot")) else { assert false; return }
-        assert row.y >= room.y && row.y + row.h <= room.y + room.h
-        assert plot.w >= 150.0 && row.x + row.w <= 620.0
-    }
+test "a graph breaks its line where measurements are missing" {
+    let s = preview.sample()
+    s.open = .Some("web")
+    s.tab = .Stats
+    for (at, cpu) in [(0i64, Option<f64>.Some(1.0)), (1, .Some(2.0)), (2, .None), (3, .Some(3.0)), (20, .Some(4.0))] { s.stats.samples.push(Sample { at: at * 1000000000, cpu }) }
+    let graphs = s.screen_view().stats.graphs
+    assert [g.title.clone() for g in graphs] == ["CPU", "Memory", "Network", "Disk"] && graphs[0].top == 10.0 && graphs[0].scale == "10%"
+    assert [p.run for p in graphs[0].series[0].points] == [1, 1, 2, 3] && graphs[0].series[0].points[0].at == -20.0
+    assert graphs[2].series.len() == 2 && graphs[2].scale == "" && !graphs[2].series[0].measured
 }

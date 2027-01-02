@@ -1,35 +1,5 @@
 namespace supalight.app
 
-struct ResourceDesk { scene: ui.Scene<Msg>, stage: Probe }
-
-priv fn resource_node(path: str) -> ui.Id {
-    let id = ui.key("window").child("root").child("content")
-    for part in path.split("/") { id = id.child(part) }
-    id
-}
-
-fn resource_desk(s: State, w: f32 = 860.0, h: f32 = 560.0) -> ResourceDesk {
-    let desk = ResourceDesk { scene: ui.Scene.open<Msg>(512, w, h), stage: Probe { s: s.clone(), sent: [] } }
-    let shell = ui.FakeShell {}
-    let _ = desk.scene.step_with(desk.stage, mut shell, ui.OutlineText {}, paint)
-    desk
-}
-
-fn ResourceDesk.says(d: ResourceDesk, path: str) -> str { d.scene.a11y.speak(resource_node(path)) }
-
-fn ResourceDesk.place(d: ResourceDesk, path: str) -> Option<ui.Rect> { d.scene.rect_of(resource_node(path)) }
-
-priv fn resource_input(s: State, events: Vec<ui.Input>) -> Vec<Msg> {
-    let desk = resource_desk(s)
-    for event in events { desk.scene.input_with(mut desk.stage, event.clone(), paint, note) }
-    let ResourceDesk { stage: Probe { sent, .. }, .. } = move desk
-    sent
-}
-
-fn resource_press(s: State, path: str) -> Vec<Msg> { resource_input(s, [.Activate { id: resource_node(path) }]) }
-
-fn resource_enter(s: State, path: str) -> Vec<Msg> { resource_input(s, [.Focus { id: resource_node(path) }, .Key { key: .Enter }]) }
-
 fn waiting_on(purpose: Purpose) -> Call { Call { fd: -1, purpose: purpose.clone(), reply: std.bytes.Bytes.new() } }
 
 fn refusal(message: str) -> Vec<u8> { std.bytes.of_str("HTTP/1.0 500 Internal Server Error\r\n\r\n{\"message\":\"$message\"}") }

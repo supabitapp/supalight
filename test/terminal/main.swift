@@ -212,8 +212,10 @@ check("replies to queries") {
     expect(stage.takeSent(), is: "\u{1b}[?997;1n", "dark colour scheme")
     stage.feed("\u{1b}]52;c;?\u{7}")
     expect(stage.takeSent(), is: "", "clipboard read stays unanswered")
+    stage.offer("what the user copied")
     stage.feed("\u{1b}]52;c;aGVsbG8=\u{7}")
-    expect(stage.board.string(forType: .string), is: "hello", "clipboard write")
+    expect(stage.takeSent(), is: "", "a clipboard write gets no answer")
+    expect(stage.board.string(forType: .string), is: "what the user copied", "output cannot replace the clipboard")
     stage.close()
 }
 
@@ -432,7 +434,8 @@ check("resize") {
     guard let first = stage.sizes.first else { return expect(false, "first layout reports a size") }
     stage.resize(CGSize(width: 500, height: 300))
     guard let last = stage.sizes.last else { return }
-    expect(stage.sizes.count, is: 2, "each grid is reported once")
+    stage.settle()
+    expect(zip(stage.sizes, stage.sizes.dropFirst()).allSatisfy { $0 != $1 }, "the same grid is never reported twice")
     expect(last[0] < first[0] && last[1] < first[1], "smaller window, smaller grid")
     stage.feed("\u{1b}[18t")
     expect(stage.takeSent(), is: "\u{1b}[8;\(last[0]);\(last[1])t", "the program sees the same grid")
