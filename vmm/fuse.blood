@@ -1,6 +1,6 @@
 namespace supalight.vmm
 
-// The protocol of Linux's include/uapi/linux/fuse.h, with what guest/virtiofs-server.patch adds.
+// The protocol of Linux's include/uapi/linux/fuse.h, with what guest/virtiofs-server.patch and guest/virtiofs-held.patch add.
 
 const FUSE_LOOKUP: u32 = 1
 const FUSE_FORGET: u32 = 2
@@ -14,6 +14,7 @@ const FUSE_UNLINK: u32 = 10
 const FUSE_RMDIR: u32 = 11
 const FUSE_RENAME: u32 = 12
 const FUSE_LINK: u32 = 13
+const FUSE_OPEN: u32 = 14
 const FUSE_READ: u32 = 15
 const FUSE_WRITE: u32 = 16
 const FUSE_STATFS: u32 = 17
@@ -69,6 +70,7 @@ priv const FUSE_FEATURES: u32 = BIG_WRITES | AUTO_INVALIDATE | LIST_WITH_ATTRIBU
     | DROPS_RIGHTS_ON_WRITE | MANY_PAGES | CACHE_LINKS | MORE_FLAGS
 priv const CREATE_WITHOUT_LOOKUP: u32 = 1 << 28
 priv const CALLER_OWNS: u32 = 1 << 24
+priv const HOLD_OPEN_FILES: u32 = 1 << 25
 
 const OWNED_BY_CALLER: u32 = 1 << 30
 const GROUP_OF_CALLER: u32 = 1 << 31
@@ -106,6 +108,14 @@ fn Request.name(r: Request, at: u64) -> [u8] fails { std.os.Errno } {
     if name.len() > 255 { fail errno(ENAMETOOLONG) }
     if name.is_empty() || name == b"." || name == b".." || name.find_byte(0, name.len(), '/') < name.len() { fail errno(EINVAL) }
     name
+}
+
+const OPENING_SIZE: u64 = 16
+
+/// A lookup can end with the file that the guest is about to open and the flags for that.
+fn Request.opening(r: Request, name: [u8]) -> Option<(u64, u32)> {
+    let at = name.len() + 1
+    if r.body.len() == at + OPENING_SIZE { .Some((r.u64_at(at), r.u32_at(at + 8))) } else { .None }
 }
 
 @derive(Copy)
@@ -153,7 +163,7 @@ fn line_size(name: [u8]) -> u64 { 24 + name.len() + 7 & ~7 }
 
 fn put_greeting(mut out: std.bytes.Bytes, r: Request) fails { std.os.Errno } {
     if r.u32_at(0) != VERSION { fail errno(EINVAL) }
-    let more = if r.u32_at(12) & MORE_FLAGS != 0 { r.u32_at(16) & (CREATE_WITHOUT_LOOKUP | CALLER_OWNS) } else { 0 }
+    let more = if r.u32_at(12) & MORE_FLAGS != 0 { r.u32_at(16) & (CREATE_WITHOUT_LOOKUP | CALLER_OWNS | HOLD_OPEN_FILES) } else { 0 }
     for n in [VERSION, MINOR_VERSION, r.u32_at(8), r.u32_at(12) & FUSE_FEATURES, 0, TRANSFER_MAX.to_u32(), 1, (TRANSFER_MAX / LINUX_PAGE).to_u32(), more] {
         out.push_u32_le(n)
     }

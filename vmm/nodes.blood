@@ -26,6 +26,8 @@ struct Node {
     fd: i32 = NO_FILE
     writes: bool = false
     users: u32 = 0
+    /// How often the guest has it open.
+    opens: u32 = 0
     older: i32 = NO_FILE
     rested: bool = false
     nameless: bool = false
@@ -274,12 +276,12 @@ fn Nodes.leave(n: Nodes, number: u64) needs { Mac } {
         nodes[i].users = nodes[i].users.saturating_sub(1)
         if nodes[i].users > 0 { return [NO_FILE, NO_FILE] }
         let older = std.mem.replace(mut nodes[i].older, NO_FILE)
-        if nodes[i].lookups == 0 {
+        if nodes[i].lookups == 0 && nodes[i].opens == 0 {
             let fd = nodes[i].fd
             let _ = p.remove(number)
             return [fd, older]
         }
-        if nodes[i].nameless || !nodes[i].far && !crowded { return [NO_FILE, older] }
+        if nodes[i].nameless || nodes[i].opens > 0 || !nodes[i].far && !crowded { return [NO_FILE, older] }
         [std.mem.replace(mut nodes[i].fd, NO_FILE), older]
     }
     if n.is_far(number) { n.close_all(done) } else { n.let_go(done) }
@@ -318,12 +320,24 @@ fn Nodes.lose_name(n: Nodes, number: u64) {
 
 fn Nodes.knows(n: Nodes, number: u64) -> bool { n.parts[part_of(number)].with_mutex { mut p => p.contains(number) } }
 
-fn Nodes.forget(n: Nodes, number: u64, lookups: u64) needs { Mac } {
+fn Nodes.keep_from_rest(n: Nodes, number: u64) {
+    n.parts[part_of(number)].with_mutex { mut p =>
+        let i = p.index_of_opt(number) ?? return
+        let nodes = p.values_view_mut()
+        nodes[i].opens += 1
+    }
+}
+
+/// The guest may close a file after it has forgotten it, because the two messages can overtake each other.
+fn Nodes.let_rest(n: Nodes, number: u64) needs { Mac } { n.forget(number, 0, 1) }
+
+fn Nodes.forget(n: Nodes, number: u64, lookups: u64, opens: u32 = 0) needs { Mac } {
     let (gone, fd) = n.parts[part_of(number)].with_mutex { mut p =>
         let i = p.index_of_opt(number) ?? return (Option<(u32, u64, Moment)>.None, NO_FILE)
         let nodes = p.values_view_mut()
         nodes[i].lookups = nodes[i].lookups.saturating_sub(lookups)
-        if nodes[i].lookups > 0 || nodes[i].users > 0 { return (Option<(u32, u64, Moment)>.None, NO_FILE) }
+        nodes[i].opens = nodes[i].opens.saturating_sub(opens)
+        if nodes[i].lookups > 0 || nodes[i].users > 0 || nodes[i].opens > 0 { return (Option<(u32, u64, Moment)>.None, NO_FILE) }
         let (identity, fd) = ((nodes[i].device, nodes[i].file, nodes[i].born), nodes[i].fd)
         let _ = p.remove(number)
         (Option.Some(identity), fd)
@@ -339,7 +353,7 @@ fn Nodes.rest(n: Nodes) needs { Mac } {
             let nodes = p.values_view_mut()
             for node in mut nodes {
                 node.visits = 0
-                if node.fd == NO_FILE || node.users > 0 || node.nameless { continue }
+                if node.fd == NO_FILE || node.users > 0 || node.opens > 0 || node.nameless { continue }
                 if node.rested { done.push(std.mem.replace(mut node.fd, NO_FILE)) } else { node.rested = true }
             }
         }

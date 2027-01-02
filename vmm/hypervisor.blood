@@ -10,7 +10,6 @@ shareable extern service Hypervisor {
     fn release(object: u64) = "os_release"
 
     fn create_cpu(mut cpu: u64, mut exit: u64, config: u64) -> i32 = "hv_vcpu_create"
-    fn destroy_cpu(cpu: u64) -> i32 = "hv_vcpu_destroy"
     fn run(cpu: u64) -> i32 = "hv_vcpu_run"
     fn kick(@ptr cpus: [u64], count: u32) -> i32 = "hv_vcpus_exit"
     fn register(cpu: u64, which: u32, mut value: u64) -> i32 = "hv_vcpu_get_reg"

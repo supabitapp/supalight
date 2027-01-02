@@ -69,8 +69,45 @@ test "a guest makes, writes, reads and loses a file" {
         assert !std.sys.Fs.exists("${s.path}/file")?
         assert s.ask(FUSE_READ, node, transfer(100)) == (0, b"hello".to_vec())
         assert s.ask(FUSE_GETATTR, node, words([0, 0, 0, 0], "")).0 == 0
-        s.folders.nodes.forget(node, 1)
+        // The guest can forget it before we hear that it was closed.
+        let _ = s.ask(FUSE_FORGET, node, number(1))
+        assert s.ask(FUSE_READ, node, transfer(100)) == (0, b"hello".to_vec())
+        let _ = s.ask(FUSE_FORGET, node, number(0))
         assert s.ask(FUSE_READ, node, transfer(100)).0 == 116
+    }
+}
+
+priv fn number(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(n)
+    b
+}
+
+test "a file that the guest has open stays as it was when the Mac replaces or deletes it" {
+    provide { Mac, std.sys.Host } {
+        let s = Shop.open()?
+        defer s.close()
+        for replaced in [true, false] {
+            let path = "${s.path}/file"
+            std.sys.write_text(path, "old")?
+            let node = std.bytes.load_u64_le(s.ask(FUSE_LOOKUP, s.root, words([], "file")).1, 0)
+            let opening = words([], "file")
+            opening.push_u64_le(node)
+            opening.push_u64_le(0)
+            assert s.ask(FUSE_LOOKUP, s.root, opening).0 == 0
+            for _ in 0..3 { s.folders.nodes.rest() }
+            if replaced {
+                std.sys.write_text("$path.new", "new")?
+                std.sys.Fs.rename("$path.new", path)?
+            } else {
+                std.sys.Fs.remove(path)?
+            }
+            assert s.ask(FUSE_READ, node, transfer(100)) == (0, b"old".to_vec())
+            assert s.ask(FUSE_GETATTR, node, words([0, 0, 0, 0], "")).0 == 0
+            let _ = s.ask(FUSE_FORGET, node, number(0))
+            for _ in 0..3 { s.folders.nodes.rest() }
+            assert s.ask(FUSE_READ, node, transfer(100)).0 == 116
+        }
     }
 }
 

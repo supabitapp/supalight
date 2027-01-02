@@ -1,0 +1,266 @@
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
+@@ -403,8 +403,9 @@ static void fuse_lookup_init(struct fuse_args *args, u64 nodeid,
+  * the lookup once more.  If the lookup results in the same inode,
+  * then refresh the attributes, timeouts and mark the dentry valid.
+  */
+-static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+-				  struct dentry *entry, unsigned int flags)
++static int fuse_ask_name(struct inode *dir, const struct qstr *name,
++			 struct dentry *entry, unsigned int flags,
++			 struct fuse_opening *opening)
+ {
+ 	struct inode *inode;
+ 	struct fuse_mount *fm;
+@@ -445,6 +446,11 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 		attr_version = fuse_get_attr_version(fm->fc);
+ 
+ 		fuse_lookup_init(&args, get_node_id(dir), name, &outarg);
++		if (opening) {
++			opening->nodeid = get_node_id(inode);
++			args.in_args[args.in_numargs].size = sizeof(*opening);
++			args.in_args[args.in_numargs++].value = opening;
++		}
+ 		ret = fuse_simple_request(fm, &args);
+ 		/* Zero nodeid is same as -ENOENT */
+ 		if (!ret && !outarg.nodeid)
+@@ -460,6 +466,11 @@ static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
+ 			spin_lock(&fi->lock);
+ 			fi->nlookup++;
+ 			spin_unlock(&fi->lock);
++			if (opening && (fuse_invalid_attr(&outarg.attr) ||
++					fuse_stale_inode(inode, outarg.generation, &outarg.attr))) {
++				fuse_chan_queue_forget(fm->fc->chan, forget, outarg.nodeid, 0);
++				goto invalid;
++			}
+ 		}
+ 		kfree(forget);
+ 		if (ret == -ENOMEM || ret == -EINTR)
+@@ -527,18 +538,26 @@ static int fuse_dentry_delete(const struct dentry *dentry)
+ 	       time_before64(fuse_dentry_time(dentry), get_jiffies_64());
+ }
+ 
++static int fuse_dentry_revalidate(struct inode *dir, const struct qstr *name,
++				  struct dentry *entry, unsigned int flags)
++{
++	return fuse_ask_name(dir, name, entry, flags, NULL);
++}
++
+ /*
+  * Ask the server whether the name still leads to this file. The reply also
+  * brings the file's attributes.
+  */
+-bool fuse_name_holds(struct dentry *entry)
++bool fuse_name_holds(struct dentry *entry, unsigned int open_flags)
+ {
++	struct fuse_opening opening = { .flags = open_flags };
+ 	struct dentry *parent = dget_parent(entry);
+ 	struct name_snapshot name;
+ 	int ret;
+ 
+ 	take_dentry_name_snapshot(&name, entry);
+-	ret = fuse_dentry_revalidate(d_inode(parent), &name.name, entry, LOOKUP_REVAL);
++	ret = fuse_ask_name(d_inode(parent), &name.name, entry, LOOKUP_REVAL,
++			    get_fuse_conn_super(entry->d_sb)->holds_open_files ? &opening : NULL);
+ 	release_dentry_name_snapshot(&name);
+ 	dput(parent);
+ 	return ret != 0;
+@@ -953,6 +972,7 @@ static int fuse_create_open(struct mnt_idmap *idmap, struct inode *dir,
+ 	ff->fh = outopenp->fh;
+ 	ff->nodeid = outentry.nodeid;
+ 	ff->open_flags = outopenp->open_flags;
++	ff->held = fm->fc->holds_open_files && opcode == FUSE_CREATE;
+ 	inode = fuse_iget(dir->i_sb, outentry.nodeid, outentry.generation,
+ 			  &outentry.attr, ATTR_TIMEOUT(&outentry), 0, 0);
+ 	if (!inode) {
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -68,6 +68,13 @@ struct fuse_file *fuse_file_alloc(struct fuse_mount *fm, bool release)
+ 			return NULL;
+ 		}
+ 	}
++	if (release && fm->fc->holds_open_files) {
++		ff->unhold = fuse_alloc_forget();
++		if (!ff->unhold) {
++			fuse_file_free(ff);
++			return NULL;
++		}
++	}
+ 
+ 	INIT_LIST_HEAD(&ff->write_entry);
+ 	refcount_set(&ff->count, 1);
+@@ -81,6 +88,7 @@ struct fuse_file *fuse_file_alloc(struct fuse_mount *fm, bool release)
+ 
+ void fuse_file_free(struct fuse_file *ff)
+ {
++	kfree(ff->unhold);
+ 	kfree(ff->args);
+ 	kfree(ff);
+ }
+@@ -110,7 +118,8 @@ static void fuse_file_put(struct fuse_file *ff, bool sync)
+ 
+ 		if (!args) {
+ 			/* Do nothing when server does not implement 'opendir' */
+-		} else if (args->opcode == FUSE_RELEASE && ff->fm->fc->no_open) {
++		} else if (args->opcode == FUSE_RELEASE &&
++			   (ff->fm->fc->no_open || ff->fm->fc->holds_open_files)) {
+ 			fuse_release_end(args, 0);
+ 		} else if (sync) {
+ 			fuse_simple_request(ff->fm, args);
+@@ -127,6 +136,10 @@ static void fuse_file_put(struct fuse_file *ff, bool sync)
+ 						   GFP_KERNEL | __GFP_NOFAIL))
+ 				fuse_release_end(args, -ENOTCONN);
+ 		}
++		if (ff->held)
++			fuse_chan_queue_forget(ff->fm->fc->chan, ff->unhold, ff->nodeid, 0);
++		else
++			kfree(ff->unhold);
+ 		kfree(ff);
+ 	}
+ }
+@@ -137,7 +150,7 @@ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
+ 	struct fuse_conn *fc = fm->fc;
+ 	struct fuse_file *ff;
+ 	int opcode = isdir ? FUSE_OPENDIR : FUSE_OPEN;
+-	bool open = isdir ? !fc->no_opendir : !fc->no_open;
++	bool open = isdir ? !fc->no_opendir : !fc->no_open && !fc->holds_open_files;
+ 	bool release = !isdir || open;
+ 
+ 	/*
+@@ -269,15 +282,25 @@ static void fuse_set_cached_ctime(struct inode *inode, struct timespec64 ctime)
+  * A bind mount of one file, or an open through /proc, has no name to ask by.
+  * On exFAT and FAT a file's number changes, so a name proves nothing.
+  */
+-static int fuse_ask_mac(struct inode *inode, struct file *file)
++static int fuse_ask_mac(struct inode *inode, struct file *file, bool *held)
+ {
++	struct fuse_mount *fm = get_fuse_mount(inode);
+ 	struct dentry *entry = file->f_path.dentry;
++	struct fuse_open_out out;
+ 	struct kstat stat;
++	int err;
+ 
+ 	if (entry != file->f_path.mnt->mnt_root && !d_unhashed(entry) &&
+-	    fuse_ctime_is_exact(&get_fuse_inode(inode)->host_ctime))
+-		return fuse_name_holds(entry) ? 0 : -EOPENSTALE;
+-	return vfs_getattr_nosec(&file->f_path, &stat, STATX_BASIC_STATS, AT_STATX_FORCE_SYNC);
++	    fuse_ctime_is_exact(&get_fuse_inode(inode)->host_ctime)) {
++		if (!fuse_name_holds(entry, file->f_flags))
++			return -EOPENSTALE;
++		*held = fm->fc->holds_open_files;
++		return 0;
++	}
++	err = vfs_getattr_nosec(&file->f_path, &stat, STATX_BASIC_STATS, AT_STATX_FORCE_SYNC);
++	if (!err && fm->fc->holds_open_files)
++		*held = !fuse_send_open(fm, get_node_id(inode), file->f_flags, FUSE_OPEN, &out);
++	return err;
+ }
+ 
+ static void fuse_revalidate_cache(struct inode *inode)
+@@ -307,6 +330,7 @@ static int fuse_open(struct inode *inode, struct file *file)
+ 	bool is_truncate = (file->f_flags & O_TRUNC) && fc->atomic_o_trunc;
+ 	bool is_wb_truncate = is_truncate && fc->writeback_cache;
+ 	bool dax_truncate = is_truncate && FUSE_IS_VDAX(inode);
++	bool held = false;
+ 
+ 	if (fuse_is_bad(inode))
+ 		return -EIO;
+@@ -328,9 +352,18 @@ static int fuse_open(struct inode *inode, struct file *file)
+ 	if (is_wb_truncate || dax_truncate)
+ 		fuse_set_nowrite(inode);
+ 
+-	err = fc->host_share ? fuse_ask_mac(inode, file) : 0;
++	err = fc->host_share ? fuse_ask_mac(inode, file, &held) : 0;
+ 	if (!err)
+ 		err = fuse_do_open(fm, get_node_id(inode), file, false);
++	if (held && !err) {
++		ff = file->private_data;
++		ff->held = true;
++	} else if (held) {
++		struct fuse_forget_link *unhold = fuse_alloc_forget();
++
++		if (unhold)
++			fuse_chan_queue_forget(fc->chan, unhold, get_node_id(inode), 0);
++	}
+ 	if (err == -ENOENT && fc->delete_stale) {
+ 		fuse_invalidate_entry_cache(file_dentry(file));
+ 		return -EOPENSTALE;
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -348,6 +348,12 @@ struct fuse_file {
+ 
+ 	/** @flock: Has flock been performed on this file? */
+ 	bool flock:1;
++
++	/** @held: The server keeps the file open until it gets @unhold */
++	bool held:1;
++
++	/** @unhold: Allocated with the file, since closing it cannot fail */
++	struct fuse_forget_link *unhold;
+ };
+ 
+ struct fuse_release_args {
+@@ -579,6 +585,9 @@ struct fuse_conn {
+ 	/* an attribute can name its caller as owner or group. */
+ 	unsigned mac_caller_owns:1;
+ 
++	/* The server keeps files open for us (FUSE_HOLDS_OPEN_FILES) */
++	unsigned holds_open_files:1;
++
+ 	/*
+ 	 * The following bitfields are only for optimization purposes
+ 	 * and hence races in setting them will not cause malfunction
+@@ -1147,7 +1156,7 @@ void fuse_ctl_remove_conn(struct fuse_conn *fc);
+  */
+ int fuse_valid_type(int m);
+ 
+-bool fuse_name_holds(struct dentry *entry);
++bool fuse_name_holds(struct dentry *entry, unsigned int open_flags);
+ 
+ bool fuse_invalid_attr(struct fuse_attr *attr);
+ 
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -1414,6 +1414,8 @@ static void process_init_reply(struct fuse_args *args, int error)
+ 				fc->mac_create = 1;
+ 			if (flags & FUSE_MAC_CALLER_OWNS)
+ 				fc->mac_caller_owns = 1;
++			if (flags & FUSE_HOLDS_OPEN_FILES)
++				fc->holds_open_files = 1;
+ 			if (flags & FUSE_SETXATTR_EXT)
+ 				fc->setxattr_ext = 1;
+ 			if (flags & FUSE_SECURITY_CTX)
+@@ -1517,7 +1519,7 @@ static struct fuse_init_args *fuse_new_init(struct fuse_mount *fm)
+ 		FUSE_HAS_EXPIRE_ONLY | FUSE_DIRECT_IO_ALLOW_MMAP |
+ 		FUSE_NO_EXPORT_SUPPORT | FUSE_HAS_RESEND | FUSE_ALLOW_IDMAP |
+ 		FUSE_REQUEST_TIMEOUT | FUSE_MAC_CREATE |
+-		FUSE_MAC_CALLER_OWNS;
++		FUSE_MAC_CALLER_OWNS | FUSE_HOLDS_OPEN_FILES;
+ #ifdef CONFIG_FUSE_DAX
+ 	if (fm->fc->dax)
+ 		flags |= FUSE_MAP_ALIGNMENT;
+--- a/include/uapi/linux/fuse.h
++++ b/include/uapi/linux/fuse.h
+@@ -520,6 +520,9 @@ struct fuse_file_lock {
+ /* an attribute flagged FUSE_ATTR_MAC_CALLER_UID or _GID has no
+  * owner of its own here, and belongs to whoever asks. */
+ #define FUSE_MAC_CALLER_OWNS	(1ULL << 56)
++/* The server keeps a file open from a struct fuse_opening after the name in a
++ * LOOKUP, an OPEN or a CREATE until a FORGET of zero lookups */
++#define FUSE_HOLDS_OPEN_FILES	(1ULL << 57)
+ 
+ /**
+  * CUSE INIT request/reply flags
+@@ -824,6 +827,12 @@ struct fuse_setattr_in {
+ 	uint32_t	unused5;
+ };
+ 
++struct fuse_opening {
++	uint64_t	nodeid;
++	uint32_t	flags;
++	uint32_t	padding;
++};
++
+ struct fuse_open_in {
+ 	uint32_t	flags;
+ 	uint32_t	open_flags;	/* FUSE_OPEN_... */

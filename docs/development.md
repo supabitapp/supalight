@@ -64,6 +64,8 @@ Linux keeps the contents of a shared file in memory after it is closed. [A secon
 - If a program reads a changing folder in small pieces, as musl does, resuming in the middle of a reply makes the Mac's file server skip or repeat files. Linux asks for at least 32 KiB and keeps the entries that the program has no room for until its next read.
 - macOS cannot create a file that its owner may not read. Linux creates the file readable and then sets the mode.
 
+[One more patch](../guest/virtiofs-held.patch) tells the file server which files are open. Linux already asks about a name when it opens a file, and the question now says that it is opening it. Closing it sends a message that needs no reply. In between, the server keeps the file open, so a program can go on with a file that someone deletes or replaces on the Mac.
+
 macOS does not move the change time while a program writes through a memory map. The contents become current when that program calls `msync` or unmaps the file.
 
 For applications that watch files, three components deliver change notifications:

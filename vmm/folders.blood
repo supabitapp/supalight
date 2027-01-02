@@ -71,7 +71,12 @@ fn Folders.answer(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac 
         FUSE_LOOKUP => {
             let name = r.name(0)?
             if asks_user(name) { knock(f.nodes.path(r.node, name)?) }
-            f.find(r.node, name, mut out)?
+            let node = f.find(r.node, name, mut out)?
+            if r.opening(name) is .Some((wanted, flags)) && wanted == node { f.hold_open(node, flags) }
+        }
+        FUSE_OPEN => {
+            f.hold_open(r.node, r.u32_at(0))
+            put_opened(mut out, 0, KEEP_CONTENT)
         }
         FUSE_GETATTR => put_attributes(mut out, f.show(f.facts(r.node)?, r.node))
         FUSE_SETATTR => f.change(r, mut out)?
@@ -86,12 +91,12 @@ fn Folders.answer(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac 
             target.push_bytes(r.text(name.len() + 1)?)
             target.push_byte(0)
             let _ = Mac.make_link(target.view_of(), HERE, f.nodes.path(r.node, name)?.view_of())?
-            f.find(r.node, name, mut out)?
+            let _ = f.find(r.node, name, mut out)?
         }
         FUSE_MKNOD => {
             let name = r.name(16)?
             f.make_special(f.nodes.path(r.node, name)?, r.u32_at(0))?
-            f.find(r.node, name, mut out)?
+            let _ = f.find(r.node, name, mut out)?
         }
         FUSE_MKDIR => {
             let name = r.name(8)?
@@ -99,7 +104,7 @@ fn Folders.answer(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac 
             let rights = r.u32_at(0) & ~r.u32_at(4) & 0o7777
             let _ = Mac.make_folder(HERE, path.view_of(), possible_rights(rights, true))?
             f.finish_rights(path, rights, true)?
-            f.find(r.node, name, mut out)?
+            let _ = f.find(r.node, name, mut out)?
         }
         FUSE_UNLINK => f.remove(r)?
         FUSE_RMDIR => { let _ = Mac.remove(HERE, f.nodes.path(r.node, r.name(0)?)?.view_of(), AT_FOLDER)? }
@@ -110,7 +115,7 @@ fn Folders.answer(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac 
             let before = f.facts(r.node_at(0))?
             let _ = Mac.add_name(HERE, f.nodes.path(r.node_at(0), b"")?.view_of(), HERE, f.nodes.path(r.node, name)?.view_of(), 0)?
             f.nodes.changed(r.node_at(0), before.touched, f.facts(r.node_at(0))?.touched)
-            f.find(r.node, name, mut out)?
+            let _ = f.find(r.node, name, mut out)?
         }
         FUSE_CREATE => f.create(r, mut out)?
         FUSE_RELEASE | FUSE_DESTROY => {}
@@ -156,7 +161,7 @@ fn Folders.answer(f: Folders, r: Request, mut out: std.bytes.Bytes) needs { Mac 
 }
 
 fn Folders.forget(f: Folders, r: Request) needs { Mac } {
-    if r.kind == FUSE_FORGET { return f.nodes.forget(r.node, r.u64_at(0)) }
+    if r.kind == FUSE_FORGET { return if r.u64_at(0) == 0 { f.nodes.let_rest(r.node) } else { f.nodes.forget(r.node, r.u64_at(0)) } }
     let count = std.num.min(r.u32_at(0).to_u64(), r.body.len() / 16)
     for n in 0..count { f.nodes.forget(r.u64_at(8 + n * 16), r.u64_at(16 + n * 16)) }
 }
@@ -171,12 +176,20 @@ priv fn knock(path: std.bytes.Bytes) needs { Mac } {
     let _ = Mac.close(fd)
 }
 
-priv fn Folders.find(f: Folders, folder: u64, name: [u8], mut out: std.bytes.Bytes) needs { Mac } fails { std.os.Errno } {
+priv fn Folders.find(f: Folders, folder: u64, name: [u8], mut out: std.bytes.Bytes) -> u64 needs { Mac } fails { std.os.Errno } {
     let place = f.nodes.place(folder, name)?
     let found = try look_at(place)
     f.nodes.part_with(folder, place)
     let facts = found?
-    put_entry(mut out, f.show(facts, f.nodes.enter(facts, folder, name, 1)), folder == f.disks)
+    let node = f.nodes.enter(facts, folder, name, 1)
+    put_entry(mut out, f.show(facts, node), folder == f.disks)
+    node
+}
+
+/// The guest counts on the file until it closes it, also after the Mac has deleted or replaced it.
+priv fn Folders.hold_open(f: Folders, node: u64, flags: u32) needs { Mac } {
+    f.nodes.keep_from_rest(node)
+    if (try f.open(node, flags & LINUX_ACCESS != 0)) is .Ok(_) { f.nodes.leave(node) }
 }
 
 fn Folders.show(f: Folders, facts: Facts, node: u64) -> Shown needs { Mac } {
@@ -319,6 +332,7 @@ priv fn Folders.create(f: Folders, r: Request, mut out: std.bytes.Bytes) needs {
     let facts = looked?
     let node = f.nodes.enter(facts, r.node, name, 1)
     if new { f.nodes.changed(node, Moment {}, facts.touched) }
+    f.nodes.keep_from_rest(node)
     if new || flags & LINUX_ACCESS != 1 {
         let _ = f.nodes.keep_open(node, fd, new || flags & LINUX_ACCESS == 2)
         f.nodes.leave(node)

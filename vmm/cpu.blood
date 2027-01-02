@@ -103,7 +103,6 @@ fn Machine.run_cpu(m: Machine, n: u64) needs { Mac, Hypervisor, Threads } fails 
     // The framework fixes the layout of the interrupt controller when the first CPU runs.
     m.cpus.with { c => let _ = c.created.wait() }
     let cpu = made?
-    defer { let _ = Hypervisor.destroy_cpu(cpu.id) }
     let _ = Mac.set_policy(DOWNLOADS, THIS_THREAD, REFUSED)
     let desk = Desk {}
     let control: u64 = 0

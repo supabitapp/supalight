@@ -85,3 +85,19 @@ test "the guest rings again when it adds to requests that were too few" {
         assert q.listen_and_recheck()
     }
 }
+
+test "a queue goes on when its counters start over" {
+    provide { Mac } {
+        let g = Guest.new(new_memory()?, 0)
+        let q = Queue { memory: g.memory }
+        q.open(g.setup, true)
+        let chain = Chain {}
+        for n in 0..70000u32 {
+            let _ = g.ask(b"ping", 0)
+            assert q.pop(mut chain) && total(chain.readable) == 4 && !q.pop(mut chain)
+            q.push(chain.head, n.to_u64())
+            assert g.answers() == (1, n)
+            assert !q.listen_and_recheck()
+        }
+    }
+}

@@ -16,6 +16,10 @@ guest/virtiofs-server.patch
   GPL-2.0. Asking by name at open, and the two attribute flags that say who
   changed a file, are ours. Spinning for a reply is left out.
 
+guest/virtiofs-held.patch
+  Ours, GPL-2.0. Linux tells the server which files are open, so that one which
+  the Mac deletes or replaces stays usable until it is closed.
+
 guest/intel-memory-order.patch
   guest/kernel/patches/intel-memory-order.patch of
   https://github.com/tomanagle/vial at e258b8d, GPL-2.0, unchanged.

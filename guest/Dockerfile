@@ -4,11 +4,11 @@ FROM base AS kernel
 RUN apk add --no-cache build-base bc bison flex perl coreutils findutils openssl openssl-dev elfutils-dev linux-headers kmod xz gmp-dev mpfr-dev mpc1-dev
 ADD --checksum=sha256:8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.xz /linux.tar.xz
 WORKDIR /linux
-COPY kernel.config virtiofs-open.patch virtiofs-cache.patch virtiofs-mac.patch virtiofs-sync.patch virtiofs-sync-decline.patch virtiofs-server.patch intel-memory-order.patch /
+COPY kernel.config virtiofs-open.patch virtiofs-cache.patch virtiofs-mac.patch virtiofs-sync.patch virtiofs-sync-decline.patch virtiofs-server.patch virtiofs-held.patch intel-memory-order.patch /
 ENV KBUILD_BUILD_TIMESTAMP="2026-12-23 00:00:00 UTC" KBUILD_BUILD_USER=supalight KBUILD_BUILD_HOST=builder KBUILD_BUILD_VERSION=1 SOURCE_DATE_EPOCH=1797984000 KCFLAGS=-frandom-seed=1797984000
 RUN tar -xJf /linux.tar.xz --strip-components=1 && \
     patch -p1 < /virtiofs-open.patch && patch -p1 < /virtiofs-cache.patch && patch -p1 < /virtiofs-mac.patch && \
-    patch -p1 < /virtiofs-sync.patch && patch -p1 < /virtiofs-sync-decline.patch && patch -p1 < /virtiofs-server.patch && \
+    patch -p1 < /virtiofs-sync.patch && patch -p1 < /virtiofs-sync-decline.patch && patch -p1 < /virtiofs-server.patch && patch -p1 < /virtiofs-held.patch && \
     patch -p1 < /intel-memory-order.patch && \
     cp /kernel.config .config && make -s olddefconfig && \
     grep -Fxf /kernel.config .config | diff -u /kernel.config - && \
