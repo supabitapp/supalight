@@ -1,0 +1,60 @@
+namespace supalight.guest
+
+priv const REALTIME: i32 = 0
+priv const SECOND: i64 = 1000000000
+/// Anything less comes from reading two clocks one after the other.
+priv const CLOSE: i64 = 1000000
+/// A clock this wrong jumps. A better one catches up by half a millisecond per second, so that programs never see time go backwards.
+priv const FAR: i64 = 50000000
+/// `ADJ_OFFSET_SINGLESHOT`
+priv const CATCH_UP: i64 = 0x8001
+/// `ADJ_SETOFFSET | ADJ_NANO`
+priv const JUMP: i64 = 0x2100
+
+@derive(Copy, Eq)
+priv enum Correction { Keep, CatchUp { microseconds: i64 }, Jump { seconds: i64, nanoseconds: i64 } }
+
+priv fn correction(late: i64) -> Correction {
+    if late > -CLOSE && late < CLOSE { return .Keep }
+    if late > -FAR && late < FAR { return .CatchUp { microseconds: late / 1000 } }
+    let seconds = late / SECOND - if late % SECOND < 0 { 1 } else { 0 }
+    .Jump { seconds, nanoseconds: late - seconds * SECOND }
+}
+
+priv fn read_clock(clock: i32) -> Option<i64> needs { Linux } {
+    let time: [i64; 2] = [0; 2]
+    if Linux.time(clock, mut time) == 0 { .Some(time[0] * SECOND + time[1]) } else { .None }
+}
+
+/// `FD_TO_CLOCKID`
+priv fn clock_of(device: i32) -> i32 { -(device + 1) * 8 + 3 }
+
+/// Sets Linux's clock by the Mac's, which `mac` leads to. Linux's stands still while the Mac sleeps, and the Mac corrects its own all the time.
+fn follow_clock(mac: i32) -> Option<()> needs { Linux } {
+    let late = read_clock(clock_of(mac))? - read_clock(REALTIME)?
+    // A `struct timex`: what to do, then `offset`, and `time` in the tenth and eleventh place.
+    let how: [i64; 26] = [0; 26]
+    match correction(late) {
+        .Keep => return .Some(())
+        .CatchUp { microseconds } => {
+            how[0] = CATCH_UP
+            how[1] = microseconds
+        }
+        .Jump { seconds, nanoseconds } => {
+            how[0] = JUMP
+            how[9] = seconds
+            how[10] = nanoseconds
+        }
+    }
+    if Linux.adjust(mut how) < 0 { .None } else { .Some(()) }
+}
+
+test "a clock jumps when it is far off, and catches up when it is close" {
+    assert correction(0) == .Keep && correction(-999999) == .Keep
+    assert correction(20000000) == .CatchUp { microseconds: 20000 }
+    assert correction(-20000000) == .CatchUp { microseconds: -20000 }
+    assert correction(28800 * SECOND + 5) == .Jump { seconds: 28800, nanoseconds: 5 }
+    assert correction(-1500000000) == .Jump { seconds: -2, nanoseconds: 500000000 }
+    assert clock_of(0) == -5 && clock_of(5) == -45
+    assert correction(-2 * SECOND) == .Jump { seconds: -2, nanoseconds: 0 }
+}

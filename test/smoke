@@ -39,6 +39,7 @@ python3 test/network.py
 python3 test/datagrams.py "$node" linux/arm64
 python3 test/crowd.py "$node"
 python3 test/published.py
+python3 test/clock.py
 python3 test/gpu.py
 python3 test/binds.py
 python3 test/engine.py "$cli"

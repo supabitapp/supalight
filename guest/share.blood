@@ -34,12 +34,13 @@ priv fn ask(host: i32, device: i32, mut batch: [u8]) -> Option<()> needs { Linux
     }
 }
 
-priv fn serve(host: i32, device: i32, mut batch: [u8]) -> Option<()> needs { Linux, std.sys.Clock, std.sys.Stdio } {
+priv fn serve(host: i32, device: i32, clock: i32, mut batch: [u8]) -> Option<()> needs { Linux, std.sys.Clock, std.sys.Stdio } {
     let wire = [Wait { fd: host }]
     let next = std.sys.Clock.now()
     loop {
         let now = std.sys.Clock.now()
         if now >= next {
+            let _ = follow_clock(clock)
             ask(host, device, mut batch)?
             next = std.sys.Clock.now() + CHECK
             continue
@@ -61,6 +62,7 @@ priv fn serve(host: i32, device: i32, mut batch: [u8]) -> Option<()> needs { Lin
 
 priv fn listen() needs { Linux, std.sys.Clock, std.sys.Stdio } fails { std.os.Errno } {
     let device = Linux.open(c"/dev/refresh", READ_WRITE | CLOEXEC)?
+    let clock = Linux.open(c"/dev/ptp0", 0)?
     let listener = service(SHARE, CLOEXEC)?
     let batch = std.bytes.Bytes.zeroed(BATCH)
     loop {
@@ -68,7 +70,7 @@ priv fn listen() needs { Linux, std.sys.Clock, std.sys.Stdio } fails { std.os.Er
         let host = Linux.accept(listener, mut peer.bytes, mut peer.size, CLOEXEC) catch {
             error => if error.code == std.os.EINTR { continue } else { fail error },
         }
-        if peer.from_host() { let _ = serve(host, device, mut batch.slice_mut(0, BATCH)) }
+        if peer.from_host() { let _ = serve(host, device, clock, mut batch.slice_mut(0, BATCH)) }
         let _ = Linux.close(host)
     }
 }

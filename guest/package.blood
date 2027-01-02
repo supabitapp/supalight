@@ -6,7 +6,9 @@ Package {
         symbols: [
             "_exit",
             "accept4",
+            "adjtimex",
             "bind",
+            "clock_gettime",
             "close",
             "connect",
             "dup2",

@@ -20,6 +20,10 @@ test "every CPU has a name that leads back to it" {
     assert cpu_at(4, 4) is .None && cpu_at(16, 64) is .None && cpu_at(1 << 32, 64) is .None
 }
 
+test "the guest gets the time in two halves" {
+    assert time_for_guest(1799000000123456789) == [1799000000123456789 >> 32, 1799000000123456789 & 0xffffffff, 0, 0]
+}
+
 test "the first status decides how a machine ends" {
     let f = Fate.new(1)
     assert f.status.compare_exchange(UNDECIDED, 0, .SeqCst, .SeqCst).1

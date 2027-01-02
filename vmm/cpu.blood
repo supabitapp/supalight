@@ -215,7 +215,18 @@ priv const SYSTEM_OFF: u32 = 0x84000008
 priv const SYSTEM_RESET: u32 = 0x84000009
 priv const FEATURES: u32 = 0x8400000a
 
-priv fn Machine.is_on_after_power_call(m: Machine, cpu: Cpu) -> bool needs { Hypervisor } {
+/// Linux asks a hypervisor for the time the way KVM offers it, see its drivers/ptp/ptp_kvm_arm.c.
+priv const WHO_ARE_YOU: u32 = 0x8600ff01
+priv const KVM: [u64; 4] = [0xb66fb428, 0xe911c52e, 0x564bcaa9, 0x743a004d]
+priv const KVM_SERVICES: u32 = 0x86000000
+priv const KVM_TIME: u32 = 0x86000001
+
+priv fn Cpu.tell(c: Cpu, answer: [u64; 4]) needs { Hypervisor } { for n in 1u32..4 { c.set(n, answer[n.to_u64()]) } }
+
+/// The Mac's time in nanoseconds, upper half first. The guest's counter for the same moment would come next, and 0 says that we have none.
+fn time_for_guest(now: u64) -> [u64; 4] { [now >> 32, now & 0xffffffff, 0, 0] }
+
+priv fn Machine.is_on_after_power_call(m: Machine, cpu: Cpu) -> bool needs { Mac, Hypervisor } {
     let count = m.cpus.with { c => c.slots.len() }
     let answer = match cpu.get(0).to_u32() {
         SMCCC_VERSION | PSCI_VERSION => 0x10001
@@ -251,6 +262,19 @@ priv fn Machine.is_on_after_power_call(m: Machine, cpu: Cpu) -> bool needs { Hyp
         SYSTEM_RESET => {
             m.stop(RESTARTED)
             DONE
+        }
+        WHO_ARE_YOU => {
+            cpu.tell(KVM)
+            KVM[0]
+        }
+        KVM_SERVICES => {
+            cpu.tell([0; 4])
+            1 << (KVM_TIME & 0xff).to_u64() | 1
+        }
+        KVM_TIME => {
+            let time = time_for_guest(Mac.clock(CLOCK_REALTIME))
+            cpu.tell(time)
+            time[0]
         }
         _ => NOT_SUPPORTED
     }

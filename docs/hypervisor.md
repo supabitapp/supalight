@@ -46,6 +46,12 @@ Files on the main disk are opened by their number through `/.vol`, so a file tha
 
 `chown` and rights that macOS cannot express are kept in the extended attribute `app.supalight.owner`.
 
+## Clock
+
+The guest's counter stands still while the Mac sleeps, and the Mac corrects its own clock all the time. So Linux asks the hypervisor for the Mac's time, the way it asks KVM, and `guest/clock.blood` compares the two clocks once a second. A clock that is more than 50 ms off jumps. A better one catches up slowly, so that programs do not see time go backwards. Timers in the guest do not count the time that the Mac was asleep, as on a Linux laptop.
+
+`test/clock.py` sets Linux's clock back, which is what a sleep does to it.
+
 ## GPU
 
 Linux sees a virtio graphics card without a screen (`vmm/card.blood`, `vmm/renders.blood`). Containers use it through Vulkan with Mesa's driver "Venus", which sends Vulkan calls to the Mac instead of to hardware.
@@ -73,7 +79,7 @@ Vulkan has no access to the tensor units in the GPU of an M5. CUDA cannot work, 
 
 ## Not proven yet
 
-- The Mac going to sleep and waking up. The guest's clock may be late afterwards.
+- The Mac going to sleep and waking up. A test sets the guest's clock back as a sleep would, but no test has put a Mac to sleep.
 - macOS 26. All tests ran on macOS 27.2.
 - SMB drives and folders that macOS asks the user about. The server sends such requests to a clerk.
 - A VM that runs for days.
