@@ -118,7 +118,7 @@ priv fn Supervisor.shut(mut s: Supervisor) -> i32 needs { Linux, std.sys.Fs, std
     child
 }
 
-fn relay(daemon: str, aborting: bool) -> u8 needs { Linux, sl.Io, std.sys.Fs, std.sys.Poll, std.sys.Stdio } {
+fn relay(daemon: str, aborting: bool) -> u8 needs { Linux, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio } {
     let s = Supervisor { daemon: (std.num.parse_i64(daemon) ?? 0).to_i32() }
     if s.daemon <= 0 || stopped(s.daemon, EXITED) { s.daemon = 0 }
     if !aborting && s.daemon != 0 {

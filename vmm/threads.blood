@@ -17,6 +17,7 @@ struct Attributes { words: [u64; 8] = [0; 8] }
 
 extern service Callback {
     @indirect fn arrived(function: u64, fd: i32)
+    @indirect fn left(function: u64)
     @indirect fn trap_text(function: u64) -> std.ffi.CStr
     @indirect fn stopped(function: u64, status: i32)
 }

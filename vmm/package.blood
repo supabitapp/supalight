@@ -27,6 +27,7 @@ Package {
             "getegid"
             "geteuid"
             "getfsstat"
+            "getpeername"
             "getxattr"
             "hv_*"
             "@indirect"

@@ -1,86 +1,8 @@
 namespace supalight.guest
 
-priv const ENGINE: u64 = 1
-priv const DAEMON: u64 = 2
+priv const DAEMON: u64 = 3
 priv const OWNER: u64 = 0
-priv const ENGINES: u64 = 2
-
-@derive(Copy)
-priv struct Engine { serial: u64 = 0, wire_fd: i32 = -1, local_fd: i32 = -1, wire: u8 = 0, local: u8 = 0, connected: bool = false }
-
-priv struct Relay {
-    poller: std.sys.Poller
-    engines: Vec<Engine> = []
-    streams: Vec<Option<std.Box<sl.Stream>>> = []
-    serial: u64 = 0
-}
-
-priv fn outcome(move result: Result<i64, std.os.Errno>) -> i64 {
-    match result {
-        .Ok(count) => count,
-        .Err(error) => if error.code == std.os.EAGAIN { sl.AGAIN } else if error.code == std.os.EINTR { sl.INTERRUPTED } else if error.code == std.os.ECONNRESET { sl.RESET } else if error.code == std.os.EPIPE { sl.PIPE } else { sl.FAILED },
-    }
-}
-
-layer Wire: sl.Io needs { Linux } {
-    fn read(fd: i32, mut data: [u8]) -> i64 { outcome(try Linux.read(fd, mut data)) }
-    fn write(fd: i32, data: [u8]) -> i64 { outcome(try Linux.write(fd, data)) }
-    fn shut(fd: i32, how: u32) { let _ = Linux.shutdown(fd, how.to_i32()) }
-    fn unbound(fd: i32) { let _ = Linux.set(fd, SOCKET, FORCE_SEND_BUFFER, [0xff, 0xff, 0xff, 0x7f], 4) ?? 0 }
-}
-
-priv fn Relay.drop(mut s: Relay, slot: u64) needs { Linux, std.sys.Poll } {
-    let engine = s.engines[slot]
-    let _ = watch(mut s.poller, engine.wire_fd, 0, engine.wire, 0)
-    let _ = watch(mut s.poller, engine.local_fd, 0, engine.local, 0)
-    let _ = Linux.close(engine.wire_fd)
-    let _ = Linux.close(engine.local_fd)
-    s.engines[slot] = Engine {}
-    s.streams[slot] = .None
-}
-
-priv fn advance(mut stream: sl.Stream, mut connected: bool) -> u32 needs { Linux, sl.Io } {
-    if !connected {
-        let count = stream.accept()
-        if count == sl.AGAIN || count == sl.INTERRUPTED { return 1 }
-        if count <= 0 || stream.wire_eof || stream.got_fin { return 0 }
-        if stream.buffered == 0 { return 1 }
-        if (try Linux.connect(stream.local, unix("/run/docker.sock"), 110)) is .Err(_) { return 0 }
-        connected = true
-    }
-    stream.pump()
-}
-
-priv fn Relay.update(mut s: Relay, slot: u64) needs { Linux, sl.Io, std.sys.Poll } {
-    let .Some(stream) = std.mem.take(mut s.streams[slot]) else { return }
-    let held = stream.view_of_mut()
-    let next = advance(mut held[0], mut s.engines[slot].connected)
-    s.streams[slot] = .Some(move stream)
-    if next == 0 { return s.drop(slot) }
-    let engine = s.engines[slot]
-    let token = engine.serial << 32 | slot << 4 | ENGINE
-    s.engines[slot].wire = watch(mut s.poller, engine.wire_fd, token, engine.wire, (next & 3).to_u8())
-    s.engines[slot].local = watch(mut s.poller, engine.local_fd, token, engine.local, (next >> 2 & 3).to_u8())
-}
-
-priv fn Relay.accept(mut s: Relay, listener: i32) needs { Linux, std.sys.Poll } {
-    loop {
-        let peer = Address {}
-        let fd = Linux.accept(listener, mut peer.bytes, mut peer.size, NONBLOCK | CLOEXEC) ?? -1
-        if fd < 0 { return }
-        let local = if peer.from_host() { Linux.socket(UNIX.to_i32(), STREAM | NONBLOCK | CLOEXEC, 0) ?? -1 } else { -1 }
-        if local < 0 { let _ = Linux.close(fd); continue }
-        let slot = s.engines.find_index { engine => engine.serial == 0 } ?? s.engines.len()
-        if slot == s.engines.len() {
-            s.engines.push(Engine {})
-            s.streams.push(.None)
-        }
-        s.streams[slot] = .Some(std.Box.new(sl.Stream { wire: fd, local }))
-        s.serial = s.serial + 1
-        let serial = s.serial & 0xffffffff
-        s.engines[slot] = Engine { serial, wire_fd: fd, local_fd: local, wire: watch(mut s.poller, fd, serial << 32 | slot << 4 | ENGINE, 0, READ) }
-    }
-}
+priv const DOCKER: u64 = 2
 
 priv fn idle(fd: i32) needs { Linux } {
     if Linux.fork() != 0 { return }
@@ -91,32 +13,30 @@ priv fn idle(fd: i32) needs { Linux } {
     Linux.exit(1)
 }
 
-fn Supervisor.serve(mut s: Supervisor) -> bool needs { Linux, sl.Io, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+/// Carries Docker's clients to it until it ends, or until the Mac asks for the end, which returns true.
+fn Supervisor.serve(mut s: Supervisor) -> bool needs { Linux, std.sys.Poll, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     let _ = Linux.signal(CHILD, IGNORE)
     let status: i32 = 0
     while Linux.reap(-1, mut status, NOHANG) > 0 {}
     let daemon = Linux.process(PIDFD_OPEN, s.daemon, 0)?.to_i32()
-    let relay = Relay { poller: std.sys.Poll.open()? }
-    std.sys.Poll.register(mut relay.poller, daemon, std.sys.Token { raw: DAEMON }, interest(READ))?
+    let proxy = Proxy { poller: std.sys.Poll.open()?, target: local("/run/docker.sock"), ends_whole: true }
+    std.sys.Poll.register(mut proxy.poller, daemon, std.sys.Token { raw: DAEMON }, interest(READ))?
     let listeners = [service(2376, NONBLOCK | CLOEXEC)?, service(2377, NONBLOCK | CLOEXEC)?, service(2375, NONBLOCK | CLOEXEC)?]
-    for at in 0..3 {
-        std.sys.Poll.register(mut relay.poller, listeners[at], std.sys.Token { raw: at << 4 }, interest(READ))?
-    }
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
+    for at in 0..3 { std.sys.Poll.register(mut proxy.poller, listeners[at], std.sys.Token { raw: at << 4 | LISTENERS }, interest(READ))? }
     loop {
-        let _ = std.sys.Poll.wait(mut relay.poller, mut events, .None)?
-        for event in events {
-            let (kind, slot) = (event.token.raw & 15, (event.token.raw & 0xffffffff) >> 4)
+        proxy.wait()?
+        for event in proxy.events.clone() {
+            let (kind, slot) = (event.token.raw & 15, event.token.raw >> 4)
             if kind == DAEMON {
                 s.daemon = 0
                 return false
             }
-            if kind == ENGINE {
-                if slot < relay.engines.len() && relay.engines[slot].serial == event.token.raw >> 32 { relay.update(slot) }
+            if kind != LISTENERS {
+                proxy.turn(event)
                 continue
             }
-            if slot == ENGINES {
-                relay.accept(listeners[slot])
+            if slot == DOCKER {
+                proxy.accept(listeners[slot])
                 continue
             }
             loop {

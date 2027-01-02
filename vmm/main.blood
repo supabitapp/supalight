@@ -70,4 +70,8 @@ pub fn start(plan: Plan) -> i32 needs { Mac, Hypervisor, Threads } fails { Probl
 @export("sl_vmm_call")
 fn call_guest(dialer: i32, port: u32) -> i32 { provide { Mac } { (dial(dialer, port) ?? -1) + 1 } }
 
+/// Returns false if the client stays with the caller.
+@export("sl_vmm_hand_over")
+fn take_client(dialer: i32, fd: i32, port: u32) -> bool { provide { Mac } { hand_over(dialer, fd, port) } }
+
 priv const DISK_THREADS: u64 = 4

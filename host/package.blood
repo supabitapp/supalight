@@ -2,7 +2,7 @@ Package {
     name: "supalight.vm"
     version: "0.2.1"
     entry: "supalight.vm.main"
-    deps: [Dep { name: "stream", allow_ffi: true }, Dep { name: "supalight.vmm", allow_ffi: true }]
+    deps: [Dep { name: "supalight.vmm", allow_ffi: true }]
     ffi: Ffi {
         symbols: [
             "arm:",
@@ -16,7 +16,6 @@ Package {
         macos: Link {
             c_sources: [
                 "datagram.m",
-                "engine.m",
                 "machine.m",
                 "ports.m",
                 "share.m",

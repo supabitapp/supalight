@@ -20,6 +20,7 @@ priv enum Step { Stay, Arm, Ask, Part }
 
 priv extern service Adapter {
     @c_symbol("sl_arrived") fn arrived() -> std.ffi.CFn<i32>
+    @c_symbol("sl_left") fn left() -> std.ffi.CFn<i32>
     @c_symbol("sl_stopped") fn stopped() -> std.ffi.CFn<i32>
     fn run(mut life: Life, dialer: i32, api: i32, stop: i32, home: [u8], host_ports: [u8]) -> bool = "sl_run"
     @objc("listen") fn listen(machine: Machine)

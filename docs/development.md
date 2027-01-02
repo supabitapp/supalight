@@ -1,17 +1,16 @@
 # Development
 
-This page is for people who change Supalight. It describes the code in this repository: the command line in the top-level `.blood` files, the VM worker in `host/`, the guest in `guest/`, the shared `stream/` package and the app in `app/`. See the [user guide](./usage.md) for installation and everyday use.
+This page is for people who change Supalight. It describes the code in this repository: the command line in the top-level `.blood` files, the VM worker in `host/`, the guest in `guest/` and the app in `app/`. See the [user guide](./usage.md) for installation and everyday use.
 
 ## Parts
 
-Supalight is three programs on the Mac, one Linux system and one package that both sides share.
+Supalight is three programs on the Mac and one Linux system.
 
 | Part | Code | Job |
 | --- | --- | --- |
 | `supalight` | `*.blood` | The command line. It owns the instance folder, its locks and the data disk. `start` runs a copy of itself as a supervisor that holds `docker.sock` and runs the worker. |
 | `supalight-vm` | `host/` | The worker. It boots the VM with [our own hypervisor](./hypervisor.md) in `vmm/` and is the only program with the hypervisor entitlement. `worker.blood` builds the VM configuration and `life.blood` decides when the VM listens, sleeps and stops. The Objective-C files hold Apple's objects, the sockets and the event loop. |
 | Guest | `guest/` | The Linux system: our kernel build, a kernel module (`refresh.c`), an Alpine image with Alpine's own `dockerd`, shell scripts for boot and shutdown, and one Blood program installed as `/sbin/network`. |
-| `stream` | `stream/` | A Blood package that carries one Docker API connection over a virtio socket. The worker and the guest program both build it in. |
 | `Supalight.app` | `app/` | The window, on Blood's UI toolkit. It talks to `docker.sock` like any other Docker client and carries the engine in `Contents/Resources/engine`. |
 
 `test/` holds the suites that run against a real VM. The worker looks for the guest in a folder named `guest` next to itself, so `supalight`, `supalight-vm` and `guest` move together.
@@ -21,9 +20,9 @@ The instance folder, `~/.supalight` by default, holds `data.raw` (the ext4 disk 
 ## How a request travels
 
 1. A Docker client connects to `docker.sock`. The supervisor created that socket and handed it to the worker.
-2. The worker accepts the connection and opens a virtio socket to port 2375 in the guest (`host/machine.m`, `host/engine.m`).
-3. In the guest, `/sbin/network relay` accepts it and connects to `dockerd` on `/run/docker.sock` (`guest/relay.blood`).
-4. The `stream` package runs on both ends of the virtio socket. It frames the data and limits how much each side may send before the other has read it.
+2. The worker accepts the connection and hands its descriptor to the hypervisor, which opens a virtio socket to port 2375 in the guest and copies between the two itself (`host/machine.m`, `vmm/streams.blood`).
+3. In the guest, `/sbin/network relay` accepts it and connects to `dockerd` on `/run/docker.sock` (`guest/relay.blood`, `guest/proxy.blood`).
+4. When one side stops reading, only that direction ends, so `dockerd` can refuse an upload and the client still gets its answer. When the client disappears, both ends close, even while `dockerd` reads nothing.
 
 The worker counts connected clients. After `SUPALIGHT_IDLE_SECONDS` without one, it asks the guest on port 2377 whether Docker is idle (`guest/idle`). If so, it opens port 2376. The guest then stops `dockerd`, returns free disk blocks to the Mac, unmounts the disk and powers off (`guest/supervisor.blood`, `guest/shutdown`). The worker exits with status 2. The supervisor then waits on `docker.sock` and runs the worker again when a client connects, so the client that woke the VM gets its answer after the boot.
 
@@ -123,8 +122,7 @@ Before each commit, hk runs the lint checks that match the staged files. Before 
 | Command | What it does |
 | --- | --- |
 | `make lint` | Checks Blood lint and dead code, compiles Mac native sources with warnings as errors, and runs ShellCheck, Ruff and Arbitre. |
-| `make sanitize` | Runs the stream harness with AddressSanitizer and UndefinedBehaviorSanitizer in separate Blood builds. |
-| `make test` | Runs lint, type checks, Blood tests and the normal and sanitized stream harnesses. Builds the CLI, worker and app binary without starting a VM. |
+| `make test` | Runs lint, type checks and Blood tests. Builds the CLI, worker and app binary without starting a VM. |
 | `make guest` | Builds the Linux program, kernel, modules and system image. Module warnings fail the build. |
 | `make release-check` | Runs `make test`, `make app-check`, `make contract` and the smoke suite against the bundled engine without release credentials. |
 | `make contract` | Checks that Supalight behaves like Docker on Linux for shared files, file watchers, the Docker API, crash recovery, Intel images and common developer workflows. Reports all failures and exits nonzero if any case fails. |
@@ -151,8 +149,6 @@ To check that a test is fair, run it against another engine. Set `CONTRACT_HOST`
 ```sh
 CONTRACT_HOST=unix://$HOME/other/docker.sock CONTRACT_FOLDER=$HOME python3 test/contract.py Files
 ```
-
-The `stream` harness replays generated event traces against a scripted peer and compares one digest of every I/O call with the value pinned in `stream/test/check.c`. A change to the protocol changes that value. The build also fails if the generated `stream/stream_abi.h` differs from the committed copy.
 
 ## Benchmark Docker engines
 

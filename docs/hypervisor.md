@@ -4,9 +4,13 @@ Supalight runs its Linux VM with its own hypervisor in `vmm/`, written in Blood 
 
 ## Start and stop
 
-`host/vmm.h` is the whole interface. `sl_vmm_start` returns once the VM's threads run. `sl_vmm_dial` connects to a port in the guest. The hypervisor calls `arrived` for each connection from the guest and `stopped` once, with 0 after a power off and another number after a failure. A process has one VM, and the process ends with it.
+The worker fills in a `Plan` and calls `start` in `vmm/main.blood`, which returns once the VM's threads run. Three things pass between the two afterwards:
 
-`vmm/dialer.c` keeps one number for the whole process, because `sl_vmm_dial` has no context and Blood has no global variables. Everything else is Blood.
+- `sl_vmm_call` connects the worker to a port in the guest.
+- `sl_vmm_hand_over` gives the hypervisor a client's socket. It connects the client to a port in the guest and owns the socket from then on. `sl_left` tells the worker when the client is gone.
+- `sl_arrived` hands the worker each connection from the guest. `sl_stopped` comes once, with 0 after a power off and another number after a failure.
+
+A process has one VM, and the process ends with it.
 
 ## Threads
 

@@ -5,6 +5,7 @@
 
 @class Machine;
 struct sl_life;
+bool sl_vmm_hand_over(int dialer, int fd, uint32_t port);
 void sl_relay_ready(struct sl_life *life, Machine *machine);
 void sl_shutdown_refused(struct sl_life *life, Machine *machine);
 void sl_client_arrived(struct sl_life *life);
@@ -35,12 +36,9 @@ void sl_vm_failed(struct sl_life *life);
 
 - (void)accept:(int)client {
     sl_client_arrived(self.life);
-    dispatch_block_t finished = ^{ sl_client_left(self.life, self); };
-    sl_dial(2375, ^(SLConnection *socket) {
-        if (socket) return sl_engine(client, socket, finished);
-        close(client);
-        finished();
-    });
+    if (sl_vmm_hand_over(sl_dialer, client, 2375)) return;
+    close(client);
+    sl_client_left(self.life, self);
 }
 
 - (void)listen {
@@ -117,6 +115,8 @@ void sl_arrived(int fd) {
     SLConnection *guest = [[SLConnection alloc] initWithDescriptor:fd];
     dispatch_async(dispatch_get_main_queue(), ^{ [machine.network arrived:guest]; });
 }
+
+void sl_left(void) { dispatch_async(dispatch_get_main_queue(), ^{ sl_client_left(machine.life, machine); }); }
 
 void sl_stopped(int status) {
     dispatch_async(dispatch_get_main_queue(), ^{

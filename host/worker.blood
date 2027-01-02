@@ -93,7 +93,7 @@ priv fn work(args: [str]) -> u8 needs { Adapter, supalight.vmm.Own, std.sys.Fs, 
             ]
             shares: [supalight.vmm.SharePlan { tag: tag.clone(), path: "/$tag" } for tag in SHARED]
             mac: network_address("${settings.home}/mac-address")?, console: 1, listen_port: CALLS_FROM_GUEST
-            owner: supalight.vmm.Owner { arrived: Adapter.arrived(), stopped: Adapter.stopped() }
+            owner: supalight.vmm.Owner { arrived: Adapter.arrived(), left: Adapter.left(), stopped: Adapter.stopped() }
         })?
     } catch {
         e => {

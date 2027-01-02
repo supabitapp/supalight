@@ -15,19 +15,25 @@ struct Streams {
     opened: Vec<(i32, u64)> = []
     closed: Vec<i32> = []
     arrived: Vec<i32> = []
+    /// How many clients that were handed to us are gone.
+    left: u32 = 0
 }
 
 priv struct Stream {
     key: u64
     fd: i32
     phase: Phase
+    client: bool = false
     readable: bool = false
+    /// The other end has sent all it will, or is gone.
+    ending: bool = false
     busy: bool = false
     batch: u64 = 1
     window: u32 = 0
     consumed: u32 = 0
     sent: u32 = 0
     mac_ended: bool = false
+    mac_deaf: bool = false
     guest_ended: bool = false
     guest_deaf: bool = false
     backlog: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -61,15 +67,16 @@ priv const ACCEPTED: [u8; 1] = [1]
 
 priv fn key_of(mac_port: u32, guest_port: u32) -> u64 { mac_port.to_u64() << 32 | guest_port.to_u64() }
 
-fn Streams.call(mut s: Streams, fd: i32, port: u32) {
+/// Connects `fd` to `port` in the guest. The other end is a `client` that talks to the guest from the start, or waits for our word.
+fn Streams.call(mut s: Streams, fd: i32, port: u32, client: bool) {
     let from = s.next_port
     s.next_port = if from == std.u32.MAX { FIRST_PORT } else { from + 1 }
     let key = key_of(from, port)
     if s.all.len() >= STREAMS_MAX || s.index.contains(key) {
-        s.closed.push(fd)
+        s.close(fd, client)
         return
     }
-    s.add(Stream { key, fd, phase: .Calling })
+    s.add(Stream { key, fd, phase: .Calling, client })
     s.post(key, OP_REQUEST, 0)
 }
 
@@ -79,10 +86,15 @@ priv fn Streams.add(mut s: Streams, move new: Stream) {
     s.all.push(new)
 }
 
+fn Streams.close(mut s: Streams, fd: i32, client: bool) {
+    s.closed.push(fd)
+    if client { s.left += 1 }
+}
+
 fn Streams.has(s: Streams, key: u64, fd: i32) -> bool { if s.index.lookup(key) is .Some(i) { s.all[i].fd == fd } else { false } }
 
 fn Streams.shut(mut s: Streams) {
-    for n in 0..s.all.len() { s.closed.push(s.all[n].fd) }
+    for n in 0..s.all.len() { s.close(s.all[n].fd, s.all[n].client) }
     s.all.clear()
     s.index.clear()
     s.busy.clear()
@@ -118,10 +130,10 @@ fn Streams.wake(mut s: Streams, news: News) needs { Mac } {
     let i = s.index.lookup(news.token) ?? return
     if news.readable {
         s.all[i].readable = true
+        s.all[i].ending = s.all[i].ending || news.ended
         s.make_busy(news.token)
     }
     if !news.writable { return }
-    if news.ended && s.all[i].phase == .Open { s.post(news.token, OP_SHUTDOWN, WONT_RECEIVE) }
     s.flush(i)
 }
 
@@ -139,7 +151,10 @@ priv fn Stream.can_send(st: Stream) -> bool { st.phase == .Open && st.readable &
 priv fn Streams.deliver(mut s: Streams, i: u64, mut to_guest: Queue) -> Next needs { Mac } {
     let filled: u64 = 0
     while filled < ROOMS_PER_TURN {
-        if !s.all[i].can_send() { return .Wait }
+        if !s.all[i].can_send() {
+            if s.all[i].ending && s.all[i].credit() == 0 && !s.all[i].mac_ended && is_gone(s.all[i].fd) { s.give_up(i) }
+            return .Wait
+        }
         if !s.waiting.is_empty() { return .Again }
         s.gather(mut to_guest, s.all[i].credit(), s.all[i].batch)
         if s.slots.is_empty() { return .Again }
@@ -156,7 +171,7 @@ priv fn Streams.deliver(mut s: Streams, i: u64, mut to_guest: Queue) -> Next nee
         if count == 0 {
             for _ in 0..s.slots.len() { to_guest.unpop() }
             s.all[i].mac_ended = true
-            s.post(s.all[i].key, OP_SHUTDOWN, WONT_SEND)
+            s.post(s.all[i].key, OP_SHUTDOWN, if s.all[i].mac_deaf || is_gone(s.all[i].fd) { WONT_SEND | WONT_RECEIVE } else { WONT_SEND })
             return .Wait
         }
         s.all[i].sent = s.all[i].sent.wrapping_add(count.to_u32())
@@ -231,7 +246,7 @@ priv fn Streams.receive(mut s: Streams, mut from_guest: Queue) -> bool needs { M
         OP_RESET => s.leave(i)
         OP_RESPONSE if s.all[i].phase == .Calling => {
             s.all[i].phase = .Open
-            let _ = (try Mac.write(s.all[i].fd, ACCEPTED)).ok()
+            if !s.all[i].client { let _ = (try Mac.write(s.all[i].fd, ACCEPTED)).ok() }
         }
         OP_DATA if s.all[i].phase == .Open => { bundled = s.take_data(i, p.len.to_u64(), mut from_guest) }
         OP_WINDOW if s.all[i].phase == .Open => {}
@@ -261,8 +276,9 @@ priv fn Streams.guest_shuts(mut s: Streams, i: u64, flags: u32) needs { Mac } {
         // Linux keeps the connection until it gets this.
         s.post(s.all[i].key, OP_RESET, 0)
         s.leave(i)
-    } else if s.all[i].backlog.is_empty() {
-        s.settle(i)
+    } else {
+        if s.all[i].guest_deaf { let _ = Mac.shut(s.all[i].fd, SHUT_READ) }
+        if s.all[i].backlog.is_empty() { s.settle(i) }
     }
 }
 
@@ -293,6 +309,10 @@ priv fn Streams.pass_on(mut s: Streams, mut from_guest: Queue) needs { Mac } {
 }
 
 priv fn Streams.pass_on_to(mut s: Streams, i: u64) needs { Mac } {
+    if s.all[i].mac_deaf {
+        s.all[i].passed_on = s.all[i].passed_on.wrapping_add(s.bundle.len.to_u32())
+        return s.report(i)
+    }
     if s.all[i].backlog.is_empty() {
         let got = try Mac.write_all(s.all[i].fd, s.bundle.spans, s.bundle.spans.len().to_i32())
         match got {
@@ -300,7 +320,7 @@ priv fn Streams.pass_on_to(mut s: Streams, i: u64) needs { Mac } {
                 s.all[i].passed_on = s.all[i].passed_on.wrapping_add(count.cast_unsigned().to_u32())
                 skip_front(mut s.bundle.spans, count.cast_unsigned())
             }
-            .Err(e) => if !would_block(e) { return s.give_up(i) }
+            .Err(e) => if !would_block(e) { return s.stop_passing(i, total(s.bundle.spans)) }
         }
     }
     let left = total(s.bundle.spans)
@@ -321,13 +341,30 @@ priv fn Streams.flush(mut s: Streams, i: u64) needs { Mac } {
                 s.all[i].backlog_from += count.cast_unsigned()
                 s.all[i].passed_on = s.all[i].passed_on.wrapping_add(count.cast_unsigned().to_u32())
             }
-            .Err(e) => return if would_block(e) { s.report(i) } else { s.give_up(i) }
+            .Err(e) => return if would_block(e) { s.report(i) } else { s.stop_passing(i, s.all[i].backlog.len() - s.all[i].backlog_from) }
         }
     }
     s.all[i].backlog.clear()
     s.all[i].backlog_from = 0
     s.report(i)
     s.settle(i)
+}
+
+/// The other end takes nothing more. What it sent before still has to reach the guest.
+priv fn Streams.stop_passing(mut s: Streams, i: u64, left: u64) needs { Mac } {
+    s.all[i].mac_deaf = true
+    s.all[i].passed_on = s.all[i].passed_on.wrapping_add(left.to_u32())
+    s.all[i].backlog.clear()
+    s.all[i].backlog_from = 0
+    s.post(s.all[i].key, OP_SHUTDOWN, if s.all[i].mac_ended { WONT_SEND | WONT_RECEIVE } else { WONT_RECEIVE })
+    s.settle(i)
+}
+
+/// The end of its data alone does not say whether the other end still waits for an answer.
+priv fn is_gone(fd: i32) -> bool needs { Mac } {
+    let name: [u8; 128] = [0; 128]
+    let size: u32 = 128
+    Mac.peer(fd, mut name, mut size) != 0
 }
 
 priv fn Streams.report(mut s: Streams, i: u64) {
@@ -349,7 +386,7 @@ priv fn Streams.give_up(mut s: Streams, i: u64) {
 }
 
 priv fn Streams.remove(mut s: Streams, i: u64) {
-    s.closed.push(s.all[i].fd)
+    s.close(s.all[i].fd, s.all[i].client)
     let _ = s.index.remove(s.all[i].key)
     let _ = (try s.all.swap_remove(i)).ok()
     if i < s.all.len() { s.index.insert(s.all[i].key, i) }

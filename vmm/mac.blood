@@ -63,6 +63,7 @@ pub shareable extern service Mac {
     fn set_option(fd: i32, level: i32, name: i32, mut value: i32, size: u32) -> i32 = "setsockopt"
     fn set_flags(fd: i32, command: i32, _a: u64, _b: u64, _c: u64, _d: u64, _e: u64, _f: u64, flags: u64) -> i32 = "fcntl"
     fn shut(fd: i32, how: i32) -> i32 = "shutdown"
+    fn peer(fd: i32, @ptr mut name: [u8], mut size: u32) -> i32 = "getpeername"
 
     fn kernel_queue() -> i32 = "kqueue"
     fn change_queue(queue: i32, @ptr changes: [Change], count: i32, events: u64, room: i32, flags: u32, timeout: u64) -> i32 = "kevent64"

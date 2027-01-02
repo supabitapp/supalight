@@ -1,5 +1,5 @@
 Workspace {
-    members: [".", "host", "stream", "app", "guest", "vmm"]
+    members: [".", "host", "app", "guest", "vmm"]
     toolchain: "0.0.28"
     grants: [
         Grant { via: ["ui.terminal", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

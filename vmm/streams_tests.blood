@@ -38,7 +38,7 @@ test "a call from the Mac reaches the guest, and both hear each other" {
     provide { Mac } {
         let l = Line.new()?
         let .Some(pair) = open_pair(SOCK_STREAM) else { assert false; return }
-        l.streams.call(pair.ours, 7)
+        l.streams.call(pair.ours, 7, false)
         let .Some((call, _)) = l.hear() else { assert false; return }
         assert call.op == OP_REQUEST && call.target_port == 7
         let reply = Packet { source_port: 7, target_port: call.source_port, op: OP_RESPONSE }
@@ -55,6 +55,43 @@ test "a call from the Mac reaches the guest, and both hear each other" {
         l.say(Packet { op: OP_SHUTDOWN, flags: WONT_SEND | WONT_RECEIVE, ..reply }, b"")
         let .Some((end, _)) = l.hear() else { assert false; return }
         assert end.op == OP_RESET && l.streams.closed.len() == 1
+    }
+}
+
+priv fn Line.answer_client(mut l: Line, fd: i32) -> Option<Packet> needs { Mac } {
+    l.streams.call(fd, 7, true)
+    let (call, _) = l.hear()?
+    let reply = Packet { source_port: 7, target_port: call.source_port, op: OP_RESPONSE }
+    l.say(reply, b"")
+    .Some(reply)
+}
+
+test "a client hears no word of ours, and gets its answer after the guest stops listening" {
+    provide { Mac } {
+        let l = Line.new()?
+        let .Some(pair) = open_pair(SOCK_STREAM) else { assert false; return }
+        let .Some(reply) = l.answer_client(pair.ours) else { assert false; return }
+        l.say(Packet { op: OP_SHUTDOWN, flags: WONT_RECEIVE, ..reply }, b"")
+        l.say(Packet { op: OP_DATA, ..reply }, b"refused")
+        assert read_some(pair.theirs).view_of() == b"refused"
+        assert l.streams.closed.is_empty()
+        l.say(Packet { op: OP_SHUTDOWN, flags: WONT_SEND | WONT_RECEIVE, ..reply }, b"")
+        assert l.streams.closed.len() == 1 && l.streams.left == 1
+    }
+}
+
+test "the guest hears that a client is gone even when it has no room for more" {
+    provide { Mac } {
+        let l = Line.new()?
+        let .Some(pair) = open_pair(SOCK_STREAM) else { assert false; return }
+        let .Some(reply) = l.answer_client(pair.ours) else { assert false; return }
+        l.say(Packet { op: OP_WINDOW, ..reply }, b"")
+        l.streams.all[0].window = 0
+        let _ = Mac.write(pair.theirs, b"unread")?
+        let _ = Mac.close(pair.theirs)
+        l.streams.wake(News { token: key_of(reply.target_port, 7), readable: true, writable: false, ended: true, value: 0 })
+        let .Some((end, _)) = l.hear() else { assert false; return }
+        assert end.op == OP_RESET && l.streams.left == 1
     }
 }
 

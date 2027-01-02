@@ -11,6 +11,7 @@ priv const SOL_SOCKET: i32 = 0xffff
 priv const SO_NOSIGPIPE: i32 = 0x1022
 priv const BUFFERS: [i32; 2] = [0x1001, 0x1002]
 priv const ROOM: i32 = 1048576
+const SHUT_READ: i32 = 0
 const SHUT_WRITE: i32 = 1
 priv const F_SETFD: i32 = 2
 priv const F_SETFL: i32 = 4
@@ -27,13 +28,15 @@ fn would_block(e: std.os.Errno) -> bool { e.code == std.os.EAGAIN || e.code == s
 fn open_pair(kind: i32) -> Option<Pair> needs { Mac } {
     let pair = Pair {}
     if Mac.pair(AF_UNIX, kind, 0, mut pair) != 0 { return .None }
-    for fd in [pair.ours, pair.theirs] {
-        for buffer in BUFFERS { set_option(fd, buffer, ROOM) }
-        set_option(fd, SO_NOSIGPIPE, 1)
-        let _ = Mac.set_flags(fd, F_SETFD, 0, 0, 0, 0, 0, 0, CLOSE_ON_EXEC)
-    }
+    for fd in [pair.ours, pair.theirs] { prepare(fd) }
     let _ = Mac.set_flags(pair.ours, F_SETFL, 0, 0, 0, 0, 0, 0, NON_BLOCKING)
     .Some(pair)
+}
+
+priv fn prepare(fd: i32) needs { Mac } {
+    for buffer in BUFFERS { set_option(fd, buffer, ROOM) }
+    set_option(fd, SO_NOSIGPIPE, 1)
+    let _ = Mac.set_flags(fd, F_SETFD, 0, 0, 0, 0, 0, 0, CLOSE_ON_EXEC)
 }
 
 priv fn set_option(fd: i32, name: i32, value: i32) needs { Mac } {
@@ -82,23 +85,35 @@ fn Exchange.serve(x: Exchange, port: Port, owner: Owner) needs { Mac, Hypervisor
         streams.opened.clear()
         for fd in streams.closed { let _ = Mac.close(fd) }
         streams.closed.clear()
+        for _ in 0..streams.left { Callback.left(owner.left.raw()) }
+        streams.left = 0
     }
 }
 
 priv fn Exchange.take_calls(x: Exchange, mut streams: Streams, answered: bool) needs { Mac } {
-    let call: [u8; 8] = [0; 8]
+    let call: [u8; 12] = [0; 12]
     while (try Mac.read(x.dials, mut call)) is .Ok(_) {
-        let fd = std.bytes.load_u32_le(call, 0).cast_signed()
-        if answered { streams.call(fd, std.bytes.load_u32_le(call, 4)) } else { streams.closed.push(fd) }
+        let (fd, port, client) = (std.bytes.load_u32_le(call, 0).cast_signed(), std.bytes.load_u32_le(call, 4), call[8] != 0)
+        if answered { streams.call(fd, port, client) } else { streams.close(fd, client) }
     }
+}
+
+priv fn ask(dialer: i32, fd: i32, port: u32, client: bool) -> bool needs { Mac } {
+    let call = std.bytes.Bytes.new()
+    for word in [fd.cast_unsigned(), port, if client { 1 } else { 0 }] { call.push_u32_le(word) }
+    (try Mac.write(dialer, call.view_of())) is .Ok(_)
+}
+
+/// Takes over the socket of a client and connects it to `port` in the guest.
+fn hand_over(dialer: i32, fd: i32, port: u32) -> bool needs { Mac } {
+    prepare(fd)
+    let _ = Mac.set_flags(fd, F_SETFL, 0, 0, 0, 0, 0, 0, NON_BLOCKING)
+    ask(dialer, fd, port, true)
 }
 
 fn dial(dialer: i32, port: u32) -> Option<i32> needs { Mac } {
     let .Some(pair) = open_pair(SOCK_STREAM) else { return .None }
-    let call = std.bytes.Bytes.new()
-    call.push_u32_le(pair.ours.cast_unsigned())
-    call.push_u32_le(port)
-    if (try Mac.write(dialer, call.view_of())) is .Err(_) {
+    if !ask(dialer, pair.ours, port, false) {
         let _ = Mac.close(pair.ours)
         let _ = Mac.close(pair.theirs)
         return .None

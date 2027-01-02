@@ -9,7 +9,7 @@ hooks {
         check = "make lint-blood"
       }
       ["native"] {
-        glob = List("**/*.m", "**/*.h", "stream/**/*.c", "Makefile")
+        glob = List("**/*.m", "**/*.h", "Makefile")
         check = "make lint-native"
       }
       ["scripts"] {
