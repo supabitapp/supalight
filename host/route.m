@@ -42,7 +42,6 @@ static unsigned bridge(struct in_addr address) {
 static struct sl_route lookup(VZMACAddress *mac) {
     NSString *leases = [NSString stringWithContentsOfFile:@(leasePath) encoding:NSUTF8StringEncoding error:nil];
     struct sl_route route = {0};
-    NSMutableIndexSet *others = [NSMutableIndexSet indexSet];
     unsigned long long now = time(NULL);
     ether_addr_t expected = mac.ethernetAddress;
     for (NSString *entry in [leases componentsSeparatedByString:@"}"]) {
@@ -57,16 +56,12 @@ static struct sl_route lookup(VZMACAddress *mac) {
             sscanf(text, " lease=%llx", &expiry);
         }
         struct in_addr address;
-        if (expiry <= now || inet_pton(AF_INET, ip, &address) != 1) continue;
-        if (memcmp(hardware, &expected, 6)) {
-            [others addIndex:address.s_addr];
-        } else {
-            if (route.expiry) return (struct sl_route){0};
-            route.address = address;
-            route.expiry = expiry;
-        }
+        if (expiry <= now || inet_pton(AF_INET, ip, &address) != 1 || memcmp(hardware, &expected, 6)) continue;
+        if (route.expiry) return (struct sl_route){0};
+        route.address = address;
+        route.expiry = expiry;
     }
-    if (route.expiry && ![others containsIndex:route.address.s_addr]) route.index = bridge(route.address);
+    if (route.expiry) route.index = bridge(route.address);
     return route;
 }
 

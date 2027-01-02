@@ -122,7 +122,7 @@ def client_address():
             before = direct()
             addresses = [seen()]
             if direct() != before + 1:
-                raise RuntimeError("the client address check did not take the direct route")
+                raise RuntimeError(f"the client address check did not take the direct route: {direct() - before} connections did, and the container saw {addresses}")
             nft(f"delete element ip supalight ports {{ {route} }}")
             try:
                 addresses.append(seen())
