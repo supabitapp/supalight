@@ -68,6 +68,20 @@ MALFORMED = {
 }
 
 
+JUMPS = """\
+import ctypes, mmap, struct, time
+count, size = 16000, 16
+code = mmap.mmap(-1, count * size + 16, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+start = ctypes.addressof(ctypes.c_char.from_buffer(code))
+for n in range(count):
+    code[n * size:(n + 1) * size] = b"\\x85\\xff\\x0f\\x85" + struct.pack("<i", size - 8) + b"\\x48\\xff\\xc6\\xff\\x24\\xf2\\x90\\x90"
+code[count * size] = 0xC3
+table = (ctypes.c_uint64 * (count + 1))(*(start + n * size for n in range(count + 1)))
+began = time.monotonic()
+ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p)(start)(0, 0, ctypes.addressof(table))
+print(time.monotonic() - began < 8)
+"""
+
 class Contract(unittest.TestCase):
     def setUp(self):
         self.engine = os.environ.get("CONTRACT_HOST")
@@ -281,6 +295,11 @@ class Intel(Contract):
         self.docker("build", "--platform", "linux/amd64", "-t", "intel", ".")
         self.assertEqual(self.docker("image", "inspect", "-f", "{{.Architecture}}", "intel"), "amd64")
         self.assertEqual(self.docker("run", "--rm", "--platform", "linux/amd64", "intel", "cat", "/machine"), "x86_64")
+
+    def test_code_of_many_jumps(self):
+        self.pull(PYTHON, "linux/amd64")
+        output = self.docker("run", "--rm", "--pull=never", "--platform", "linux/amd64", PYTHON, "python", "-c", JUMPS)
+        self.assertEqual(output, "True", "the kind of code that a browser's engine has took more than 8 seconds")
 
 
 class Testcontainers(Contract):

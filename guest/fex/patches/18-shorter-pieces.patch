@@ -1,0 +1,19 @@
+Translate at most 500 instructions at once.
+
+A piece starts at each place that an indirect jump leads to and takes in everything that it can reach
+directly. In programs with very large functions, such as Chromium, most pieces hold what others already
+have. Chromium took 21 seconds to start with 5000 instructions, 6 with 2000, 2.9 with 1000 and 1.5 with
+500. Node, TypeScript, Python, GCC, FFmpeg and a shell loop took the same time with each.
+
+diff --git a/FEXCore/Source/Interface/Config/Config.json.in b/FEXCore/Source/Interface/Config/Config.json.in
+--- a/FEXCore/Source/Interface/Config/Config.json.in
++++ b/FEXCore/Source/Interface/Config/Config.json.in
+@@ -12,7 +12,7 @@
+       },
+       "MaxInst": {
+         "Type": "int32",
+-        "Default": "5000",
++        "Default": "500",
+         "AffectsCodeGen": "true",
+         "Desc": [
+           "Maximum number of instruction to store in a block"

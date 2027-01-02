@@ -31,6 +31,7 @@ guest/fex
   guest/fex of https://github.com/tomanagle/vial at e258b8d, MIT License,
   Copyright (c) 2026 The Vial authors. Names in comments and flags are changed. It builds FEX 2612.1,
   https://github.com/FEX-Emu/FEX, MIT License, Copyright (c) 2019 Ryan Houdek.
+  patches/18-shorter-pieces.patch is ours.
 
 vmm/tree.blood, vmm/boot.blood, vmm/cpu.blood, vmm/queue.blood, vmm/port.blood, vmm/disk.blood,
 vmm/inline_devices.blood, vmm/hypervisor.blood, vmm/watch.blood, vmm/packet.blood, vmm/streams.blood and vmm/sockets.blood

@@ -75,7 +75,7 @@ Vulkan has no access to the tensor units in the GPU of an M5. CUDA cannot work, 
 
 ## Intel images
 
-[FEX](https://github.com/FEX-Emu/FEX) translates Intel programs inside the guest, so Rosetta is not needed. `guest/fex` builds it. `guest/intel-memory-order.patch` lets a thread ask for the order in which Intel's CPUs write to memory.
+[FEX](https://github.com/FEX-Emu/FEX) translates Intel programs inside the guest, so Rosetta is not needed. `guest/fex` builds it. `guest/intel-memory-order.patch` lets a thread ask for the order in which Intel's CPUs write to memory. FEX translates at most 500 instructions at once here, not 5,000, because Chromium otherwise took 21 seconds to start instead of 1.5.
 
 ## Not proven yet
 
