@@ -48,7 +48,6 @@ intel() {
 }
 intel amd64 '\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00'
 intel 386 '\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x03\x00'
-insmod /lib/flow.ko || echo "Using standard TCP segmentation" >&2
 iptables -w -P FORWARD DROP
 echo 1 >/proc/sys/net/ipv4/ip_forward
 echo 1 >/proc/sys/net/ipv4/ip_nonlocal_bind

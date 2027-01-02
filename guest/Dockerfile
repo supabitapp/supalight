@@ -14,7 +14,7 @@ RUN tar -xJf /linux.tar.xz --strip-components=1 && \
     grep -Fxf /kernel.config .config | diff -u /kernel.config - && \
     make -s -j7 Image modules && \
     make -s INSTALL_MOD_STRIP=1 modules_install && rm /lib/modules/*/build
-COPY Kbuild flow.c refresh.c share.h /src/
+COPY Kbuild refresh.c share.h /src/
 RUN make -s M=/src modules && strip --strip-debug /src/*.ko
 
 FROM base AS musl
@@ -26,7 +26,7 @@ FROM scratch AS sysroot
 COPY --from=musl /out/ /
 
 FROM base AS system
-RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables nftables kmod e2fsprogs curl jq dnsmasq git procps-ng && \
+RUN apk add --no-cache --no-scripts docker-engine containerd runc iptables ip6tables kmod e2fsprogs curl jq dnsmasq git procps-ng && \
     ln -s network /sbin/share && mkdir /Users /Volumes /private /var/folders && \
     ln -s /private/var/db /var/db && ln -s /private/etc/localtime /etc/localtime
 ADD --chmod=755 --checksum=sha256:4e5aa1ae3ad2f665f4d33d4305bf371ae7e2e83c7d73335f5e296d6ee34e8fca https://github.com/containers/crun/releases/download/1.32/crun-1.32-linux-arm64-disable-systemd /usr/bin/crun
@@ -38,7 +38,7 @@ RUN swap() { [ "${#1}" = "${#2}" ] && grep -qF "$1" /usr/bin/crun && sed -i "s/$
     swap 'the path `%s` is not a regular file' "can't start \`%s\`: permission denied" && \
     crun --version
 COPY --from=kernel /lib/modules/ /lib/modules/
-COPY --from=kernel /src/flow.ko /src/refresh.ko /lib/
+COPY --from=kernel /src/refresh.ko /lib/
 COPY --from=programs --chmod=755 network /sbin/network
 COPY --from=fex --chmod=755 fex /usr/bin/fex
 COPY inittab /etc/

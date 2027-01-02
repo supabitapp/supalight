@@ -2,6 +2,9 @@
 #include "network.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/tcp.h>
+#include <netinet/tcp_fsm.h>
+#include <poll.h>
 #include <unistd.h>
 
 static void connectLoopback(uint16_t port, SLConnection *guest) {
@@ -46,6 +49,15 @@ static int bindPort(struct sl_request request, int family, int type) {
     return fd;
 }
 
+static BOOL pending(int client, SLConnection *lease) {
+    struct pollfd watch = {.fd = lease.fileDescriptor, .events = POLLIN};
+    if (watch.fd < 0 || poll(&watch, 1, 0) != 0) return NO;
+    struct tcp_connection_info tcp;
+    socklen_t size = sizeof(tcp);
+    if (getsockopt(client, IPPROTO_TCP, TCP_CONNECTION_INFO, &tcp, &size)) return NO;
+    return tcp.tcpi_state == TCPS_ESTABLISHED || tcp.tcpi_state == TCPS_CLOSE_WAIT;
+}
+
 static void waitForContainer(int client, SLConnection *guest, SLConnection *lease) {
     int fd = guest.fileDescriptor;
     dispatch_queue_t queue = dispatch_get_main_queue();
@@ -55,14 +67,14 @@ static void waitForContainer(int client, SLConnection *guest, SLConnection *leas
         uint8_t status;
         ssize_t length = recv(fd, &status, 1, MSG_DONTWAIT);
         if (length < 0 && (errno == EINTR || errno == EAGAIN)) return;
-        if (length == 1 && sl_pending(client, lease)) {
+        if (length == 1 && pending(client, lease)) {
             if (status == SL_TCP_CHECK && send(fd, &status, 1, MSG_DONTWAIT) == 1) return;
             ready = status == SL_TCP_READY;
         }
         dispatch_source_cancel(input);
     });
     dispatch_source_set_cancel_handler(input, ^{
-        if (ready && sl_pending(client, lease)) sl_forward(client, guest);
+        if (ready && pending(client, lease)) sl_forward(client, guest);
         else {
             [guest close];
             close(client);
@@ -74,7 +86,7 @@ static void waitForContainer(int client, SLConnection *guest, SLConnection *leas
     });
 }
 
-static void publish(struct sl_request request, SLConnection *lease, ether_addr_t mac) {
+static void publish(struct sl_request request, SLConnection *lease) {
     BOOL udp = request.operation == SL_UDP4 || request.operation == SL_UDP6;
     int family = request.operation == SL_TCP4 || request.operation == SL_UDP4 ? AF_INET : AF_INET6;
     int fd = bindPort(request, family, udp ? SOCK_DGRAM : SOCK_STREAM);
@@ -92,18 +104,15 @@ static void publish(struct sl_request request, SLConnection *lease, ether_addr_t
     dispatch_once(&once, ^{
         arrivals = dispatch_queue_create("supalight.arrivals", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     });
-    SLRoute *route = [[SLRoute alloc] initWithMAC:mac port:ntohl(request.direct) lease:lease];
     void (^receive)(int) = ^(int client) {
-        [route connect:client fallback:^{
-            if (!sl_pending(client, lease)) { close(client); return; }
-            sl_dial(ntohl(request.service), ^(SLConnection *guest) {
-                if (guest && sl_pending(client, lease)) waitForContainer(client, guest, lease);
-                else {
-                    [guest close];
-                    close(client);
-                }
-            });
-        }];
+        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &(int){1}, sizeof(int));
+        sl_dial(ntohl(request.service), ^(SLConnection *guest) {
+            if (guest && pending(client, lease)) waitForContainer(client, guest, lease);
+            else {
+                [guest close];
+                close(client);
+            }
+        });
     };
     dispatch_source_t source = sl_listen(fd, arrivals, ^(int client) {
         dispatch_async(dispatch_get_main_queue(), ^{ receive(client); });
@@ -111,19 +120,18 @@ static void publish(struct sl_request request, SLConnection *lease, ether_addr_t
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
     sl_ready(lease.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{
         dispatch_source_cancel(source);
-        [route close];
         [lease close];
     });
 }
 
-static void receive(SLConnection *guest, NSIndexSet *allowed, ether_addr_t mac, NSMutableData *data) {
+static void receive(SLConnection *guest, NSIndexSet *allowed, NSMutableData *data) {
     size_t length = sizeof(struct sl_request);
     uint8_t bytes[sizeof(struct sl_request)];
     ssize_t n = read(guest.fileDescriptor, bytes, length - data.length);
     if (n > 0) [data appendBytes:bytes length:n];
     else if (!n || (errno != EAGAIN && errno != EINTR)) return;
     if (data.length != length) {
-        sl_ready(guest.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{ receive(guest, allowed, mac, data); });
+        sl_ready(guest.fileDescriptor, DISPATCH_SOURCE_TYPE_READ, ^{ receive(guest, allowed, data); });
         return;
     }
     struct sl_request request;
@@ -134,15 +142,14 @@ static void receive(SLConnection *guest, NSIndexSet *allowed, ether_addr_t mac, 
         connectLoopback(request.port, guest);
     } else if (request.operation == SL_UDP4 || request.operation == SL_UDP6 ||
                (tcp && ntohl(request.service) > 1024)) {
-        publish(request, guest, mac);
+        publish(request, guest);
     }
 }
 
 @implementation SLNetwork {
     NSIndexSet *_allowed;
-    ether_addr_t _mac;
 }
-- (instancetype)initWithHostPorts:(NSString *)ports mac:(ether_addr_t)mac {
+- (instancetype)initWithHostPorts:(NSString *)ports {
     if ((self = [super init])) {
         NSMutableIndexSet *allowed = [NSMutableIndexSet indexSet];
         if ([ports isEqualToString:@"all"]) [allowed addIndexesInRange:NSMakeRange(1, UINT16_MAX)];
@@ -150,7 +157,6 @@ static void receive(SLConnection *guest, NSIndexSet *allowed, ether_addr_t mac, 
             for (NSString *port in [ports componentsSeparatedByString:@","]) [allowed addIndex:port.integerValue];
         }
         _allowed = allowed;
-        _mac = mac;
     }
     return self;
 }
@@ -158,6 +164,6 @@ static void receive(SLConnection *guest, NSIndexSet *allowed, ether_addr_t mac, 
 - (void)arrived:(SLConnection *)guest {
     int fd = guest.fileDescriptor;
     if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)) return;
-    receive(guest, _allowed, _mac, [NSMutableData data]);
+    receive(guest, _allowed, [NSMutableData data]);
 }
 @end

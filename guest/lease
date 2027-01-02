@@ -1,22 +1,9 @@
 #!/bin/sh
 set -eu
 
-routes() {
-    nft -f - <<EOF || echo "Using virtio sockets for published ports" >&2
-add table ip supalight
-add map ip supalight ports { type inet_service : ipv4_addr . inet_service; }
-add chain ip supalight incoming { type nat hook prerouting priority -101; policy accept; }
-add chain ip supalight outgoing { type nat hook postrouting priority 99; policy accept; }
-flush chain ip supalight incoming
-flush chain ip supalight outgoing
-$1
-EOF
-}
-
 lease=/run/ipv4-lease
 case "$1" in
     deconfig)
-        routes ""
         if [ -s "$lease" ]; then
             read -r address gateway device <"$lease"
             ip route del default via "$gateway" dev "$device" 2>/dev/null || :
@@ -29,19 +16,12 @@ case "$1" in
         gateway=${router%% *}
         address=$ip/$subnet
         previous=$(cat "$lease" 2>/dev/null || :)
-        if [ "$previous" != "$address $gateway $interface" ]; then
-            routes ""
-            if [ -n "$previous" ] && [ "${previous%% *}" != "$address" ]; then
-                ip addr del "${previous%% *}" dev "$interface" 2>/dev/null || :
-            fi
+        if [ -n "$previous" ] && [ "${previous%% *}" != "$address" ]; then
+            ip addr del "${previous%% *}" dev "$interface" 2>/dev/null || :
         fi
         ip addr replace "$address" broadcast + dev "$interface"
         ip route replace default via "$gateway" dev "$interface"
         echo "$address $gateway $interface" >"$lease"
         for server in $dns; do echo "nameserver $server"; done >/run/resolv.conf
-        if busybox arping -qf -c 1 -w 1 -I "$interface" -s "$ip" "$gateway"; then
-            routes "add rule ip supalight incoming iifname \"eth0\" ip saddr $gateway ip daddr $ip ip protocol tcp dnat ip to tcp dport map @ports
-add rule ip supalight outgoing ip saddr $gateway ip protocol tcp ct status dnat masquerade"
-        fi
         ;;
 esac

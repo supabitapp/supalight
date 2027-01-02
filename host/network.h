@@ -3,17 +3,16 @@
 
 enum { SL_NETWORK = 2378, SL_CONNECT = 1, SL_TCP4, SL_TCP6, SL_UDP4, SL_UDP6 };
 
-enum { SL_TCP_READY = 1, SL_TCP_CHECK = 2, SL_TCP_WAIT_MS = 200, SL_TCP_SUSPEND_S = 10 };
+enum { SL_TCP_READY = 1, SL_TCP_CHECK = 2, SL_TCP_WAIT_MS = 200 };
 
 struct sl_request {
     uint8_t operation;
     uint16_t port;
     uint32_t service;
-    uint32_t direct;
     uint8_t address[16];
 };
 
-_Static_assert(sizeof(struct sl_request) == 28, "network request size");
+_Static_assert(sizeof(struct sl_request) == 24, "network request size");
 
 enum { SL_UDP_QUEUE = 1048576, SL_UDP_TIMEOUT = 90, SL_UDP_PEERS = 512 };
 

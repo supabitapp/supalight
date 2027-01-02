@@ -9,15 +9,14 @@ priv const LISTENER: i32 = 4
 priv const DOCKER_PROXY: str = "/usr/bin/docker-proxy"
 
 @derive(Copy)
-struct Request { operation: u8, port: u16, service: u32 = 0, direct: u32 = 0, address: [u8; 16] = [0; 16] }
+struct Request { operation: u8, port: u16, service: u32 = 0, address: [u8; 16] = [0; 16] }
 
-fn Request.bytes(r: Request) -> [u8; 28] {
-    let bytes: [u8; 28] = [0; 28]
+fn Request.bytes(r: Request) -> [u8; 24] {
+    let bytes: [u8; 24] = [0; 24]
     bytes[0] = r.operation
     std.bytes.store_u16_be_slice(mut bytes, 2, r.port)
     std.bytes.store_u32_be_slice(mut bytes, 4, r.service)
-    std.bytes.store_u32_be_slice(mut bytes, 8, r.direct)
-    std.slice.copy_from(mut bytes[12..28], r.address)
+    std.slice.copy_from(mut bytes[8..24], r.address)
     bytes
 }
 
@@ -58,18 +57,17 @@ priv fn refusal(reply: u8) -> std.os.Errno {
     } }
 }
 
-priv fn offer(target: Address, mut request: Request) -> i32 needs { Linux, std.os.Libc } fails { std.os.Errno } {
+priv fn offer(mut request: Request) -> i32 needs { Linux, std.os.Libc } fails { std.os.Errno } {
     let fd = service(ANY, NONBLOCK)?
     let local = Address {}
     let _ = Linux.name(fd, mut local.bytes, mut local.size)?
     std.os.fcntl_nonblocking(LISTENER, true)?
     let _ = Linux.listen(LISTENER, 4096)?
     request.service = std.bytes.load_u32_le(local.bytes, 4)
-    if target.family() == INET { request.direct = route(target) }
     fd
 }
 
-priv fn run(lease: i32, target: Address, listeners: [i32]) -> u8 needs { Linux, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+priv fn run(lease: i32, target: Address, listeners: [i32]) -> u8 needs { Linux, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.os.Errno, std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }
@@ -84,10 +82,10 @@ priv fn run(lease: i32, target: Address, listeners: [i32]) -> u8 needs { Linux, 
     let _ = Linux.close(STATUS)
     if listeners.is_empty() { return datagrams(move poller, lease, target)? }
     let proxy = Proxy { poller, target, lease }
-    proxy.serve(listeners, Routes {})?
+    proxy.serve(listeners)?
 }
 
-fn publish(args: [str]) -> u8 needs { Linux, std.os.Libc, std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+fn publish(args: [str]) -> u8 needs { Linux, std.os.Libc, std.sys.Env, std.sys.ProcSys, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
     let protocol = option(args, "-proto") ?? ""
     let udp = protocol == "udp"
     let bound = Address {}
@@ -105,7 +103,7 @@ fn publish(args: [str]) -> u8 needs { Linux, std.os.Libc, std.sys.Env, std.sys.P
     if number == 0 || number > 65535 { return refuse("invalid container address", invalid) }
     let target = internet(address, number.to_u16())
     let listeners: Vec<i32> = if udp { [] } else {
-        [LISTENER, offer(target, mut request) catch { error => return refuse("listen for published port", error) }]
+        [LISTENER, offer(mut request) catch { error => return refuse("listen for published port", error) }]
     }
     let fd = lease(request.bytes()) catch { error => return refuse("contact Mac port service", error) }
     let reply: [u8; 1] = [0]
@@ -138,17 +136,13 @@ priv fn entrance() -> i32 needs { Linux } fails { std.os.Errno } {
 
 fn gateway() -> u8 needs { Linux, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let _ = Linux.mask(0o077)
-    let routes = Routes.open() catch { error => {
-        std.sys.Stdio.eprintln("direct TCP routes: ${message(error)}")
-        Routes {}
-    } }
     let listener = entrance() catch { error => {
         std.sys.Stdio.eprintln("host gateway: ${message(error)}")
         return 1
     } }
     let served = try {
         let proxy = Proxy { poller: std.sys.Poll.open()?, target: vsock(HOST, NETWORK), gateway: true }
-        proxy.serve([listener], move routes)?
+        proxy.serve([listener])?
     }
     if served is .Err(error) { std.sys.Stdio.eprintln("host gateway: $error") }
     1

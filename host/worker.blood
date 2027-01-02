@@ -83,9 +83,8 @@ priv fn work(args: [str]) -> u8 needs { Adapter, supalight.vmm.Own, std.sys.Fs, 
     std.sys.Process.ignore_sigpipe()
     let guest = std.path.join(std.path.parent(std.sys.Process.self_path() ?? "") ?? "", "guest")
     let life = Life.new(settings.idle)
-    let (dialer, mac) = try {
-        let mac = network_address("${settings.home}/mac-address")?
-        let dialer = supalight.vmm.start(supalight.vmm.Plan {
+    let dialer = try {
+        supalight.vmm.start(supalight.vmm.Plan {
             cpus: settings.cpus.to_u32(), memory: settings.memory_mib << 20, kernel: "$guest/Image"
             command_line: command_line(std.sys.Fs.resolve(settings.home) ?? "")
             disks: [
@@ -93,17 +92,16 @@ priv fn work(args: [str]) -> u8 needs { Adapter, supalight.vmm.Own, std.sys.Fs, 
                 supalight.vmm.DiskPlan { path: "${settings.home}/data.raw", writable: true, full_sync: settings.full_sync }
             ]
             shares: [supalight.vmm.SharePlan { tag: tag.clone(), path: "/$tag" } for tag in SHARED]
-            mac, console: 1, listen_port: CALLS_FROM_GUEST
+            mac: network_address("${settings.home}/mac-address")?, console: 1, listen_port: CALLS_FROM_GUEST
             owner: supalight.vmm.Owner { arrived: Adapter.arrived(), stopped: Adapter.stopped() }
         })?
-        (dialer, mac)
     } catch {
         e => {
             std.sys.Stdio.eprintln("VM configuration: ${e.what}")
             return 1
         }
     }
-    if !Adapter.run(mut life, dialer, settings.api, settings.stop, settings.home, settings.host_ports, mac) {
+    if !Adapter.run(mut life, dialer, settings.api, settings.stop, settings.home, settings.host_ports) {
         std.sys.Stdio.eprintln("Cannot open ${settings.home}/ready.lock")
         return 1
     }

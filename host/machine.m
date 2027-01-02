@@ -133,19 +133,17 @@ static NSString *text(const uint8_t *bytes, size_t size) {
 }
 
 bool sl_run(struct sl_life *life, int dialer, int api, int stop, const uint8_t *home, size_t homeSize,
-            const uint8_t *hostPorts, size_t hostPortsSize, const uint8_t *mac, size_t __unused macSize) {
+            const uint8_t *hostPorts, size_t hostPortsSize) {
     @autoreleasepool {
         int ready = open([text(home, homeSize) stringByAppendingPathComponent:@"ready.lock"].fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (ready < 0) return false;
-        ether_addr_t address;
-        memcpy(&address, mac, sizeof(address));
         sl_dialer = dialer;
         machine = [Machine new];
         machine.api = api;
         machine.ready = ready;
         machine.life = life;
         machine.running = YES;
-        machine.network = [[SLNetwork alloc] initWithHostPorts:text(hostPorts, hostPortsSize) mac:address];
+        machine.network = [[SLNetwork alloc] initWithHostPorts:text(hostPorts, hostPortsSize)];
         sl_watch();
         [machine waitForRelay:stop];
         CFRunLoopRun();

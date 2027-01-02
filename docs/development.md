@@ -10,7 +10,7 @@ Supalight is three programs on the Mac, one Linux system and one package that bo
 | --- | --- | --- |
 | `supalight` | `*.blood` | The command line. It owns the instance folder, its locks and the data disk. `start` runs a copy of itself as a supervisor that holds `docker.sock` and runs the worker. |
 | `supalight-vm` | `host/` | The worker. It boots the VM with [our own hypervisor](./hypervisor.md) in `vmm/` and is the only program with the hypervisor entitlement. `worker.blood` builds the VM configuration and `life.blood` decides when the VM listens, sleeps and stops. The Objective-C files hold Apple's objects, the sockets and the event loop. |
-| Guest | `guest/` | The Linux system: our kernel build, two kernel modules (`flow.c`, `refresh.c`), an Alpine image with Alpine's own `dockerd`, shell scripts for boot and shutdown, and one Blood program installed as `/sbin/network`. |
+| Guest | `guest/` | The Linux system: our kernel build, a kernel module (`refresh.c`), an Alpine image with Alpine's own `dockerd`, shell scripts for boot and shutdown, and one Blood program installed as `/sbin/network`. |
 | `stream` | `stream/` | A Blood package that carries one Docker API connection over a virtio socket. The worker and the guest program both build it in. |
 | `Supalight.app` | `app/` | The window, on Blood's UI toolkit. It talks to `docker.sock` like any other Docker client and carries the engine in `Contents/Resources/engine`. |
 
@@ -33,9 +33,7 @@ The worker holds `ready.lock` while Docker answers, and the supervisor holds `sl
 
 `dockerd` starts with `--userland-proxy-path=/sbin/network`, so it runs our program for every published port (`guest/publish.blood`). That program asks the worker over port 2378 to bind the address and port on the Mac (`host/ports.m`). If the Mac refuses, the container start fails with the Mac's error.
 
-A TCP connection to a published port takes the direct route. The worker finds the VM's address in the Mac's DHCP leases and connects through the VM's network interface (`host/route.m`). An nftables map in the guest sends the connection to the container (`guest/routes.blood`, `guest/lease`). The `flow.c` module lets Linux forward the large TCP packets of that route in one piece. The guest rewrites the client address to the gateway of the container's network (`guest/lease`), which is also the address the container sees on the other route.
-
-If the direct route is missing or refuses the connection, the connection goes over a virtio socket to the proxy in the guest (`guest/proxy.blood`), which waits up to 200 ms for the container to listen. If the direct route does not answer within 200 ms, as when a VPN drops its packets, that port stays on virtio sockets for the next 10 seconds. When the published port goes away, the worker closes its remaining direct connections. New direct connections have a budget of 256, refilled at 48 a second. Connections beyond it also use virtio sockets.
+The worker connects each client through a virtio socket to that program, which connects to the container (`guest/proxy.blood`) and waits up to 200 ms for it to listen. The container sees the gateway of its network as the client's address. When the published port goes away, its connections are closed.
 
 UDP ports use `host/datagram.m` and `guest/datagram.blood`.
 
@@ -43,9 +41,7 @@ UDP ports use `host/datagram.m` and `guest/datagram.blood`.
 
 ## Memory
 
-The Mac keeps every page the guest has used until the VM sleeps, even after the container that used it has exited. An idle VM with one container holds about 620 MiB. After a container allocates 3 GiB and exits, it holds about 3.7 GiB.
-
-Apple's framework allocates guest memory so that macOS counts each page as long as it is in physical memory. A memory balloon therefore does not lower the number in Activity Monitor. It marks the pages as disposable, and macOS can drop them without compressing them when it needs space. We have not confirmed that it does. A balloon that takes the pages back at once undoes even that. An engine with its own virtual machine monitor does not have this limit.
+An idle VM holds about 770 MiB. Memory that a container frees goes back to the Mac within about 20 seconds ([how](./hypervisor.md#memory)). Files that Linux keeps in its cache stay until they are deleted or the VM sleeps.
 
 Measure with `mise run benchmark supalight --suites memory` before you change anything here.
 
@@ -94,7 +90,7 @@ The Dockerfile rewrites three error messages in the crun binary. The Docker CLI 
 
 `guest/containerd.toml` makes containerd flush each image layer to the data disk before it records the layer as unpacked. Without it, a crash after a pull leaves an image with empty files that another pull does not repair.
 
-The system image is a read-only EROFS filesystem, compressed with LZ4 in 16 KiB clusters. The block and EROFS drivers are built in, so the kernel mounts it without an initrd. The `cache_strategy=readahead` mount option keeps less compressed data in guest memory than the default. `flow.c` and `refresh.c` are built against the same tree in the same Dockerfile stage.
+The system image is a read-only EROFS filesystem, compressed with LZ4 in 16 KiB clusters. The block and EROFS drivers are built in, so the kernel mounts it without an initrd. The `cache_strategy=readahead` mount option keeps less compressed data in guest memory than the default. `refresh.c` is built against the same tree in the same Dockerfile stage.
 
 ## Build
 
@@ -136,7 +132,7 @@ Before each commit, hk runs the lint checks that match the staged files. Before 
 | `make app-check` | Checks shell setup, system links and Docker context switching in temporary directories, then drives the app against a temporary VM. Exercises Compose logs, image inspection, container creation, a loopback HTTP request, network changes, cleanup, volume browsing and saved settings across engine restarts. |
 | `make app-preview` | Renders every screen in both themes to `.build/previews` without a VM. |
 
-`test/smoke` starts the VM, runs a few checks inline and then one Python file per area: `streams.py`, `network.py`, `datagrams.py`, `crowd.py`, `routes.py`, `binds.py`, `engine.py`, `settings.py`, `share.py` and `idle.py`. `SUPALIGHT_BIN` points the suite at another build:
+`test/smoke` starts the VM, runs a few checks inline and then one Python file per area: `streams.py`, `network.py`, `datagrams.py`, `crowd.py`, `published.py`, `binds.py`, `engine.py`, `settings.py`, `share.py` and `idle.py`. `SUPALIGHT_BIN` points the suite at another build:
 
 ```sh
 SUPALIGHT_BIN=$PWD/.build/Supalight.app/Contents/Resources/engine/supalight ./test/smoke

@@ -1,17 +1,5 @@
 namespace supalight.guest
 
-test "adds and removes a route with the messages nft sends" {
-    let begin = "140000001000010000000000000000000000000a"
-    let names = "0e000100737570616c696768740000000a000200706f727473000000"
-    let key = "0c000180060001009cbb0000"
-    let end = "140000001100010000000000000000000000000a"
-    let added = change(40123, .Some([172, 17, 0, 2, 0x24, 0xb8, 0, 0]))
-    assert std.enc.hex_str(added) ==
-        "${begin}540000000c0a0504000000000000000002000000${names}2400038020000180${key}100002800c000100ac11000224b80000${end}"
-    let removed = change(40123, .None)
-    assert std.enc.hex_str(removed) == "${begin}440000000e0a0500000000000000000002000000${names}1400038010000180${key}${end}"
-}
-
 test "lays socket addresses out as Linux does" {
     let v4 = internet(std.sys.IpAddr.parse("172.17.0.2")?, 9400)
     assert v4.size == 16 && v4.family() == INET

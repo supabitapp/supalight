@@ -10,8 +10,6 @@ priv const GATEWAY: u32 = 0xc00002fe
 priv const LISTENERS: u64 = 0
 priv const STOP: u64 = 1
 priv const SIDES: u64 = 2
-priv const ROUTES: u64 = 3
-priv const ROUTE: u64 = 4
 priv const TARGET: u64 = 1
 
 priv struct Side {
@@ -258,11 +256,10 @@ priv fn Proxy.accept(mut s: Proxy, listener: i32, now: u64) needs { Linux, std.s
     }
 }
 
-fn Proxy.serve(mut s: Proxy, listeners: [i32], move routes: Routes) -> u8 needs { Linux, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+fn Proxy.serve(mut s: Proxy, listeners: [i32]) -> u8 needs { Linux, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     for at in 0..listeners.len() {
         std.sys.Poll.register(mut s.poller, listeners[at], std.sys.Token { raw: at << 4 | LISTENERS }, interest(READ))?
     }
-    routes.watch(mut s.poller)?
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(256)
     let buffer = std.bytes.Bytes.zeroed(BUFFER)
     let next = std.u64.MAX
@@ -275,12 +272,10 @@ fn Proxy.serve(mut s: Proxy, listeners: [i32], move routes: Routes) -> u8 needs 
             if kind == STOP { return 0 }
             if kind == LISTENERS {
                 s.accept(listeners[event.token.raw >> 4], now)
-            } else if kind == SIDES {
-                s.turn(event, mut buffer.slice_mut(0, BUFFER), now)
             } else {
-                routes.turn(mut s.poller, event, now)
+                s.turn(event, mut buffer.slice_mut(0, BUFFER), now)
             }
         }
-        next = std.num.min(s.expire(now), routes.expire(mut s.poller, now))
+        next = s.expire(now)
     }
 }
